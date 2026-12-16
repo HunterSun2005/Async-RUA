@@ -1,12 +1,16 @@
-"""Main orchestrator for Async-RUA v1.0/v1.1 supporting one-click switching between
+"""Main orchestrator for Async-RUA v1.2 supporting one-click switching between
 original synchronous Fast-RUA (`sync`), fair apples-to-apples synchronous ablation
-(`sync_fair`), Milestone 1 (`async_m1`), and full Skydive asynchronous streaming (`async_m2`).
+(`sync_fair`), Milestone 1 (`async_m1`), and full Skydive asynchronous streaming (`async_m2`),
+with dual-mode vLLM protocols (`fast_rua_python` / `native_tools` / `native_json`),
+KV-cache-compliant layouts (`system_user` / `multi_turn_tool`), zero-GT natural-language
+perception queries, and selectable `mujoco` / `libero` HAL backends.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import os
 import sys
@@ -18,10 +22,12 @@ from typing import Any, Literal, Optional, Sequence
 os.environ.setdefault("MUJOCO_GL", "egl")
 
 from async_rua.context_manager import ThreeSectionContextManager
+from async_rua.context_manager.kv_prompt import MessageLayout
 from async_rua.contracts import (
     ActionCommand,
     CommandResult,
     InferenceClient,
+    RobotHAL,
     TaskEvalResult,
     TaskSpec,
     make_id,
@@ -34,13 +40,20 @@ from async_rua.recorder import TimelineRecorder
 from async_rua.scheduler import (
     AsyncScheduler,
     PreemptableVLLMClient,
+    ProtocolMode,
     SchedulerConfig,
     SimulatedPreemptableLLMClient,
 )
-from async_rua.sim_wallclock import MuJoCoWallClockHAL, get_benchmark_tasks, get_task_by_id
+from async_rua.sim_wallclock import (
+    LiberoRuaHarnessAdapter,
+    MuJoCoWallClockHAL,
+    get_benchmark_tasks,
+    get_task_by_id,
+)
 
 RunMode = Literal["sync", "sync_fair", "async_m1", "async_m2"]
 LLMBackend = Literal["sim", "vllm"]
+HALBackend = Literal["mujoco", "libero"]
 
 
 @dataclass(slots=True)
@@ -49,6 +62,11 @@ class RunnerConfig:
 
     mode: RunMode = "async_m2"
     llm_backend: LLMBackend = "sim"
+    llm_protocol_mode: ProtocolMode = "fast_rua_python"
+    message_layout: MessageLayout = "system_user"
+    hal_backend: HALBackend = "mujoco"
+    libero_suite: str = "libero_spatial"
+    libero_task_id: int = 0
     vllm_url: str = "http://127.0.0.1:18080/v1"
     vllm_model: str = "fast-rua-qwen27b"
     vllm_api_key: str = "EMPTY"
@@ -78,12 +96,21 @@ class AsyncRUARunner:
         self,
         config: Optional[RunnerConfig] = None,
         *,
-        hal: Optional[MuJoCoWallClockHAL] = None,
+        hal: Optional[RobotHAL] = None,
         inference_client: Optional[InferenceClient] = None,
     ) -> None:
         self.config = config or RunnerConfig()
         self._owns_hal = hal is None
-        self.hal: MuJoCoWallClockHAL = hal or MuJoCoWallClockHAL()
+        if hal is not None:
+            self.hal: RobotHAL = hal
+        elif self.config.hal_backend == "libero":
+            self.hal = LiberoRuaHarnessAdapter.from_libero_task(
+                self.config.libero_suite,
+                self.config.libero_task_id,
+                seed=self.config.seed,
+            )
+        else:
+            self.hal = MuJoCoWallClockHAL()
         self._external_inference = inference_client
         self._hal_started = False
 
@@ -93,9 +120,14 @@ class AsyncRUARunner:
             self._hal_started = True
 
     def stop(self) -> None:
-        if self._hal_started and self._owns_hal:
-            self.hal.stop()
-            self._hal_started = False
+        if self._owns_hal:
+            close_fn = getattr(self.hal, "close", None)
+            if callable(close_fn):
+                close_fn()
+                self._hal_started = False
+            elif self._hal_started:
+                self.hal.stop()
+                self._hal_started = False
 
     def __enter__(self) -> "AsyncRUARunner":
         self.start()
@@ -103,6 +135,54 @@ class AsyncRUARunner:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.stop()
+
+    def _reset_hal(self, task_spec: TaskSpec, *, use_standard_trapezoid: bool = True) -> None:
+        """Reset HAL cleanly, forwarding `use_standard_trapezoid` only when supported."""
+        reset_fn = self.hal.reset
+        supports_trapezoid = False
+        try:
+            sig = inspect.signature(reset_fn)
+            supports_trapezoid = "use_standard_trapezoid" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            supports_trapezoid = False
+
+        if supports_trapezoid:
+            reset_fn(task_spec, use_standard_trapezoid=use_standard_trapezoid)  # type: ignore[call-arg]
+        else:
+            reset_fn(task_spec)
+
+    def _execute_cmd_sync(self, cmd: ActionCommand, timeout_s: float) -> CommandResult:
+        """Execute a single command synchronously on any RobotHAL implementation."""
+        exec_sync = getattr(self.hal, "execute_sync", None)
+        if callable(exec_sync):
+            return exec_sync(cmd, timeout_s)
+        res = self.hal.send_motion(cmd)
+        if res.status in ("accepted", "blended"):
+            return self.hal.wait_for_cmd(cmd.cmd_id, timeout_s=timeout_s)
+        return res
+
+    def _default_libero_task_spec(self) -> TaskSpec:
+        """Build a TaskSpec for the configured LIBERO task from simulator facts when available."""
+        sim = getattr(self.hal, "_sim", None)
+        facts = getattr(sim, "facts", None)
+        facts_dict = facts if isinstance(facts, dict) else {}
+        task_id = str(
+            facts_dict.get("task") or f"{self.config.libero_suite}_t{self.config.libero_task_id}"
+        )
+        instruction = str(
+            facts_dict.get("instruction")
+            or f"Complete LIBERO task {self.config.libero_suite} #{self.config.libero_task_id}."
+        )
+        return TaskSpec(
+            task_id=task_id,
+            instruction=instruction,
+            objects=[],
+            goal={"type": "libero_env"},
+            timeout_s=float(self.config.timeout_s),
+            seed=int(self.config.seed),
+        )
 
     def _build_inference_client(
         self, *, force_cache_miss: bool = False
@@ -116,6 +196,7 @@ class AsyncRUARunner:
                     base_url=self.config.vllm_url,
                     model=self.config.vllm_model,
                     api_key=self.config.vllm_api_key,
+                    protocol_mode=self.config.llm_protocol_mode,
                 ),
                 True,
             )
@@ -181,8 +262,7 @@ class AsyncRUARunner:
           0 ms round-trip sleep on intermediate moves).
         """
         mode_name: Literal["sync", "sync_fair"] = "sync_fair" if fair else "sync"
-        self.hal.reset(task_spec, use_standard_trapezoid=True)
-        expected_labels = [str(o["label"]) for o in task_spec.objects]
+        self._reset_hal(task_spec, use_standard_trapezoid=True)
         recorder = self._make_recorder(task_spec.task_id, mode_name)
         guard = EpochFlushGuard(hal=self.hal, recorder=recorder)
         perception = PerceptionDaemon(
@@ -193,14 +273,17 @@ class AsyncRUARunner:
                 sam3_url=self.config.sam3_url,
                 seed=self.config.seed,
             ),
-            expected_labels=expected_labels,
+            task_instruction=task_spec.instruction,
             recorder=recorder,
             epoch_provider=lambda: guard.epoch_id,
         )
         # Wait briefly for the first EGL frame after reset.
         await asyncio.sleep(0.08)
 
-        ctx = ThreeSectionContextManager(include_images=self.config.include_images_in_prompt)
+        ctx = ThreeSectionContextManager(
+            include_images=self.config.include_images_in_prompt,
+            message_layout=self.config.message_layout,
+        )
         primitives_doc = render_primitives_doc()
         ctx.reset(task_spec.instruction, primitives_doc)
         client, owns_client = self._build_inference_client(force_cache_miss=(not fair))
@@ -277,9 +360,18 @@ class AsyncRUARunner:
                     {
                         "request_id": req_id,
                         "latency_ms": round(resp.latency_ms, 2),
+                        "ttft_ms": round(resp.ttft_ms, 2),
+                        "cached_tokens": resp.cached_tokens,
+                        "prompt_tokens": resp.prompt_tokens,
                         "num_commands": len(resp.commands),
                     },
                 )
+                if (
+                    not resp.aborted
+                    and resp.prompt_tokens > 0
+                    and isinstance(client, PreemptableVLLMClient)
+                ):
+                    ctx.record_vllm_usage(resp.prompt_tokens, resp.cached_tokens)
 
                 if not resp.commands:
                     await asyncio.sleep(0.05)
@@ -319,7 +411,7 @@ class AsyncRUARunner:
                         {"cmd_id": sync_cmd.cmd_id, "name": sync_cmd.name, "tier": sync_cmd.tier},
                     )
                     res: CommandResult = await asyncio.to_thread(
-                        self.hal.execute_sync,
+                        self._execute_cmd_sync,
                         sync_cmd,
                         min(10.0, max(0.5, deadline - time.monotonic())),
                     )
@@ -352,10 +444,15 @@ class AsyncRUARunner:
         goal_ok, goal_details = self.hal.check_goal()
         mean_gap = round(sum(idle_gaps_ms) / len(idle_gaps_ms), 2) if idle_gaps_ms else 0.0
         max_gap = round(max(idle_gaps_ms), 2) if idle_gaps_ms else 0.0
+        real_hit = ctx.get_real_prefix_cache_hit_rate()
         mean_hit = (
-            round(sum(prefix_hit_rates) / len(prefix_hit_rates), 4)
-            if prefix_hit_rates
-            else 0.0
+            real_hit
+            if real_hit is not None
+            else (
+                round(sum(prefix_hit_rates) / len(prefix_hit_rates), 4)
+                if prefix_hit_rates
+                else 0.0
+            )
         )
         return TaskEvalResult(
             task_id=task_spec.task_id,
@@ -385,8 +482,7 @@ class AsyncRUARunner:
         """
         # All modes (sync, sync_fair, async_m1, async_m2) share identical crisp standard
         # trapezoid physics so A/B comparisons have zero trajectory-profile asymmetry.
-        self.hal.reset(task_spec, use_standard_trapezoid=True)
-        expected_labels = [str(o["label"]) for o in task_spec.objects]
+        self._reset_hal(task_spec, use_standard_trapezoid=True)
         recorder = self._make_recorder(task_spec.task_id, mode)
         guard = EpochFlushGuard(hal=self.hal, recorder=recorder)
         perception = PerceptionDaemon(
@@ -398,11 +494,14 @@ class AsyncRUARunner:
                 target_moved_threshold_m=self.config.target_moved_flush_m,
                 seed=self.config.seed,
             ),
-            expected_labels=expected_labels,
+            task_instruction=task_spec.instruction,
             recorder=recorder,
             epoch_provider=lambda: guard.epoch_id,
         )
-        ctx = ThreeSectionContextManager(include_images=self.config.include_images_in_prompt)
+        ctx = ThreeSectionContextManager(
+            include_images=self.config.include_images_in_prompt,
+            message_layout=self.config.message_layout,
+        )
         client, owns_client = self._build_inference_client(force_cache_miss=False)
 
         sched_mode = "m2_lookahead" if mode == "async_m2" else "m1_sequential"
@@ -454,7 +553,12 @@ class AsyncRUARunner:
         *,
         mode: Optional[RunMode] = None,
     ) -> list[TaskEvalResult]:
-        task_list = list(tasks) if tasks is not None else get_benchmark_tasks(seed=self.config.seed)
+        if tasks is not None:
+            task_list = list(tasks)
+        elif self.config.hal_backend == "libero":
+            task_list = [self._default_libero_task_spec()]
+        else:
+            task_list = get_benchmark_tasks(seed=self.config.seed)
         results: list[TaskEvalResult] = []
         for task in task_list:
             results.append(self.run_task(task, mode=mode))
@@ -463,7 +567,7 @@ class AsyncRUARunner:
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Async-RUA v1.1 Runner (sync / sync_fair / async_m1 / async_m2)"
+        description="Async-RUA v1.2 Runner (sync / sync_fair / async_m1 / async_m2)"
     )
     p.add_argument(
         "--mode",
@@ -472,6 +576,26 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--task", default="all", help="Task ID or 'all' for the 5-task suite")
     p.add_argument("--llm-backend", choices=("sim", "vllm"), default="sim")
+    p.add_argument(
+        "--llm-protocol-mode",
+        choices=("native_json", "fast_rua_python", "native_tools"),
+        default="fast_rua_python",
+        help="vLLM tool-calling protocol (Mode A fast_rua_python, Mode B native_tools, or native_json)",
+    )
+    p.add_argument(
+        "--message-layout",
+        choices=("system_user", "multi_turn_tool"),
+        default="system_user",
+        help="KV-cache-compliant chat message layout",
+    )
+    p.add_argument(
+        "--hal-backend",
+        choices=("mujoco", "libero"),
+        default="mujoco",
+        help="Robot HAL backend (250 Hz MuJoCoWallClockHAL or 20 Hz LiberoRuaHarnessAdapter)",
+    )
+    p.add_argument("--libero-suite", default="libero_spatial", help="LIBERO benchmark suite name")
+    p.add_argument("--libero-task-id", type=int, default=0, help="LIBERO task index within suite")
     p.add_argument("--vllm-url", default="http://127.0.0.1:18080/v1")
     p.add_argument("--vllm-model", default="fast-rua-qwen27b")
     p.add_argument("--perception-backend", choices=("color_depth", "sam3"), default="color_depth")
@@ -486,6 +610,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     cfg = RunnerConfig(
         mode=args.mode,
         llm_backend=args.llm_backend,
+        llm_protocol_mode=args.llm_protocol_mode,
+        message_layout=args.message_layout,
+        hal_backend=args.hal_backend,
+        libero_suite=args.libero_suite,
+        libero_task_id=args.libero_task_id,
         vllm_url=args.vllm_url,
         vllm_model=args.vllm_model,
         perception_backend=args.perception_backend,
@@ -493,12 +622,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         record_dir=args.record_dir,
         seed=args.seed,
     )
-    tasks = (
-        get_benchmark_tasks(seed=args.seed)
-        if args.task == "all"
-        else [get_task_by_id(args.task, seed=args.seed)]
-    )
     with AsyncRUARunner(cfg) as runner:
+        if args.hal_backend == "libero":
+            tasks = [runner._default_libero_task_spec()]
+        elif args.task == "all":
+            tasks = get_benchmark_tasks(seed=args.seed)
+        else:
+            tasks = [get_task_by_id(args.task, seed=args.seed)]
         results = runner.run_suite(tasks)
     print(json.dumps([r.to_dict() for r in results], indent=2))
     return 0 if all(r.success for r in results) else 1

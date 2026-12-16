@@ -31,6 +31,7 @@ Milestone 2 / v1.1 (`mode="m2_lookahead"`):
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import math
 import threading
 import time
@@ -63,6 +64,7 @@ from async_rua.contracts.types import (
     now_ns,
 )
 from async_rua.flush_guard import BarrierGate, EpochFlushGuard
+from async_rua.scheduler.vllm_client import PreemptableVLLMClient
 
 SchedulerMode = Literal["m1_sequential", "m2_lookahead"]
 _TRANSPORT_PRIMITIVES: frozenset[str] = frozenset({"move_to", "lift", "transport_to"})
@@ -464,6 +466,8 @@ class AsyncScheduler:
         staged_cmd: Optional[ActionCommand] = None
         staged_wait_for_barrier_cmd_id: Optional[str] = None
         staged_requires_holding: Optional[bool] = None
+        # Additional commands emitted by a single multi-action turn (e.g. Mode A `python(code)` cell).
+        pending_cmd_queue: deque[ActionCommand] = deque()
 
         last_seen_epoch = self.flush_guard.epoch_id
         pending_trigger: Optional[TriggerReason] = "initial"
@@ -521,6 +525,7 @@ class AsyncScheduler:
             staged_cmd = None
             staged_wait_for_barrier_cmd_id = None
             staged_requires_holding = None
+            pending_cmd_queue.clear()
             if self._barrier_gate is not None:
                 self._barrier_gate.clear(reason="estop_latched")
             self._record(
@@ -827,6 +832,7 @@ class AsyncScheduler:
                     staged_cmd = None
                     staged_wait_for_barrier_cmd_id = None
                     staged_requires_holding = None
+                    pending_cmd_queue.clear()
                     done_pending = False
                     wait_until_t = 0.0
                     active_cmd_started_holding = False
@@ -1011,6 +1017,7 @@ class AsyncScheduler:
                                 "num_commands": len(resp.commands),
                             },
                         )
+                        self._record_real_vllm_usage(resp)
 
                         # Zero ghost execution: discard aborted or stale-epoch responses completely.
                         cur_epoch = self.flush_guard.epoch_id
@@ -1021,6 +1028,8 @@ class AsyncScheduler:
                         elif not resp.commands:
                             pending_trigger = "recovery"
                         else:
+                            if len(resp.commands) > 1:
+                                pending_cmd_queue.extend(resp.commands[1:])
                             cmd = resp.commands[0]
                             state = self.hal.get_state()
                             if self._is_estop_active(state):
@@ -1030,6 +1039,7 @@ class AsyncScheduler:
 
                             if cmd.name == "done":
                                 done_signaled = True
+                                pending_cmd_queue.clear()
                                 self._record(
                                     "execution",
                                     "done_signaled",
@@ -1086,6 +1096,7 @@ class AsyncScheduler:
                                             cur_epoch,
                                             {"cmd_id": cmd.cmd_id, "cmd_epoch": cmd.epoch_id, "reason": reason},
                                         )
+                                        pending_cmd_queue.clear()
                                         pending_trigger = "interrupt_flush"
                                     else:
                                         _dispatch_command(cmd)
@@ -1108,12 +1119,14 @@ class AsyncScheduler:
                                         cur_epoch,
                                         {"cmd_id": cmd.cmd_id, "cmd_epoch": cmd.epoch_id, "reason": reason},
                                     )
+                                    pending_cmd_queue.clear()
                                     pending_trigger = "interrupt_flush"
                                 else:
                                     # Robot still settling -> stage at BarrierGate (or fallback staged_cmd).
                                     if self._barrier_gate is not None:
                                         q_ok, q_reason = self._barrier_gate.enqueue(cmd)
                                         if not q_ok:
+                                            pending_cmd_queue.clear()
                                             pending_trigger = "interrupt_flush"
                                         else:
                                             self._record(
@@ -1193,6 +1206,128 @@ class AsyncScheduler:
                             staged_cmd = None
                             pending_trigger = "interrupt_flush"
 
+                # Drain queued commands from multi-action cells (e.g. Mode A `python(code)`).
+                barrier_pending = (
+                    self._barrier_gate is not None and self._barrier_gate.pending_count > 0
+                )
+                if (
+                    pending_cmd_queue
+                    and staged_cmd is None
+                    and not barrier_pending
+                    and queued_blend_cmd_id is None
+                    and not done_pending
+                    and time.monotonic() >= wait_until_t
+                ):
+                    cur_epoch = self.flush_guard.epoch_id
+                    while pending_cmd_queue and pending_cmd_queue[0].epoch_id != cur_epoch:
+                        pending_cmd_queue.popleft()
+                    if pending_cmd_queue:
+                        state = self.hal.get_state()
+                        if self._is_estop_active(state):
+                            _halt_on_estop("estop_latched")
+                            break
+                        inflight = state.in_flight_cmd
+                        nxt = pending_cmd_queue[0]
+                        if nxt.tier == "T2_BARRIER" and inflight is not None and inflight.tier == "T2_BARRIER":
+                            pass
+                        elif nxt.name in ("wait", "keep_going") and (active_cmd is not None or inflight is not None):
+                            pass
+                        else:
+                            pending_cmd_queue.popleft()
+                            if nxt.name == "done":
+                                done_signaled = True
+                                pending_cmd_queue.clear()
+                                self._record(
+                                    "execution",
+                                    "done_signaled",
+                                    nxt.epoch_id,
+                                    {"cmd_id": nxt.cmd_id, "args": nxt.args},
+                                )
+                                if active_cmd is None and inflight is None:
+                                    break
+                                done_pending = True
+                            elif nxt.name == "keep_going":
+                                self._record("execution", "keep_going", nxt.epoch_id, {"cmd_id": nxt.cmd_id})
+                            elif nxt.name == "wait":
+                                wait_s = float(
+                                    nxt.args.get(
+                                        "duration_s",
+                                        float(nxt.args.get("duration_ms", 150.0)) / 1000.0,
+                                    )
+                                )
+                                self._record(
+                                    "execution",
+                                    "wait",
+                                    nxt.epoch_id,
+                                    {"cmd_id": nxt.cmd_id, "duration_s": round(wait_s, 3)},
+                                )
+                                wait_until_t = time.monotonic() + min(0.5, max(0.02, wait_s))
+                            elif nxt.tier == "T1_BLENDABLE":
+                                if inflight is not None and inflight.tier == "T2_BARRIER":
+                                    staged_cmd = nxt
+                                    staged_wait_for_barrier_cmd_id = inflight.cmd_id
+                                    staged_requires_holding = (inflight.name == "grasp")
+                                    self._record(
+                                        "scheduler",
+                                        "post_barrier_staged",
+                                        nxt.epoch_id,
+                                        {
+                                            "cmd_id": nxt.cmd_id,
+                                            "name": nxt.name,
+                                            "waiting_for": inflight.cmd_id,
+                                        },
+                                    )
+                                else:
+                                    ok, reason = self.flush_guard.validate_command(nxt, state)
+                                    if not ok:
+                                        self._record(
+                                            "execution",
+                                            "rejected",
+                                            cur_epoch,
+                                            {"cmd_id": nxt.cmd_id, "cmd_epoch": nxt.epoch_id, "reason": reason},
+                                        )
+                                        pending_cmd_queue.clear()
+                                        pending_trigger = "interrupt_flush"
+                                    else:
+                                        _dispatch_command(nxt)
+                            elif nxt.tier == "T2_BARRIER":
+                                ok, reason = self.flush_guard.validate_command(nxt, state)
+                                if ok and not (inflight is not None and inflight.tier == "T2_BARRIER"):
+                                    dispatched = _dispatch_command(nxt)
+                                    if not dispatched and nxt.epoch_id == self.flush_guard.epoch_id:
+                                        if self._barrier_gate is not None:
+                                            self._barrier_gate.enqueue(nxt)
+                                        else:
+                                            staged_cmd = nxt
+                                            staged_wait_for_barrier_cmd_id = None
+                                            staged_requires_holding = None
+                                elif not ok and ("stale_epoch" in reason or "estop" in reason):
+                                    self._record(
+                                        "execution",
+                                        "rejected",
+                                        cur_epoch,
+                                        {"cmd_id": nxt.cmd_id, "cmd_epoch": nxt.epoch_id, "reason": reason},
+                                    )
+                                    pending_cmd_queue.clear()
+                                    pending_trigger = "interrupt_flush"
+                                else:
+                                    if self._barrier_gate is not None:
+                                        q_ok, q_reason = self._barrier_gate.enqueue(nxt)
+                                        if not q_ok:
+                                            pending_cmd_queue.clear()
+                                            pending_trigger = "interrupt_flush"
+                                        else:
+                                            self._record(
+                                                "scheduler",
+                                                "barrier_staged",
+                                                nxt.epoch_id,
+                                                {"cmd_id": nxt.cmd_id, "name": nxt.name, "reason": q_reason},
+                                            )
+                                    else:
+                                        staged_cmd = nxt
+                                        staged_wait_for_barrier_cmd_id = None
+                                        staged_requires_holding = None
+
                 # ----------------------------------------------------------
                 # E. Goal check
                 # ----------------------------------------------------------
@@ -1209,6 +1344,7 @@ class AsyncScheduler:
                 if (
                     inference_task is None
                     and staged_cmd is None
+                    and not pending_cmd_queue
                     and not barrier_pending
                     and not done_pending
                     and time.monotonic() >= wait_until_t
@@ -1495,6 +1631,7 @@ class AsyncScheduler:
                         "num_commands": len(resp.commands),
                     },
                 )
+                self._record_real_vllm_usage(resp)
 
                 if self._is_estop_active():
                     estop_halted = True
@@ -1688,6 +1825,16 @@ class AsyncScheduler:
             inference_failed=inference_failed,
         )
 
+    def _record_real_vllm_usage(self, resp: InferenceResponse) -> None:
+        """Record real server-reported vLLM `prompt_tokens` & `cached_tokens` when available."""
+        if (
+            not resp.aborted
+            and resp.prompt_tokens > 0
+            and isinstance(self.context_manager, ThreeSectionContextManager)
+            and isinstance(self.inference_client, PreemptableVLLMClient)
+        ):
+            self.context_manager.record_vllm_usage(resp.prompt_tokens, resp.cached_tokens)
+
     def _finalize_eval_result(
         self,
         *,
@@ -1707,15 +1854,19 @@ class AsyncScheduler:
         goal_ok, goal_details = self.hal.check_goal()
         mean_gap = round(sum(idle_gaps_ms) / len(idle_gaps_ms), 2) if idle_gaps_ms else 0.0
         max_gap = round(max(idle_gaps_ms), 2) if idle_gaps_ms else 0.0
-        mean_hit_rate = (
-            round(sum(prefix_hit_rates) / len(prefix_hit_rates), 4)
-            if prefix_hit_rates
-            else (
-                self.context_manager.get_mean_prefix_cache_hit_rate()
-                if isinstance(self.context_manager, ThreeSectionContextManager)
-                else 0.0
-            )
+        real_hit_rate = (
+            self.context_manager.get_real_prefix_cache_hit_rate()
+            if isinstance(self.context_manager, ThreeSectionContextManager)
+            else None
         )
+        if real_hit_rate is not None:
+            mean_hit_rate = real_hit_rate
+        elif prefix_hit_rates:
+            mean_hit_rate = round(sum(prefix_hit_rates) / len(prefix_hit_rates), 4)
+        elif isinstance(self.context_manager, ThreeSectionContextManager):
+            mean_hit_rate = self.context_manager.get_mean_prefix_cache_hit_rate()
+        else:
+            mean_hit_rate = 0.0
         with self._state_lock:
             flush_count = self._flush_count
 
