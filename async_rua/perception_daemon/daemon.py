@@ -14,6 +14,7 @@ import logging
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, Optional, Sequence
 
@@ -42,10 +43,12 @@ from .geometry_3d import (
 )
 from .object_registry import ObjectRegistry
 from .segmenters import (
+    DEFAULT_SAM3_TIMEOUT_S,
     DEFAULT_SAM3_URL,
     ColorDepthSegmenter,
     MaskSegmenter,
     Sam3Segmenter,
+    extract_query_labels_from_instruction,
 )
 
 logger = logging.getLogger(__name__)
@@ -61,6 +64,10 @@ class PerceptionConfig:
     capture_rate_hz: Optional[float] = None
     segmenter_backend: SegmenterBackend = "color_depth"
     sam3_url: str = DEFAULT_SAM3_URL
+    sam3_request_timeout_s: float = DEFAULT_SAM3_TIMEOUT_S
+    sam3_max_prompts_per_tick: Optional[int] = None
+    parallel_cameras: Optional[bool] = None
+    task_instruction: Optional[str] = None
     table_z: float = 0.0
     stale_timeout_ms: int = 2000
     target_moved_threshold_m: float = 0.02
@@ -89,7 +96,11 @@ class PerceptionDaemon:
         segmenter: Optional[MaskSegmenter] = None,
         segmenter_backend: Optional[SegmenterBackend] = None,
         sam3_url: Optional[str] = None,
+        sam3_request_timeout_s: Optional[float] = None,
+        sam3_max_prompts_per_tick: Optional[int] = None,
+        parallel_cameras: Optional[bool] = None,
         expected_labels: Optional[Sequence[str]] = None,
+        task_instruction: Optional[str] = None,
         recorder: Optional[EventRecorder] = None,
         epoch_provider: Optional[Callable[[], int]] = None,
         table_z: Optional[float] = None,
@@ -111,6 +122,14 @@ class PerceptionDaemon:
             cfg.segmenter_backend = segmenter_backend
         if sam3_url is not None:
             cfg.sam3_url = str(sam3_url)
+        if sam3_request_timeout_s is not None:
+            cfg.sam3_request_timeout_s = float(sam3_request_timeout_s)
+        if sam3_max_prompts_per_tick is not None:
+            cfg.sam3_max_prompts_per_tick = int(sam3_max_prompts_per_tick)
+        if parallel_cameras is not None:
+            cfg.parallel_cameras = bool(parallel_cameras)
+        if task_instruction is not None:
+            cfg.task_instruction = str(task_instruction)
         if table_z is not None:
             cfg.table_z = float(table_z)
         if stale_timeout_ms is not None:
@@ -139,9 +158,22 @@ class PerceptionDaemon:
         self._epoch_provider: Callable[[], int] = (
             epoch_provider if epoch_provider is not None else (lambda: 0)
         )
-        self._expected_labels: Optional[list[str]] = (
+        self._task_instruction: Optional[str] = cfg.task_instruction
+        explicit_labels: Optional[list[str]] = (
             list(expected_labels) if expected_labels is not None else None
         )
+        if explicit_labels is not None:
+            self._expected_labels: Optional[list[str]] = explicit_labels
+            registry_expected_labels: Optional[list[str]] = explicit_labels
+        elif self._task_instruction:
+            derived = extract_query_labels_from_instruction(self._task_instruction)
+            self._expected_labels = derived if derived else None
+            # Natural-language instruction prompts may refer to multi-instance categories
+            # (e.g. multiple "black bowl" instances in LIBERO), so do not hard-cap multiplicity.
+            registry_expected_labels = None
+        else:
+            self._expected_labels = None
+            registry_expected_labels = None
 
         self._owns_segmenter = segmenter is None
         if segmenter is not None:
@@ -150,16 +182,30 @@ class PerceptionDaemon:
             self._segmenter = Sam3Segmenter(
                 url=cfg.sam3_url,
                 default_prompts=self._expected_labels,
+                request_timeout_s=cfg.sam3_request_timeout_s,
+                max_prompts_per_tick=cfg.sam3_max_prompts_per_tick,
             )
         elif cfg.segmenter_backend == "color_depth":
             self._segmenter = ColorDepthSegmenter(table_z=cfg.table_z)
         else:
             raise ValueError(f"Unsupported segmenter_backend: {cfg.segmenter_backend!r}")
 
+        self._segmenter_is_thread_safe: bool = isinstance(
+            self._segmenter, (Sam3Segmenter, ColorDepthSegmenter)
+        ) or bool(getattr(self._segmenter, "thread_safe", False))
+        if cfg.parallel_cameras is not None:
+            self._parallel_cameras: bool = bool(cfg.parallel_cameras)
+        elif segmenter is not None:
+            self._parallel_cameras = self._segmenter_is_thread_safe
+        else:
+            self._parallel_cameras = bool(
+                cfg.segmenter_backend == "sam3" or self._segmenter_is_thread_safe
+            )
+
         self.registry = ObjectRegistry(
             stale_timeout_ms=cfg.stale_timeout_ms,
             target_moved_threshold_m=cfg.target_moved_threshold_m,
-            expected_labels=self._expected_labels,
+            expected_labels=registry_expected_labels,
         )
         self.frame_buffer = DropOldestFrameBuffer(preextract_jpeg=True)
 
@@ -169,6 +215,8 @@ class PerceptionDaemon:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._capture_thread: Optional[threading.Thread] = None
+        self._camera_executor: Optional[ThreadPoolExecutor] = None
+        self._camera_executor_workers: int = 0
         self._segmenter_closed: bool = False
 
         # Ring buffers for strict monotonic_ns multi-modal alignment
@@ -218,12 +266,46 @@ class PerceptionDaemon:
         with self._lock:
             return int(self.frame_buffer.dropped_frames_count + self._stats["dropped_frames"])
 
+    @property
+    def query_labels(self) -> Optional[list[str]]:
+        """Current semantic query labels (explicit or derived from `task_instruction`)."""
+        with self._lock:
+            return list(self._expected_labels) if self._expected_labels is not None else None
+
+    @property
+    def task_instruction(self) -> Optional[str]:
+        with self._lock:
+            return self._task_instruction
+
+    @property
+    def parallel_cameras(self) -> bool:
+        return bool(self._parallel_cameras)
+
+    def _get_camera_executor(self, num_cameras: int) -> ThreadPoolExecutor:
+        needed = max(2, int(num_cameras))
+        with self._lock:
+            if self._camera_executor is None or self._camera_executor_workers < needed:
+                old = self._camera_executor
+                self._camera_executor = ThreadPoolExecutor(
+                    max_workers=needed,
+                    thread_name_prefix="async-rua-cam-seg",
+                )
+                self._camera_executor_workers = needed
+                if old is not None:
+                    old.shutdown(wait=False)
+            return self._camera_executor
+
     def start(self) -> None:
         """Start the decoupled capture-staging and 3D perception daemon threads."""
         with self._lock:
             if self.is_running:
                 return
             self._stop_event.clear()
+            if hasattr(self._segmenter, "reset_cancel"):
+                try:
+                    self._segmenter.reset_cancel()  # type: ignore[attr-defined]
+                except Exception:
+                    pass
             self.frame_buffer.reopen()
             self._capture_thread = threading.Thread(
                 target=self._capture_loop,
@@ -239,8 +321,13 @@ class PerceptionDaemon:
             self._thread.start()
 
     def stop(self) -> None:
-        """Stop capture and perception threads cleanly; safe and idempotent on repeat calls."""
+        """Stop capture and perception threads cleanly; cancels in-flight SAM3 calls promptly."""
         self._stop_event.set()
+        if hasattr(self._segmenter, "cancel"):
+            try:
+                self._segmenter.cancel()  # type: ignore[attr-defined]
+            except Exception:
+                pass
         self.frame_buffer.close()
         with self._lock:
             cap = self._capture_thread
@@ -257,8 +344,17 @@ class PerceptionDaemon:
                 self._thread = None
 
     def close(self) -> None:
-        """Idempotently stop daemon threads and close segmenter resources if present."""
+        """Idempotently stop daemon threads, shut down camera executor, and close segmenter."""
         self.stop()
+        with self._lock:
+            executor = self._camera_executor
+            self._camera_executor = None
+            self._camera_executor_workers = 0
+        if executor is not None:
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
         should_close_seg = False
         with self._lock:
             if not self._segmenter_closed:
@@ -290,12 +386,26 @@ class PerceptionDaemon:
         except Exception:
             return 0
 
-    def reset(self, expected_labels: Optional[Sequence[str]] = None) -> None:
+    def reset(
+        self,
+        expected_labels: Optional[Sequence[str]] = None,
+        *,
+        task_instruction: Optional[str] = None,
+    ) -> None:
         """Reset tracked objects, ring buffers, and occlusion timers for a new episode."""
         with self._lock:
             if expected_labels is not None:
                 self._expected_labels = list(expected_labels)
                 self.registry.set_expected_labels(self._expected_labels)
+                if isinstance(self._segmenter, Sam3Segmenter) and self._expected_labels:
+                    self._segmenter.default_prompts = list(self._expected_labels)
+            elif task_instruction is not None:
+                self._task_instruction = str(task_instruction)
+                derived = extract_query_labels_from_instruction(self._task_instruction)
+                self._expected_labels = derived if derived else None
+                self.registry.set_expected_labels(None)
+                if isinstance(self._segmenter, Sam3Segmenter) and self._expected_labels:
+                    self._segmenter.default_prompts = list(self._expected_labels)
             self.registry.reset()
             self.frame_buffer.clear(reset_counters=True)
             self._frame_buffers.clear()
@@ -311,6 +421,23 @@ class PerceptionDaemon:
         with self._lock:
             self._expected_labels = list(expected_labels) if expected_labels is not None else None
             self.registry.set_expected_labels(self._expected_labels)
+            if isinstance(self._segmenter, Sam3Segmenter) and self._expected_labels:
+                self._segmenter.default_prompts = list(self._expected_labels)
+
+    def set_task_instruction(self, task_instruction: Optional[str]) -> list[str]:
+        """Derive semantic query labels purely from a natural-language task instruction."""
+        derived = (
+            extract_query_labels_from_instruction(task_instruction)
+            if task_instruction
+            else []
+        )
+        with self._lock:
+            self._task_instruction = str(task_instruction) if task_instruction is not None else None
+            self._expected_labels = list(derived) if derived else None
+            self.registry.set_expected_labels(None)
+            if isinstance(self._segmenter, Sam3Segmenter) and self._expected_labels:
+                self._segmenter.default_prompts = list(self._expected_labels)
+        return derived
 
     # ------------------------------------------------------------------
     # Noise, latency, and occlusion injection controls
@@ -498,7 +625,24 @@ class PerceptionDaemon:
                 raw_frames = self._hal.get_rgbd_frames()
                 robot_state = self._hal.get_state()
                 if raw_frames:
-                    self.frame_buffer.put_batch(raw_frames, robot_state=robot_state)
+                    # Pre-extract JPEG when robot_mask is set so DropOldestFrameBuffer
+                    # never reconstructs RGBDFrame without robot_mask.
+                    staged_frames: dict[str, RGBDFrame] = {}
+                    for cam_name, fr in raw_frames.items():
+                        if not fr.rgb_jpeg and fr.robot_mask is not None:
+                            staged_frames[cam_name] = RGBDFrame(
+                                cam_name=fr.cam_name,
+                                monotonic_ns=int(fr.monotonic_ns),
+                                rgb=fr.rgb,
+                                depth=fr.depth,
+                                rgb_jpeg=_encode_jpeg(fr.rgb),
+                                calibration=fr.calibration,
+                                frame_seq=fr.frame_seq,
+                                robot_mask=fr.robot_mask,
+                            )
+                        else:
+                            staged_frames[cam_name] = fr
+                    self.frame_buffer.put_batch(staged_frames, robot_state=robot_state)
             except Exception as exc:
                 with self._lock:
                     self._stats["errors"] += 1
@@ -573,6 +717,7 @@ class PerceptionDaemon:
             rgb_jpeg=frame.rgb_jpeg,
             calibration=frame.calibration,
             frame_seq=frame.frame_seq,
+            robot_mask=frame.robot_mask,
         )
 
     def _process_tick(
@@ -676,16 +821,31 @@ class PerceptionDaemon:
                 capture_ts_ns = int(robot_state.monotonic_ns)
 
             # Segment and back-project each visible (non-blacked-out) camera view
-            view_detections: list[ViewDetection3D] = []
-            for cam_name, frame in segmentable_frames.items():
-                dets_2d = self._segmenter.segment(frame, expected_labels=expected_labels)
+            def _segment_camera_view(
+                cam_name: str, frame: RGBDFrame
+            ) -> list[ViewDetection3D]:
+                if self._stop_event.is_set():
+                    return []
+                rm = frame.robot_mask
+                dets_2d = self._segmenter.segment(
+                    frame,
+                    expected_labels=expected_labels,
+                    robot_mask=rm,
+                )
+                if self._stop_event.is_set():
+                    return []
                 cam_origin = np.asarray(frame.calibration.extrinsic_c2w, dtype=np.float64)[:3, 3]
+                cam_dets: list[ViewDetection3D] = []
                 for det in dets_2d:
-                    pts = back_project_mask(det.mask, frame.depth, frame.calibration)
+                    pts = back_project_mask(
+                        det.mask, frame.depth, frame.calibration, robot_mask=rm
+                    )
                     if len(pts) == 0:
                         continue
-                    ring_z = estimate_surrounding_ring_z(det.mask, frame.depth, frame.calibration)
-                    view_detections.append(
+                    ring_z = estimate_surrounding_ring_z(
+                        det.mask, frame.depth, frame.calibration, robot_mask=rm
+                    )
+                    cam_dets.append(
                         ViewDetection3D(
                             cam_name=cam_name,
                             label=det.label,
@@ -697,6 +857,43 @@ class PerceptionDaemon:
                             area_px=det.area,
                         )
                     )
+                return cam_dets
+
+            view_detections: list[ViewDetection3D] = []
+            if self._parallel_cameras and len(segmentable_frames) > 1:
+                executor = self._get_camera_executor(len(segmentable_frames))
+                futures = [
+                    executor.submit(_segment_camera_view, cam_name, frame)
+                    for cam_name, frame in segmentable_frames.items()
+                ]
+                for fut in futures:
+                    while True:
+                        if self._stop_event.is_set():
+                            for f in futures:
+                                f.cancel()
+                            return
+                        try:
+                            cam_dets = fut.result(timeout=0.05)
+                            break
+                        except FuturesTimeoutError:
+                            continue
+                        except Exception:
+                            if self._stop_event.is_set():
+                                for f in futures:
+                                    f.cancel()
+                                return
+                            for f in futures:
+                                f.cancel()
+                            raise
+                    view_detections.extend(cam_dets)
+            else:
+                for cam_name, frame in segmentable_frames.items():
+                    if self._stop_event.is_set():
+                        return
+                    view_detections.extend(_segment_camera_view(cam_name, frame))
+
+            if self._stop_event.is_set():
+                return
 
             existing_objects = self.registry.get_objects()
             fused_obs: list[FusedObservation3D] = fuse_multiview_detections(

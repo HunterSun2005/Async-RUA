@@ -15,8 +15,9 @@ import base64
 import hashlib
 import io
 import math
+import re
+import socket
 import threading
-import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Optional, Protocol, Sequence, runtime_checkable
@@ -31,6 +32,13 @@ from async_rua.contracts.types import RGBDFrame
 from .geometry_3d import MIN_PIXELS, back_project_pixels, back_project_world_z
 
 DEFAULT_SAM3_URL = "http://127.0.0.1:18300"
+DEFAULT_SAM3_TIMEOUT_S: float = 3.0
+
+#: Matching `harness/src/rua_harness/vision/rgbd.py`:
+#: An outline lying this much on the robot, with a score below ROBOT_SCORE, shows the robot.
+ON_ROBOT: float = 0.5
+ROBOT_SCORE: float = 0.5
+SAME_OUTLINE_IOU: float = 0.85
 
 DEFAULT_BENCHMARK_LABELS: tuple[str, ...] = (
     "red_cube",
@@ -45,6 +53,329 @@ DEFAULT_BENCHMARK_LABELS: tuple[str, ...] = (
     "purple_pad",
     "divider",
 )
+
+# ---------------------------------------------------------------------------
+# Pure natural-language instruction -> semantic object query label extractor
+# (ZERO simulator / TaskSpec.objects access)
+# ---------------------------------------------------------------------------
+
+_COLOR_MODIFIERS: tuple[str, ...] = (
+    "red",
+    "green",
+    "blue",
+    "yellow",
+    "orange",
+    "purple",
+    "black",
+    "white",
+    "gray",
+    "grey",
+    "brown",
+    "pink",
+    "silver",
+    "gold",
+    "beige",
+    "tan",
+    "cyan",
+    "teal",
+    "magenta",
+    "navy",
+    "dark",
+    "light",
+)
+
+_COMPOUND_COLOR_RE = re.compile(
+    r"\b("
+    + "|".join(_COLOR_MODIFIERS)
+    + r")\s+and\s+("
+    + "|".join(_COLOR_MODIFIERS)
+    + r")\s+([a-z][a-z0-9_-]*)\b"
+)
+
+_MULTIWORD_SEPARATORS: tuple[str, ...] = (
+    "to the front of",
+    "to the back of",
+    "to the left of",
+    "to the right of",
+    "at the front of",
+    "at the back of",
+    "at the top of",
+    "at the bottom of",
+    "in the middle of",
+    "in the center of",
+    "in the centre of",
+    "on the left of",
+    "on the right of",
+    "on the side of",
+    "on top of",
+    "in front of",
+    "next to",
+    "close to",
+    "near to",
+    "away from",
+    "far from",
+    "adjacent to",
+    "out of",
+    "inside of",
+    "outside of",
+    "pick up",
+    "picks up",
+    "picking up",
+    "put down",
+    "put back",
+    "place down",
+    "place back",
+    "set down",
+    "set the",
+    "set a",
+    "set an",
+    "set it",
+    "set them",
+    "press the",
+    "press a",
+    "lift up",
+    "move back",
+    "move away",
+    "pull open",
+    "push open",
+    "pull out",
+    "push in",
+    "slide out",
+    "slide in",
+    "turn on",
+    "turn off",
+    "switch on",
+    "switch off",
+    "take out",
+    "drop off",
+    "stack up",
+    "line up",
+    "open up",
+    "close up",
+)
+
+_MULTIWORD_SEP_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(p) for p in _MULTIWORD_SEPARATORS) + r")\b"
+)
+
+_SINGLE_WORD_SEPARATORS: frozenset[str] = frozenset(
+    {
+        # Manipulation & general verbs (omitting object-noun homonyms like can/stand/press/switch/set)
+        "pick", "picks", "picking", "picked",
+        "place", "places", "placing", "placed",
+        "put", "puts", "putting",
+        "stack", "stacks", "stacking", "stacked",
+        "sort", "sorts", "sorting", "sorted",
+        "lift", "lifts", "lifting", "lifted",
+        "move", "moves", "moving", "moved",
+        "push", "pushes", "pushing", "pushed",
+        "pull", "pulls", "pulling", "pulled",
+        "open", "opens", "opening", "opened",
+        "close", "closes", "closing", "closed",
+        "shut", "shuts", "shutting",
+        "turn", "turns", "turning", "turned",
+        "drop", "drops", "dropping", "dropped",
+        "grasp", "grasps", "grasping", "grasped",
+        "grab", "grabs", "grabbing", "grabbed",
+        "take", "takes", "taking", "taken",
+        "insert", "inserts", "inserting", "inserted",
+        "slide", "slides", "sliding",
+        "pour", "pours", "pouring", "poured",
+        "hold", "holds", "holding", "held",
+        "bring", "brings", "bringing",
+        "carry", "carries", "carrying",
+        "hang", "hangs", "hanging",
+        "flip", "flips", "flipping",
+        "rotate", "rotates", "rotating",
+        "align", "aligns", "aligning",
+        "avoid", "avoids", "avoiding",
+        "reach", "reaches", "reaching",
+        "approach", "approaches", "approaching",
+        "release", "releases", "releasing",
+        "use", "uses", "using",
+        "keep", "keeps", "keeping",
+        "make", "makes", "making",
+        "ensure", "ensures",
+        "leave", "leaves", "leaving",
+        "is", "are", "was", "were", "be", "being", "been",
+        "has", "have", "had", "do", "does", "did",
+        "should", "would", "could", "will", "must",
+        # Prepositions & directional particles
+        "on", "onto", "in", "into", "inside", "outside",
+        "over", "under", "underneath", "beneath", "above", "below",
+        "between", "among", "beside", "behind", "near",
+        "from", "to", "toward", "towards", "at", "of",
+        "with", "without", "by", "for", "through", "across",
+        "around", "against", "along", "via", "as", "than",
+        "up", "down", "off", "out", "away",
+        # Conjunctions, pronouns & manner adverbs
+        "and", "or", "but", "then", "also", "while", "when", "where",
+        "until", "after", "before", "if", "so", "that", "which", "who",
+        "it", "its", "them", "they", "their", "there", "here",
+        "you", "your", "we", "our",
+        "safely", "squarely", "carefully", "gently", "slowly", "quickly",
+        "directly", "cleanly", "neatly", "firmly", "completely", "fully",
+        "upright", "straight", "again", "finally",
+    }
+)
+
+_LEADING_DETERMINERS: frozenset[str] = frozenset(
+    {
+        "the", "a", "an", "both", "all", "each", "every", "either", "neither",
+        "some", "any", "other", "another", "this", "that", "these", "those",
+        "my", "your", "its", "their", "one", "two", "three", "four", "same",
+    }
+)
+
+_POSITIONAL_MODIFIERS: frozenset[str] = frozenset(
+    {
+        "left", "right", "leftmost", "rightmost",
+        "top", "bottom", "middle", "mid", "central", "center", "centre",
+        "front", "back", "rear", "upper", "lower", "inner", "outer",
+        "nearest", "closest", "farthest", "furthest",
+        "first", "second", "third", "last",
+        "nearby", "adjacent", "opposite", "remaining",
+    }
+)
+
+_NON_OBJECT_HEADS: frozenset[str] = frozenset(
+    {
+        "arm", "gripper", "hand", "finger", "fingers", "robot", "eef",
+        "table", "tabletop", "floor", "ground", "surface", "workspace",
+        "scene", "camera", "view", "side", "edge", "corner", "spot",
+        "position", "location", "area", "way",
+    }
+)
+
+_BARE_ADJECTIVES: frozenset[str] = frozenset(
+    set(_COLOR_MODIFIERS)
+    | _POSITIONAL_MODIFIERS
+    | {
+        "wooden", "metal", "metallic", "plastic", "glass", "ceramic", "porcelain",
+        "small", "large", "big", "little", "tall", "short", "wide", "narrow",
+        "flat", "round", "square", "high", "low", "clean", "dirty", "empty",
+        "full", "open", "closed", "shut", "ready", "done", "safe", "clear",
+        "level", "new", "old", "heavy",
+    }
+)
+
+_GENERIC_UMBRELLA_PLURALS: frozenset[str] = frozenset(
+    {
+        "objects", "items", "things", "pieces", "blocks", "cubes",
+        "targets", "obstacles", "shapes",
+    }
+)
+
+_PUNCT_SPLIT_RE = re.compile(r"[,.;:!?()\[\]\"/]+")
+_POSSESSIVE_RE = re.compile(r"'s\b")
+_SINGLE_SEP_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(w) for w in sorted(_SINGLE_WORD_SEPARATORS, key=len, reverse=True)) + r")\b"
+)
+
+
+def extract_query_labels_from_instruction(instruction: str) -> list[str]:
+    """Extract semantic object query labels strictly from a natural-language task instruction.
+
+    Operates purely on the instruction string via clean regex / noun-phrase chunking
+    (ZERO access to simulator ground truth or ``TaskSpec.objects``):
+    - Preserves explicit benchmark snake_case identifiers (e.g. ``red_cube``,
+      ``green_cylinder``, ``blue_zone``, ``yellow_tray``, ``orange_block``, ``purple_pad``)
+      and canonical obstacle names (e.g. ``divider`` from ``central gray divider wall``).
+    - Extracts visual appearance noun phrases for LIBERO / real-world instructions
+      (e.g. ``"black bowl"``, ``"wooden cabinet"``, ``"red mug"``, ``"plate"``,
+      ``"drawer"``, ``"butter"``, ``"cream cheese"``, ``"yellow and white mug"``).
+    - Returns deduplicated labels preserving order of appearance.
+    """
+    if not instruction or not instruction.strip():
+        return []
+
+    text = instruction.strip().lower()
+    # Split possessive "'s" (e.g. "wooden cabinet's drawer" -> "wooden cabinet | drawer")
+    text = _POSSESSIVE_RE.sub(" | ", text)
+    # Remove stray quotes/apostrophes and turn clause punctuation into delimiters
+    text = text.replace("'", " ")
+    text = _PUNCT_SPLIT_RE.sub(" | ", text)
+
+    # Protect multi-color appearance compounds like "yellow and white mug" before splitting on "and"
+    # (uses word-character sentinel so `\band\b` does not match inside it)
+    text = _COMPOUND_COLOR_RE.sub(
+        lambda m: f"{m.group(1)}__and__{m.group(2)} {m.group(3)}", text
+    )
+
+    # Split on multi-word spatial prepositions and phrasal verbs first, then single-word separators
+    text = _MULTIWORD_SEP_RE.sub(" | ", text)
+    text = _SINGLE_SEP_RE.sub(" | ", text)
+
+    raw_candidates: list[str] = []
+    for chunk in text.split("|"):
+        tokens = [tok.strip("-") for tok in chunk.split() if tok.strip("-")]
+        # Strip leading determiners, quantifiers, numbers, and spatial/positional modifiers
+        while tokens and (
+            tokens[0] in _LEADING_DETERMINERS
+            or tokens[0] in _POSITIONAL_MODIFIERS
+            or tokens[0].isdigit()
+        ):
+            tokens.pop(0)
+        # Strip trailing positional/adverb particles (e.g. "table center", "bowl back", "stove top")
+        while tokens and (
+            tokens[-1] in _POSITIONAL_MODIFIERS
+            or tokens[-1] in _LEADING_DETERMINERS
+        ):
+            tokens.pop()
+        if not tokens:
+            continue
+
+        # Restore protected compound-color joins
+        restored_tokens: list[str] = []
+        for tok in tokens:
+            if "__and__" in tok:
+                parts = tok.split("__and__")
+                for idx, part in enumerate(parts):
+                    if idx > 0:
+                        restored_tokens.append("and")
+                    if part:
+                        restored_tokens.append(part)
+            else:
+                restored_tokens.append(tok)
+        tokens = [t for t in restored_tokens if t]
+        if not tokens:
+            continue
+
+        # Canonicalize benchmark obstacle phrases like "gray divider wall" -> "divider"
+        if "divider" in tokens and tokens[-1] in ("divider", "wall", "barrier", "panel"):
+            phrase = "divider"
+        else:
+            phrase = " ".join(tokens)
+
+        head = tokens[-1]
+        # Reject robot body parts & workspace background surfaces (unless explicit snake_case label)
+        if "_" not in phrase:
+            if head in _NON_OBJECT_HEADS:
+                continue
+            if len(tokens) == 1 and (head in _BARE_ADJECTIVES or len(head) <= 1):
+                continue
+
+        raw_candidates.append(phrase)
+
+    # Suppress generic umbrella plural intros (e.g. "Sort both blocks: ...") when specific labels exist
+    specific = [c for c in raw_candidates if c not in _GENERIC_UMBRELLA_PLURALS]
+    filtered = specific if specific else raw_candidates
+
+    # Deduplicate preserving order
+    seen: set[str] = set()
+    out: list[str] = []
+    for label in filtered:
+        if label not in seen:
+            seen.add(label)
+            out.append(label)
+    return out
+
+
+def _mask_iou(a: np.ndarray, b: np.ndarray) -> float:
+    inter = int(np.count_nonzero(a & b))
+    if inter == 0:
+        return 0.0
+    return float(inter) / float(np.count_nonzero(a | b))
 
 
 @dataclass(slots=True)
@@ -133,6 +464,8 @@ class ColorDepthSegmenter:
     and optional robot masks.
     """
 
+    thread_safe: bool = True
+
     def __init__(
         self,
         *,
@@ -181,8 +514,12 @@ class ColorDepthSegmenter:
         world_z, valid_d = back_project_world_z(depth, frame.calibration)
 
         eligible = valid_d & (world_z >= self.table_z - 0.03) & (world_z <= self.table_z + self.max_object_z)
-        if robot_mask is not None:
-            eligible &= ~np.asarray(robot_mask, dtype=bool)
+        eff_robot_mask = robot_mask if robot_mask is not None else frame.robot_mask
+        if eff_robot_mask is not None:
+            rm = np.asarray(eff_robot_mask, dtype=bool)
+            if rm.shape != (h, w):
+                raise ValueError(f"robot_mask shape {rm.shape} != frame shape {(h, w)}")
+            eligible &= ~rm
 
         hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
         hue = hsv[:, :, 0]
@@ -708,6 +1045,10 @@ def sam3_image_id(rgb: np.ndarray) -> str:
     return digest.hexdigest()
 
 
+class _Sam3Cancelled(RuntimeError):
+    """Internal control-flow signal raised when `Sam3Segmenter.cancel_event` is set."""
+
+
 class Sam3Segmenter:
     """SAM3 HTTP segmenter speaking Fast-RUA's exact `services/sam3_server.py` protocol.
 
@@ -718,35 +1059,58 @@ class Sam3Segmenter:
       -> ``{"masks": [{"png_b64": ..., "score": float, "box": [x0, y0, x1, y1], "area": int}]}``
     """
 
+    thread_safe: bool = True
+
     def __init__(
         self,
         url: str = DEFAULT_SAM3_URL,
         *,
         default_prompts: Optional[Sequence[str]] = None,
-        timeout_s: float = 10.0,
+        request_timeout_s: Optional[float] = None,
+        timeout_s: Optional[float] = None,
         min_score: float = 0.25,
         max_masks_per_prompt: int = 4,
+        max_prompts_per_tick: Optional[int] = None,
         min_pixels: int = MIN_PIXELS,
         max_picture_share: float = 0.85,
+        on_robot_threshold: float = ON_ROBOT,
+        robot_score_threshold: float = ROBOT_SCORE,
         remember_images: int = 256,
+        cancel_event: Optional[threading.Event] = None,
         http_client: Optional[httpx.Client] = None,
         transport: Optional[httpx.BaseTransport] = None,
     ) -> None:
         self.url = url.rstrip("/")
         self.default_prompts = list(default_prompts or DEFAULT_BENCHMARK_LABELS)
-        self.timeout_s = float(timeout_s)
+        effective_timeout = (
+            float(request_timeout_s)
+            if request_timeout_s is not None
+            else (float(timeout_s) if timeout_s is not None else DEFAULT_SAM3_TIMEOUT_S)
+        )
+        self.request_timeout_s = effective_timeout
+        self.timeout_s = effective_timeout
         self.min_score = float(min_score)
         self.max_masks_per_prompt = int(max_masks_per_prompt)
+        if max_prompts_per_tick is not None and int(max_prompts_per_tick) <= 0:
+            raise ValueError(f"max_prompts_per_tick must be positive, got {max_prompts_per_tick}")
+        self.max_prompts_per_tick: Optional[int] = (
+            int(max_prompts_per_tick) if max_prompts_per_tick is not None else None
+        )
         self.min_pixels = int(min_pixels)
         self.max_picture_share = float(max_picture_share)
+        self.on_robot_threshold = float(on_robot_threshold)
+        self.robot_score_threshold = float(robot_score_threshold)
         self._remember = int(remember_images)
+        self.cancel_event: threading.Event = (
+            cancel_event if cancel_event is not None else threading.Event()
+        )
         self._owns_client = http_client is None
         if http_client is not None:
             self._http = http_client
         else:
             kwargs: dict[str, Any] = {
                 "base_url": self.url,
-                "timeout": self.timeout_s,
+                "timeout": self.request_timeout_s,
                 "trust_env": False,
             }
             if transport is not None:
@@ -767,15 +1131,76 @@ class Sam3Segmenter:
         except Exception:
             return False
 
+    def cancel(self) -> None:
+        """Signal all in-flight SAM3 prompt sweeps and retries to abort immediately."""
+        self.cancel_event.set()
+        self._abort_active_sockets()
+
+    def reset_cancel(self) -> None:
+        """Clear cancellation state before restarting a daemon."""
+        self.cancel_event.clear()
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self.cancel_event.is_set()
+
+    def _abort_active_sockets(self) -> None:
+        """Best-effort shutdown of active HTTP sockets so blocked reads wake immediately."""
+        try:
+            transport = getattr(self._http, "_transport", None)
+            pool = getattr(transport, "_pool", None)
+            connections = getattr(pool, "connections", None)
+            if connections is None:
+                return
+            for conn in list(connections):
+                inner = getattr(conn, "_connection", None)
+                stream = (
+                    getattr(inner, "_network_stream", None)
+                    if inner is not None
+                    else getattr(conn, "_network_stream", None)
+                )
+                sock = getattr(stream, "_sock", None)
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+
     def close(self) -> None:
+        self.cancel()
         if self._owns_client:
-            self._http.close()
+            try:
+                self._http.close()
+            except Exception:
+                pass
 
     def __enter__(self) -> "Sam3Segmenter":
         return self
 
     def __exit__(self, *exc: Any) -> None:
         self.close()
+
+    def _prepare_prompts(self, raw_prompts: Sequence[str]) -> list[tuple[str, str]]:
+        """Deduplicate prompts preserving order and apply optional `max_prompts_per_tick` cap."""
+        seen: set[str] = set()
+        prepared: list[tuple[str, str]] = []
+        for raw in raw_prompts:
+            label = str(raw).strip()
+            if not label:
+                continue
+            text_prompt = " ".join(label.replace("_", " ").split())
+            if not text_prompt:
+                continue
+            norm = text_prompt.lower()
+            if norm in seen:
+                continue
+            seen.add(norm)
+            prepared.append((label, text_prompt))
+            if self.max_prompts_per_tick is not None and len(prepared) >= self.max_prompts_per_tick:
+                break
+        return prepared
 
     def segment(
         self,
@@ -784,62 +1209,108 @@ class Sam3Segmenter:
         expected_labels: Optional[list[str]] = None,
         robot_mask: Optional[np.ndarray] = None,
     ) -> list[Detection2D]:
+        if self.cancel_event.is_set():
+            return []
         rgb = np.ascontiguousarray(np.asarray(frame.rgb, dtype=np.uint8))
         if rgb.ndim != 3 or rgb.shape[2] != 3:
             raise ValueError(f"Expected (H, W, 3) uint8 RGB image, got {rgb.shape}")
         h, w = rgb.shape[:2]
+        eff_robot_mask = robot_mask if robot_mask is not None else frame.robot_mask
+        rm: Optional[np.ndarray] = None
+        if eff_robot_mask is not None:
+            rm = np.asarray(eff_robot_mask, dtype=bool)
+            if rm.shape != (h, w):
+                raise ValueError(f"robot_mask shape {rm.shape} != frame shape {(h, w)}")
+
         max_pixels = int(self.max_picture_share * h * w)
-        prompts = list(expected_labels) if expected_labels else list(self.default_prompts)
+        raw_prompts = list(expected_labels) if expected_labels else list(self.default_prompts)
+        prompts = self._prepare_prompts(raw_prompts)
         if not prompts:
             return []
 
         key = sam3_image_id(rgb)
-        if not self._has(key):
-            self._upload(rgb, key)
-
         detections: list[Detection2D] = []
-        for label in prompts:
-            text_prompt = label.replace("_", " ").strip()
-            body = {
-                "image_id": key,
-                "text": text_prompt,
-                "max_masks": self.max_masks_per_prompt,
-                "min_score": self.min_score,
-            }
-            status, data = self._post("/segment", body)
-            if status == 404 and data.get("error") == "unknown image":
-                self._forget(key)
+        try:
+            if self.cancel_event.is_set():
+                return []
+            if not self._has(key):
                 self._upload(rgb, key)
-                status, data = self._post("/segment", body)
-            if status != 200:
-                raise RuntimeError(f"SAM3 /segment failed ({status}): {data.get('error', data)}")
 
-            for entry in data.get("masks", []):
-                mask = self._decode_mask(entry["png_b64"], h, w)
-                if robot_mask is not None:
-                    mask = mask & ~np.asarray(robot_mask, dtype=bool)
-                area = int(np.count_nonzero(mask))
-                if area < self.min_pixels or area > max_pixels:
-                    continue
-                score = float(entry.get("score", 0.0))
-                if score < self.min_score:
-                    continue
-                raw_box = entry.get("box")
-                bbox_2d = (
-                    (int(raw_box[0]), int(raw_box[1]), int(raw_box[2]), int(raw_box[3]))
-                    if raw_box is not None and len(raw_box) == 4
-                    else _mask_bbox(mask)
-                )
-                detections.append(
-                    Detection2D(
-                        label=label,
-                        mask=mask,
-                        score=score,
-                        color_rgb=_median_rgb_norm(rgb, mask),
-                        bbox_2d=bbox_2d,
-                        area=area,
+            for label, text_prompt in prompts:
+                if self.cancel_event.is_set():
+                    return []
+                body = {
+                    "image_id": key,
+                    "text": text_prompt,
+                    "max_masks": self.max_masks_per_prompt,
+                    "min_score": self.min_score,
+                }
+                status, data = self._post("/segment", body)
+                if status == 404 and data.get("error") == "unknown image":
+                    if self.cancel_event.is_set():
+                        return []
+                    self._forget(key)
+                    self._upload(rgb, key)
+                    status, data = self._post("/segment", body)
+                if status != 200:
+                    raise RuntimeError(
+                        f"SAM3 /segment failed ({status}): {data.get('error', data)}"
                     )
+
+                raw_entries = sorted(
+                    data.get("masks", []),
+                    key=lambda e: -float(e.get("score", 0.0)),
                 )
+                kept_prompt_masks: list[np.ndarray] = []
+                for entry in raw_entries:
+                    score = float(entry.get("score", 0.0))
+                    if score < self.min_score:
+                        continue
+                    raw_mask = self._decode_mask(entry["png_b64"], h, w)
+                    raw_area = int(np.count_nonzero(raw_mask))
+                    if raw_area < self.min_pixels or raw_area > max_pixels:
+                        continue
+                    if rm is not None:
+                        robot_overlap = int(np.count_nonzero(raw_mask & rm))
+                        if (
+                            robot_overlap >= self.on_robot_threshold * raw_area
+                            and score < self.robot_score_threshold
+                        ):
+                            continue
+                        mask = raw_mask & ~rm
+                        area = int(np.count_nonzero(mask))
+                        if area < self.min_pixels or area > max_pixels:
+                            continue
+                    else:
+                        mask = raw_mask
+                        area = raw_area
+                    if any(_mask_iou(mask, prev) > SAME_OUTLINE_IOU for prev in kept_prompt_masks):
+                        continue
+                    kept_prompt_masks.append(mask)
+                    raw_box = entry.get("box")
+                    if rm is not None and area != raw_area:
+                        bbox_2d = _mask_bbox(mask)
+                    elif raw_box is not None and len(raw_box) == 4:
+                        bbox_2d = (
+                            int(raw_box[0]),
+                            int(raw_box[1]),
+                            int(raw_box[2]),
+                            int(raw_box[3]),
+                        )
+                    else:
+                        bbox_2d = _mask_bbox(mask)
+                    detections.append(
+                        Detection2D(
+                            label=label,
+                            mask=mask,
+                            score=score,
+                            color_rgb=_median_rgb_norm(rgb, mask),
+                            bbox_2d=bbox_2d,
+                            area=area,
+                        )
+                    )
+        except _Sam3Cancelled:
+            return []
 
         return detections
 
@@ -855,6 +1326,8 @@ class Sam3Segmenter:
             self._known.pop(key, None)
 
     def _upload(self, rgb: np.ndarray, key: str) -> None:
+        if self.cancel_event.is_set():
+            raise _Sam3Cancelled()
         body = {
             "rgb_b64": base64.b64encode(memoryview(rgb).cast("B")).decode("ascii"),
             "shape": [int(rgb.shape[0]), int(rgb.shape[1])],
@@ -871,9 +1344,12 @@ class Sam3Segmenter:
                 self._known.popitem(last=False)
 
     def _post(self, path: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if self.cancel_event.is_set():
+            raise _Sam3Cancelled()
         status, data = self._request("POST", path, body)
-        if status == 503 and "out of memory" in str(data.get("error", "")):
-            time.sleep(0.5)
+        if status == 503:
+            if self.cancel_event.wait(0.5):
+                raise _Sam3Cancelled()
             status, data = self._request("POST", path, body)
         return status, data
 
@@ -885,19 +1361,30 @@ class Sam3Segmenter:
     ) -> tuple[int, dict[str, Any]]:
         resp: Optional[httpx.Response] = None
         for attempt in (1, 2):
+            if self.cancel_event.is_set():
+                raise _Sam3Cancelled()
             try:
                 resp = self._http.request(method, path, json=body)
                 break
             except httpx.TimeoutException as exc:
+                if self.cancel_event.is_set():
+                    raise _Sam3Cancelled() from exc
                 raise ConnectionError(
-                    f"SAM3 service at {self.url} timed out after {self.timeout_s:g}s"
+                    f"SAM3 service at {self.url} timed out after {self.request_timeout_s:g}s"
                 ) from exc
             except httpx.TransportError as exc:
+                if self.cancel_event.is_set():
+                    raise _Sam3Cancelled() from exc
                 if attempt == 2:
                     raise ConnectionError(
                         f"SAM3 service at {self.url} unreachable ({type(exc).__name__}: {exc})"
                     ) from exc
-                time.sleep(0.1)
+                if self.cancel_event.wait(0.1):
+                    raise _Sam3Cancelled() from exc
+            except (httpx.HTTPError, OSError, RuntimeError) as exc:
+                if self.cancel_event.is_set():
+                    raise _Sam3Cancelled() from exc
+                raise
         assert resp is not None
         try:
             data = resp.json()

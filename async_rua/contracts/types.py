@@ -185,6 +185,7 @@ class RGBDFrame:
     rgb_jpeg: bytes
     calibration: CameraCalibration
     frame_seq: int = 0
+    robot_mask: Optional[Any] = None  # np.ndarray (H, W) bool: robot's own pixels
 
 
 @dataclass(slots=True)

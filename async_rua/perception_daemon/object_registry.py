@@ -146,7 +146,8 @@ class ObjectRegistry:
     def _allocate_id(self, label: str) -> str:
         count = self._label_counters.get(label, 0) + 1
         self._label_counters[label] = count
-        return f"track_{label}_{count}"
+        safe_label = "_".join(label.strip().split()) or "object"
+        return f"track_{safe_label}_{count}"
 
     def _is_held_by_gripper(
         self,

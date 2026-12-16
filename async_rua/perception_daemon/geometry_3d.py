@@ -246,7 +246,10 @@ def back_project_mask(
     d_crop = np.asarray(depth[y0:y1, x0:x1])
     m = mask_bool[y0:y1, x0:x1] & valid_depth_mask(d_crop)
     if robot_mask is not None:
-        m &= ~np.asarray(robot_mask[y0:y1, x0:x1], dtype=bool)
+        rm = np.asarray(robot_mask, dtype=bool)
+        if rm.shape != mask_bool.shape:
+            raise ValueError(f"robot_mask shape {rm.shape} != mask shape {mask_bool.shape}")
+        m &= ~rm[y0:y1, x0:x1]
     count = int(np.count_nonzero(m))
     if count == 0:
         return np.zeros((0, 3), dtype=np.float64)
@@ -295,7 +298,10 @@ def estimate_surrounding_ring_z(
     d_crop = np.asarray(depth[y0:y1, x0:x1])
     band = far & ~near & valid_depth_mask(d_crop)
     if robot_mask is not None:
-        band &= ~np.asarray(robot_mask[y0:y1, x0:x1], dtype=bool)
+        rm = np.asarray(robot_mask, dtype=bool)
+        if rm.shape != mask_bool.shape:
+            raise ValueError(f"robot_mask shape {rm.shape} != mask shape {mask_bool.shape}")
+        band &= ~rm[y0:y1, x0:x1]
     vs, us = np.nonzero(band)
     if len(us) < MIN_PIXELS:
         return None
@@ -347,11 +353,11 @@ def estimate_3d_box_and_centroid(
     - Uses robust percentile bounds (``LOW_Q``..``HIGH_Q``) in the XY footprint rather than
       raw point median, preventing front side-face pixel density from pulling the XY center
       toward the camera.
-    - For tabletop resting objects (not held by the gripper, ``z_max <= table_z + 0.12``,
-      and not stacked on another object), anchors ``z_base = table_z`` (matching Fast-RUA
-      ``TOP_ONLY_M``) so ``cz = 0.5 * (table_z + z_max)`` and ``dz = z_max - table_z`` stay
-      stable even when the wrist camera sees only the top surface or the arm partially blocks
-      the lower side faces in ``agentview``.
+    - When ``ring_zs`` (surrounding surface heights computed outside ``robot_mask``) are
+      available and lie cleanly beneath the object top, anchors resting / top-only objects
+      to ``support_z = surrounding_ring_z`` (supporting raised shelves, plates, and counters
+      in LIBERO as well as flat tabletops), falling back to ``table_z`` only when surrounding
+      ring depth is unavailable.
     - Preserves accurate elevated z for held objects (within 4 cm XY of a holding gripper)
       and stacked objects (``z_min > table_z + 0.035`` directly above another object).
     """
@@ -445,12 +451,23 @@ def estimate_3d_box_and_centroid(
     z_max = float(z_hi)
     vis_dz = max(0.0, z_max - z_min_raw)
 
+    has_ring_support = False
     support_z = table_z
     if ring_zs:
-        valid_rings = [rz for rz in ring_zs if math.isfinite(rz)]
+        valid_rings = [
+            float(rz)
+            for rz in ring_zs
+            if math.isfinite(rz)
+            and rz < z_max - 0.004
+            and rz <= z_min_raw + 0.015
+            and rz >= table_z - 0.015
+        ]
         if valid_rings:
             ring_med = float(np.median(valid_rings))
-            if ring_med < z_max - 0.008 and ring_med >= table_z - 0.015:
+            has_ring_support = True
+            if abs(ring_med - table_z) <= 0.005:
+                support_z = table_z
+            else:
                 support_z = max(table_z, ring_med)
 
     is_held = (
@@ -460,9 +477,9 @@ def estimate_3d_box_and_centroid(
     )
 
     if is_flat_hint:
-        z_base = max(table_z, min(z_min_raw, z_max))
-        if z_base - table_z < 0.010:
-            z_base = table_z
+        z_base = max(support_z, min(z_min_raw, z_max))
+        if z_base - support_z < 0.010:
+            z_base = support_z
         height = max(0.002, z_max - z_base)
         cz = z_base + 0.5 * height
     elif stacked_support_z is not None and z_min_raw > table_z + 0.035:
@@ -470,12 +487,19 @@ def estimate_3d_box_and_centroid(
         z_base = max(table_z, float(stacked_support_z))
         height = max(0.004, z_max - z_base)
         cz = z_base + 0.5 * height
-    elif not is_held and (z_max - table_z) <= 0.12 and z_max > table_z + 0.004:
-        # Tabletop resting object (not held by gripper, not stacked): anchor lower z bound
-        # to table_z so top-down wrist views or partially arm-occluded views never bias z upward.
-        z_base = table_z
+    elif (
+        not is_held
+        and (z_max - support_z) <= 0.12
+        and z_max > support_z + 0.004
+        and (has_ring_support or (z_max - table_z) <= 0.12)
+    ):
+        # Resting object (not held by gripper, not stacked): anchor lower z bound to
+        # surrounding surface `support_z` (from ring depth when available, falling back to
+        # `table_z` only when ring depth is unavailable) so top-down wrist views, partially
+        # arm-occluded views, and raised shelves/plates stay accurate without upward bias.
+        z_base = support_z
         height = max(0.004, z_max - z_base)
-        cz = 0.5 * (table_z + z_max)
+        cz = 0.5 * (z_base + z_max)
     elif (
         not is_held
         and vis_dz < TOP_ONLY_THIN_M
@@ -486,7 +510,7 @@ def estimate_3d_box_and_centroid(
         height = max(0.004, z_max - z_base)
         cz = z_base + 0.5 * height
     else:
-        z_base = max(z_min_raw, table_z)
+        z_base = max(z_min_raw, support_z if has_ring_support else table_z)
         if not is_held and z_base > support_z and (z_base - support_z) <= 0.020 and (z_max - support_z) > 0.022:
             z_base = support_z
         height = max(0.004, z_max - z_base)
