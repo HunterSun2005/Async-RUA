@@ -530,6 +530,20 @@ _SAFE_NP_FUNCS: dict[str, Callable[..., Any]] = {
     "sum": lambda x: sum(x) if isinstance(x, (list, tuple, _SafeVec)) else x,
 }
 
+def _safe_range(*a: Any) -> list[int]:
+    if not (1 <= len(a) <= 3):
+        return []
+    r = range(*(int(v) for v in a))
+    # Slice the lazy `range` object BEFORE materializing to prevent OOM/DoS on e.g. `range(10**9)`.
+    return list(r[:_MAX_LOOP_ITERS])
+
+
+def _wrap_yaw_rad(rad: float) -> float:
+    """Wrap angle in radians cleanly into `[-math.pi, math.pi]`."""
+    wrapped = ((float(rad) + math.pi) % (2.0 * math.pi)) - math.pi
+    return max(-math.pi, min(math.pi, round(wrapped, 6)))
+
+
 _SAFE_BUILTINS: dict[str, Callable[..., Any]] = {
     "abs": abs,
     "min": min,
@@ -543,7 +557,7 @@ _SAFE_BUILTINS: dict[str, Callable[..., Any]] = {
     "list": lambda x=(): list(x),
     "tuple": lambda x=(): tuple(x),
     "sum": sum,
-    "range": lambda *a: list(range(*(int(v) for v in a)))[:_MAX_LOOP_ITERS],
+    "range": _safe_range,
 }
 
 
@@ -1054,9 +1068,9 @@ class _PureASTCompiler:
         if _is_number(speed):
             extra["speed_mps"] = round(float(speed), 4)
         if _is_number(kw_args.get("yaw_rad")):
-            extra["yaw_rad"] = round(float(kw_args["yaw_rad"]), 6)
+            extra["yaw_rad"] = _wrap_yaw_rad(float(kw_args["yaw_rad"]))
         elif _is_number(kw_args.get("yaw")):
-            extra["yaw_rad"] = round(math.radians(float(kw_args["yaw"])), 6)
+            extra["yaw_rad"] = _wrap_yaw_rad(math.radians(float(kw_args["yaw"])))
 
         blend = kw_args.get("blend_radius_m")
         blend_radius_m = float(blend) if _is_number(blend) else self.default_blend_radius_m

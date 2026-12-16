@@ -364,14 +364,13 @@ def parse_action_commands(
                 if compiled:
                     commands.extend(compiled)
                     continue
-                if protocol_mode == "fast_rua_python" and norm_name in ("python", "finish"):
+                if norm_name in ("python", "finish"):
                     continue
 
             cmd = _command_from_obj({"name": name.strip(), "args": args_obj}, epoch_id=epoch_id)
             if cmd is not None:
                 commands.append(cmd)
-        if commands or protocol_mode == "fast_rua_python":
-            return commands
+        return commands
 
     # Mode A fallback: raw ```python ... ``` cell without XML/JSON tool wrapper.
     if protocol_mode == "fast_rua_python" and raw_text:

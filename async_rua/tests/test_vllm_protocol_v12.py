@@ -561,6 +561,51 @@ def test_python_compiler_syntax_errors_and_security_rejection(tmp_path: Path) ->
 
     assert not pwn_file.exists()
 
+    # Regression #1: `range(10**9)` must slice lazily in O(1) time/memory (no OOM/DoS).
+    t0 = time.monotonic()
+    dos_cmds = compile_python_cell_to_commands(
+        "for i in range(10**9):\n    pass\nrobot.goto([0.45, 0.0, 0.20])",
+        epoch_id=1,
+    )
+    assert (time.monotonic() - t0) < 0.5
+    assert len(dos_cmds) == 1
+    assert dos_cmds[0].name == "move_to"
+
+    # Regression #2: `yaw=270` degrees wraps cleanly into `[-pi, pi]` (`-pi/2`) passing `validate_primitive_args`.
+    from async_rua.primitives.library import validate_primitive_args
+
+    yaw_cmds = compile_python_cell_to_commands(
+        "robot.goto([0.45, 0.0, 0.20], yaw=270)\nrobot.goto([0.45, 0.0, 0.20], yaw=-270)",
+        epoch_id=2,
+    )
+    assert len(yaw_cmds) == 2
+    assert yaw_cmds[0].args["yaw_rad"] == pytest.approx(-np.pi / 2.0, abs=1e-4)
+    assert yaw_cmds[1].args["yaw_rad"] == pytest.approx(np.pi / 2.0, abs=1e-4)
+    for c in yaw_cmds:
+        ok, reason = validate_primitive_args(c.name, c.args)
+        assert ok, reason
+
+    # Regression #3: Empty/read-only/unsafe `python(code)` tool calls NEVER leak bogus `name="python"`
+    # commands even when `protocol_mode != "fast_rua_python"` (both tool_calls and JSON `<tool_call>`).
+    from async_rua.scheduler import parse_action_commands
+
+    for mode in ("native_json", "native_tools", "fast_rua_python"):
+        for raw_tc_args in ('{"code": "robot.look(\'all\')"}', '{"code": "os.system(\'id\')"}'):
+            leaked = parse_action_commands(
+                "",
+                [{"id": "c1", "type": "function", "function": {"name": "python", "arguments": raw_tc_args}}],
+                epoch_id=1,
+                protocol_mode=mode,  # type: ignore[arg-type]
+            )
+            assert leaked == [], f"Unexpected leaked command in mode={mode}: {leaked}"
+        leaked_xml = parse_action_commands(
+            '<tool_call>{"name": "python", "arguments": {"code": "os.system(\'id\')"}}</tool_call>',
+            None,
+            epoch_id=1,
+            protocol_mode=mode,  # type: ignore[arg-type]
+        )
+        assert leaked_xml == [], f"Unexpected leaked JSON <tool_call> command in mode={mode}: {leaked_xml}"
+
 
 # ----------------------------------------------------------------------
 # 3. Dual-Mode PreemptableVLLMClient against Real Local aiohttp SSE Server
