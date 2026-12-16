@@ -933,9 +933,24 @@ class AsyncScheduler:
                             last_motion_end_ns = res.monotonic_ns if res.monotonic_ns > 0 else finish_ns
                         else:
                             last_motion_end_ns = finish_ns
+                        finished_cmd = active_cmd
                         active_cmd = None
                         active_cmd_started_holding = False
                         self._set_active_cmd(None)
+                        if (
+                            finished_cmd.name == "grasp"
+                            and not state.is_holding_object
+                            and pending_cmd_queue
+                        ):
+                            dropped_ids = [c.cmd_id for c in pending_cmd_queue]
+                            pending_cmd_queue.clear()
+                            self._record(
+                                "scheduler",
+                                "speculative_discarded",
+                                self.flush_guard.epoch_id,
+                                {"cmd_ids": dropped_ids, "reason": "grasp_not_holding"},
+                            )
+                            pending_trigger = "recovery"
                         if done_pending:
                             break
 
@@ -1173,6 +1188,7 @@ class AsyncScheduler:
                         staged_cmd = None
                         staged_wait_for_barrier_cmd_id = None
                         staged_requires_holding = None
+                        pending_cmd_queue.clear()
                     elif staged_wait_for_barrier_cmd_id is not None:
                         inflight = state.in_flight_cmd
                         if inflight is None or inflight.cmd_id != staged_wait_for_barrier_cmd_id:
@@ -1182,6 +1198,7 @@ class AsyncScheduler:
                             staged_wait_for_barrier_cmd_id = None
                             staged_requires_holding = None
                             if req_hold is True and not state.is_holding_object:
+                                pending_cmd_queue.clear()
                                 self._record(
                                     "scheduler",
                                     "speculative_discarded",
@@ -1194,6 +1211,7 @@ class AsyncScheduler:
                                 if ok:
                                     _dispatch_command(cmd_ready)
                                 else:
+                                    pending_cmd_queue.clear()
                                     pending_trigger = "interrupt_flush"
                     else:
                         ok, reason = self.flush_guard.validate_command(staged_cmd, state)
@@ -1204,6 +1222,7 @@ class AsyncScheduler:
                                 staged_cmd = cmd_ready
                         elif "stale_epoch" in reason or "estop" in reason:
                             staged_cmd = None
+                            pending_cmd_queue.clear()
                             pending_trigger = "interrupt_flush"
 
                 # Drain queued commands from multi-action cells (e.g. Mode A `python(code)`).
@@ -1228,9 +1247,20 @@ class AsyncScheduler:
                             break
                         inflight = state.in_flight_cmd
                         nxt = pending_cmd_queue[0]
-                        if nxt.tier == "T2_BARRIER" and inflight is not None and inflight.tier == "T2_BARRIER":
+                        if (
+                            nxt.tier == "T1_BLENDABLE"
+                            and inflight is not None
+                            and inflight.tier == "T1_BLENDABLE"
+                            and float(inflight.progress) < 0.5
+                        ):
                             pass
-                        elif nxt.name in ("wait", "keep_going") and (active_cmd is not None or inflight is not None):
+                        elif nxt.tier == "T2_BARRIER" and (
+                            active_cmd is not None or inflight is not None
+                        ):
+                            pass
+                        elif nxt.name in ("wait", "keep_going", "done") and (
+                            active_cmd is not None or inflight is not None
+                        ):
                             pass
                         else:
                             pending_cmd_queue.popleft()

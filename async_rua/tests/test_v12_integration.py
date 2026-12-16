@@ -53,13 +53,15 @@ from async_rua.contracts import (
     ActionCommand,
     CameraCalibration,
     CommandResult,
+    InferenceResponse,
     RGBDFrame,
     RobotHAL,
     RobotState,
     TaskSpec,
     now_ns,
 )
-from async_rua.contracts.mocks import MockRobotHAL
+from async_rua.contracts.mocks import MockPerceptionSource, MockRobotHAL
+from async_rua.context_manager import ThreeSectionContextManager
 from async_rua.flush_guard import EpochFlushGuard
 from async_rua.perception_daemon import (
     ColorDepthSegmenter,
@@ -67,9 +69,15 @@ from async_rua.perception_daemon import (
     extract_query_labels_from_instruction,
 )
 from async_rua.primitives import make_command
-from async_rua.recorder import CORE_STREAMS, TimelineReplayer
+from async_rua.recorder import CORE_STREAMS, TimelineRecorder, TimelineReplayer
 from async_rua.runner import AsyncRUARunner, RunnerConfig, _build_arg_parser
-from async_rua.scheduler import FAST_RUA_PYTHON_TOOLS, NATIVE_ASYNC_TOOLS
+from async_rua.scheduler import (
+    AsyncScheduler,
+    FAST_RUA_PYTHON_TOOLS,
+    NATIVE_ASYNC_TOOLS,
+    SchedulerConfig,
+    compile_python_cell_to_commands,
+)
 from async_rua.sim_wallclock import (
     LiberoRuaHarnessAdapter,
     MuJoCoWallClockHAL,
@@ -1181,5 +1189,182 @@ def test_runner_v12_config_cli_and_generic_hal_compatibility(
         finally:
             minimal_hal.stop()
             await server.stop()
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 5. Multi-Action Mode A Cell Ordering & Failed-Grasp Queue Purge Regression
+# ---------------------------------------------------------------------------
+
+
+def test_m2_multi_action_cell_ordering_and_failed_grasp_queue_purge() -> None:
+    """Verify M2 pending_cmd_queue preserves short-T1/T2 ordering and purges on failed grasp."""
+
+    async def _run() -> None:
+        task = TaskSpec(
+            task_id="multi_action_cell_regression",
+            instruction="Test multi-action Mode A cell execution and failed-grasp queue purge.",
+            objects=[],
+            goal={"type": "libero_env"},
+            timeout_s=15.0,
+            seed=0,
+        )
+
+        class _ScriptedCellClient:
+            def __init__(self, cells: list[str]) -> None:
+                self._cells = list(cells)
+                self.calls: int = 0
+                self.seen_triggers: list[str] = []
+
+            async def generate(
+                self,
+                messages: list[dict[str, Any]],
+                epoch_id: int,
+                request_id: str,
+                *,
+                snapshot: Any = None,
+                task_instruction: str = "",
+            ) -> InferenceResponse:
+                del snapshot, task_instruction
+                idx = self.calls
+                self.calls += 1
+                m = _TRIGGER_RE.search(_extract_user_text(messages))
+                self.seen_triggers.append(m.group(1) if m else "unknown")
+                if idx < len(self._cells):
+                    cmds = compile_python_cell_to_commands(self._cells[idx], epoch_id=epoch_id)
+                else:
+                    cmds = [make_command("done", epoch_id, {"summary": "script_finished"})]
+                return InferenceResponse(
+                    request_id=request_id,
+                    epoch_id=epoch_id,
+                    commands=cmds,
+                    raw_text=self._cells[idx] if idx < len(self._cells) else "done",
+                    latency_ms=5.0,
+                )
+
+            async def abort_request(self, request_id: str, reason: str = "epoch_changed") -> bool:
+                del request_id, reason
+                return False
+
+            async def abort_all(self, reason: str = "epoch_changed") -> int:
+                del reason
+                return 0
+
+            def get_ema_latency_ms(self) -> float:
+                return 25.0
+
+        # --- Case A: Short T1 (<= 280 ms) -> Short T1 -> T2 Barrier executes strictly in order ---
+        sim_a = FakeLiberoSim()
+        adapter_a = LiberoRuaHarnessAdapter(
+            sim=sim_a,
+            robot=FakeLiberoRobot(sim_a),
+            robot_factory=FakeLiberoRobot,
+            enable_rendering=False,
+        )
+        # Two short ~2.5 cm moves (each <= 280 ms CORNER_BLEND_REM_MS!) followed by T2 grasp.
+        cell_order = (
+            "robot.goto([0.365, 0.00, 0.28], speed=0.22)\n"
+            "robot.goto([0.365, 0.035, 0.28], speed=0.22)\n"
+            "robot.gripper('close')\n"
+        )
+        client_a = _ScriptedCellClient([cell_order])
+        recorder_a = TimelineRecorder(output_path=None)
+        guard_a = EpochFlushGuard(hal=adapter_a, recorder=recorder_a)
+        ctx_a = ThreeSectionContextManager(include_images=False)
+        perc_a = MockPerceptionSource()
+        sched_a = AsyncScheduler(
+            hal=adapter_a,
+            perception=perc_a,
+            flush_guard=guard_a,
+            context_manager=ctx_a,
+            inference_client=client_a,
+            recorder=recorder_a,
+            config=SchedulerConfig(mode="m2_lookahead", max_steps=10, timeout_s=10.0),
+        )
+        with adapter_a:
+            adapter_a.reset(task, use_standard_trapezoid=True)
+            await sched_a.run_episode(task)
+            end_pose_a = list(adapter_a.get_state().eef_pose[:3])
+
+        exec_events_a = [e for e in recorder_a.get_events() if e.stream == "execution"]
+        dispatched_a = [e.payload for e in exec_events_a if e.event_type == "dispatched"]
+        settled_a = {
+            str(e.payload["cmd_id"]): e.payload
+            for e in exec_events_a
+            if e.event_type == "settled" and "cmd_id" in e.payload
+        }
+        assert [p["name"] for p in dispatched_a] == ["move_to", "move_to", "grasp"], (
+            f"Unexpected dispatch order: {dispatched_a}"
+        )
+        cmd0_id = str(dispatched_a[0]["cmd_id"])
+        cmd1_id = str(dispatched_a[1]["cmd_id"])
+        cmd2_id = str(dispatched_a[2]["cmd_id"])
+        assert settled_a[cmd0_id]["status"] == "completed"
+        assert float(settled_a[cmd0_id]["duration_ms"]) >= 50.0, (
+            f"Short T1 cmd0 was skipped at progress==0.0: {settled_a[cmd0_id]}"
+        )
+        assert settled_a[cmd1_id]["status"] == "completed", (
+            f"T2 barrier cancelled cmd1 prematurely: {settled_a[cmd1_id]}"
+        )
+        assert float(settled_a[cmd1_id]["duration_ms"]) >= 50.0
+        assert settled_a[cmd2_id]["status"] == "completed"
+        assert float(np.linalg.norm(np.array(end_pose_a) - np.array([0.365, 0.035, 0.28]))) < 0.015
+
+        # --- Case B: Failed grasp in [grasp, lift, move_to, release] purges tail & recovers ---
+        sim_b = FakeLiberoSim()
+        adapter_b = LiberoRuaHarnessAdapter(
+            sim=sim_b,
+            robot=FakeLiberoRobot(sim_b),
+            robot_factory=FakeLiberoRobot,
+            enable_rendering=False,
+        )
+        # Home pose [0.34, 0.0, 0.28] is far from bowl [0.44, -0.14, 0.04], so grasp closes empty!
+        cell_fail_grasp = (
+            "robot.gripper('close')\n"
+            "robot.lift(0.10)\n"
+            "robot.goto([0.50, 0.14, 0.18])\n"
+            "robot.gripper('open')\n"
+        )
+        client_b = _ScriptedCellClient([cell_fail_grasp])
+        recorder_b = TimelineRecorder(output_path=None)
+        guard_b = EpochFlushGuard(hal=adapter_b, recorder=recorder_b)
+        ctx_b = ThreeSectionContextManager(include_images=False)
+        perc_b = MockPerceptionSource()
+        sched_b = AsyncScheduler(
+            hal=adapter_b,
+            perception=perc_b,
+            flush_guard=guard_b,
+            context_manager=ctx_b,
+            inference_client=client_b,
+            recorder=recorder_b,
+            config=SchedulerConfig(mode="m2_lookahead", max_steps=10, timeout_s=10.0),
+        )
+        with adapter_b:
+            adapter_b.reset(task, use_standard_trapezoid=True)
+            await sched_b.run_episode(task)
+
+        events_b = recorder_b.get_events()
+        dispatched_b = [
+            e.payload["name"]
+            for e in events_b
+            if e.stream == "execution" and e.event_type == "dispatched"
+        ]
+        # ONLY `grasp` may execute; `lift`, `move_to`, and `release` MUST be purged on empty grasp!
+        assert dispatched_b == ["grasp"], (
+            f"Stale post-grasp commands leaked after failed grasp: {dispatched_b}"
+        )
+        discarded_b = [
+            e.payload
+            for e in events_b
+            if e.stream == "scheduler" and e.event_type == "speculative_discarded"
+        ]
+        assert any(p.get("reason") == "grasp_not_holding" for p in discarded_b), (
+            f"Expected speculative_discarded(grasp_not_holding), got {discarded_b}"
+        )
+        assert client_b.calls >= 2
+        assert "recovery" in client_b.seen_triggers, (
+            f"Expected recovery inference after failed-grasp queue purge, saw {client_b.seen_triggers}"
+        )
 
     asyncio.run(_run())
