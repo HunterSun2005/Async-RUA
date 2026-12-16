@@ -1,6 +1,8 @@
 """Real-time wall-clock simulation HAL, benchmark tasks, and LIBERO bridge."""
 
 from .libero_adapter import (
+    LIBERO_CONTROL_DT,
+    LIBERO_CONTROL_HZ,
     LiberoRuaHarnessAdapter,
     depth_view_to_rgbd_frame,
     libero_camera_dict_to_calibration,
@@ -27,6 +29,8 @@ __all__ = [
     "AGENTVIEW_SPEC",
     "DEFAULT_CRUISE_SPEED_MPS",
     "DEFAULT_HOME_XYZ",
+    "LIBERO_CONTROL_DT",
+    "LIBERO_CONTROL_HZ",
     "LiberoRuaHarnessAdapter",
     "MuJoCoWallClockHAL",
     "PHYSICS_DT",

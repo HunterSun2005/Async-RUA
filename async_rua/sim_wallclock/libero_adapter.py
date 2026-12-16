@@ -1,18 +1,46 @@
-"""Adapter bridging Fast-RUA's ``rua_harness`` / LIBERO ``Arm`` & ``DepthView`` to ``RobotHAL``.
+"""Preemptable 20 Hz wall-clock LIBERO Hardware Abstraction Layer (``RobotHAL``).
 
-LIBERO, robosuite, and ``rua_harness`` are NEVER imported at module import time;
-they are imported lazily only when attaching to a live LIBERO environment via
-:meth:`LiberoRuaHarnessAdapter.from_libero_task`. Any duck-typed ``robot`` or
-``sim``/``arm`` backend following Fast-RUA's ``rua_harness`` conventions can also
-be injected directly.
+Bridges Fast-RUA's real ``rua_harness.benches.libero`` APIs
+(``LiberoSim``, ``libero.control.Robot``, ``libero.cameras``, ``arm.Arm``,
+and ``vision.rgbd.DepthView``) to Async-RUA's asynchronous ``RobotHAL``
+Protocol without requiring ``libero``, ``liberopro``, ``robosuite``, or
+``rua_harness`` at module import time.
+
+Key design guarantees:
+1. **Zero import-time LIBERO dependency**: ``rua_harness`` / ``liberopro`` /
+   ``robosuite`` are lazily imported ONLY inside
+   :meth:`LiberoRuaHarnessAdapter.from_libero_task`. Any duck-typed
+   ``LiberoSim`` + ``Robot`` pair can be injected into ``__init__``.
+2. **Genuine 20 Hz wall-clock background stepping thread (``DT = 0.05 s``)**:
+   Steps the simulator continuously on a single dedicated thread paced by
+   ``time.monotonic_ns()``. Never calls blocking multi-step ``arm.follow()`` /
+   ``arm.goto()`` / ``arm.grip()``; instead computes per-step OSC deltas on
+   the fly via ``robot.arm_command(...)`` + ``robot.step(...)``.
+3. **Strict sim/renderer thread affinity**: While the wall-clock thread is
+   running, ALL calls into ``sim`` and ``robot`` (including ``step``,
+   ``observe``, ``tcp``, ``finger_width``, ``proprio``, ``reset``,
+   ``env.check_success``, and ``straining``) occur exclusively on the
+   background thread — zero cross-thread simulator access.
+4. **Single-step preemption & v1.1 atomic safety semantics**:
+   - ``soft_hold``, ``compliant_retract``, and ``hard_estop`` interrupt any
+     in-flight motion within ``<= 1`` control step (50 ms) on the sim thread.
+   - Atomic ``_min_epoch_id`` checked under ``self._lock`` in ``send_motion``.
+   - Non-downgradable L3 ``estop`` lock until explicit ``clear_estop()`` or
+     ``reset()``.
+   - Hard Tier 2 execution barrier enforcing ``TIER2_BARRIER_MAX_SPEED_MPS``
+     (``0.03 m/s``) and smooth Tier 1 corner blending without stopping to zero.
+   - Real contact/strain 6D wrench estimation (never permanently zero),
+     ``robot_mask`` pass-through, real camera calibration (zero hardcoded
+     identity extrinsics), and bounded command history pruning (``<= 512``).
 """
 
 from __future__ import annotations
 
 import math
-import queue
 import threading
-from typing import Any, Callable, Optional
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional, Sequence
 
 import cv2
 import numpy as np
@@ -21,29 +49,456 @@ from async_rua.contracts import (
     ActionCommand,
     CameraCalibration,
     CommandResult,
+    CommandStatus,
     InFlightStatus,
     MotionMode,
     RGBDFrame,
     RobotState,
+    TIER2_BARRIER_MAX_SPEED_MPS,
     TaskSpec,
     now_ns,
 )
-from async_rua.primitives import validate_primitive_args
+from async_rua.primitives import infer_command_tier, validate_primitive_args
 
-LIBERO_CONTROL_DT: float = 0.05  # 20 Hz robosuite OSC_POSE control step
+#: Official LIBERO / robosuite OSC_POSE control period (20 Hz).
+LIBERO_CONTROL_DT: float = 0.05
+LIBERO_CONTROL_HZ: float = 1.0 / LIBERO_CONTROL_DT
+LIBERO_STEP_NS: int = int(round(LIBERO_CONTROL_DT * 1_000_000_000))
+
+#: Panda parallel-jaw stroke and proprioceptive grasp thresholds (matching armhost.py).
 MAX_PANDA_GRIPPER_WIDTH: float = 0.08
+HOLD_MIN_WIDTH_M: float = 0.004
+HOLD_NEARLY_OPEN_RATIO: float = 0.90
+FINGERS_STILL_MPS: float = 0.02
+
+#: LIBERO Panda workspace clamps (respecting libero/control.py FLOOR_Z = -0.05).
+LIBERO_X_LIMITS: tuple[float, float] = (0.05, 0.90)
+LIBERO_Y_LIMITS: tuple[float, float] = (-0.55, 0.55)
+LIBERO_Z_LIMITS: tuple[float, float] = (-0.05, 0.80)
+DEFAULT_HOME_XYZ: tuple[float, float, float] = (0.35, 0.0, 0.28)
+
+#: Panda grip-site -> tool axes rotation (matching rua_harness.benches.arm.PANDA_SITE_TO_TOOL).
+PANDA_SITE_TO_TOOL: np.ndarray = np.array(
+    [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
+    dtype=np.float64,
+)
+
+#: OpenCV -> OpenGL/MuJoCo camera axes transform (matching libero/cameras.py CV_TO_GL).
+CV_TO_GL: np.ndarray = np.diag([1.0, -1.0, -1.0, 1.0])
+
+#: Trajectory, blending, gripper, and memory-bounding constants.
+DEFAULT_CRUISE_SPEED_MPS: float = 0.22
+MAX_ARM_SPEED_MPS: float = 0.25
+ARM_TURN_RAD_S: float = math.radians(60.0)
+CORNER_BLEND_MIN_RADIUS_M: float = 0.03
+CORNER_BLEND_REM_MS: float = 280.0
+GRIPPER_CLOSE_MAX_STEPS: int = 20
+GRIPPER_OPEN_MAX_STEPS: int = 16
+GRIPPER_MIN_STEPS: int = 3
+SETTLE_MAX_STEPS: int = 6
+CMD_HISTORY_MAX_ENTRIES: int = 512
+CMD_HISTORY_KEEP_ENTRIES: int = 256
+STRAIN_FORCE_N: float = 12.0
+
+
+# ----------------------------------------------------------------------
+# SO(3) & Geometry Utilities (pure NumPy, zero external dependencies)
+# ----------------------------------------------------------------------
+def _rotvec(r: np.ndarray) -> np.ndarray:
+    """Axis-angle vector of a 3x3 rotation matrix (matches arm.rotvec)."""
+    r = np.asarray(r, dtype=np.float64)
+    cos_val = max(-1.0, min(1.0, (float(np.trace(r)) - 1.0) * 0.5))
+    angle = math.acos(cos_val)
+    if angle < 1e-9:
+        return np.zeros(3, dtype=np.float64)
+    if angle > math.pi - 1e-6:
+        m = (r + np.eye(3, dtype=np.float64)) * 0.5
+        axis = np.sqrt(np.clip(np.diag(m), 0.0, None))
+        k = int(np.argmax(axis))
+        axis = m[:, k] / max(float(axis[k]), 1e-12)
+        norm = float(np.linalg.norm(axis))
+        if norm < 1e-12:
+            return np.array([angle, 0.0, 0.0], dtype=np.float64)
+        return (axis / norm) * angle
+    w = np.array(
+        [r[2, 1] - r[1, 2], r[0, 2] - r[2, 0], r[1, 0] - r[0, 1]],
+        dtype=np.float64,
+    ) / (2.0 * math.sin(angle))
+    return w * angle
+
+
+def _rotation_from_rotvec(v: np.ndarray) -> np.ndarray:
+    """3x3 rotation matrix of an axis-angle vector (matches arm.rotation)."""
+    v = np.asarray(v, dtype=np.float64)
+    angle = float(np.linalg.norm(v))
+    if angle < 1e-12:
+        return np.eye(3, dtype=np.float64)
+    k = v / angle
+    kx = np.array(
+        [[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]],
+        dtype=np.float64,
+    )
+    return np.eye(3, dtype=np.float64) + math.sin(angle) * kx + (1.0 - math.cos(angle)) * (kx @ kx)
+
+
+def _mat_to_quat_xyzw(r: np.ndarray) -> list[float]:
+    """Convert 3x3 rotation matrix to unit quaternion [qx, qy, qz, qw]."""
+    m = np.asarray(r, dtype=np.float64)
+    tr = float(m[0, 0] + m[1, 1] + m[2, 2])
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        qw = 0.25 * s
+        qx = (m[2, 1] - m[1, 2]) / s
+        qy = (m[0, 2] - m[2, 0]) / s
+        qz = (m[1, 0] - m[0, 1]) / s
+    elif m[0, 0] > m[1, 1] and m[0, 0] > m[2, 2]:
+        s = math.sqrt(1.0 + m[0, 0] - m[1, 1] - m[2, 2]) * 2.0
+        qw = (m[2, 1] - m[1, 2]) / s
+        qx = 0.25 * s
+        qy = (m[0, 1] + m[1, 0]) / s
+        qz = (m[0, 2] + m[2, 0]) / s
+    elif m[1, 1] > m[2, 2]:
+        s = math.sqrt(1.0 + m[1, 1] - m[0, 0] - m[2, 2]) * 2.0
+        qw = (m[0, 2] - m[2, 0]) / s
+        qx = (m[0, 1] + m[1, 0]) / s
+        qy = 0.25 * s
+        qz = (m[1, 2] + m[2, 1]) / s
+    else:
+        s = math.sqrt(1.0 + m[2, 2] - m[0, 0] - m[1, 1]) * 2.0
+        qw = (m[1, 0] - m[0, 1]) / s
+        qx = (m[0, 2] + m[2, 0]) / s
+        qy = (m[1, 2] + m[2, 1]) / s
+        qz = 0.25 * s
+    norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if norm < 1e-12:
+        return [1.0, 0.0, 0.0, 0.0]
+    return [qx / norm, qy / norm, qz / norm, qw / norm]
+
+
+def _topdown_tool_rot(yaw_rad: float) -> np.ndarray:
+    """LIBERO tool orientation pointing straight down (pitch=90 deg) with given yaw (rad).
+
+    Matches ``rua_harness.benches.pose.rotation_of(90.0, math.degrees(yaw_rad), 0.0)``:
+    tool x (approach) = [0, 0, -1], tool y (finger line) = [-sin(yaw), cos(yaw), 0].
+    """
+    c = math.cos(float(yaw_rad))
+    s = math.sin(float(yaw_rad))
+    rz = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    ry90 = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]], dtype=np.float64)
+    return rz @ ry90
+
+
+def _pose4x4_to_7d(pose: np.ndarray) -> list[float]:
+    """Convert 4x4 homogeneous matrix to 7D pose [x, y, z, qx, qy, qz, qw]."""
+    p = pose[:3, 3]
+    q = _mat_to_quat_xyzw(pose[:3, :3])
+    return [float(p[0]), float(p[1]), float(p[2]), q[0], q[1], q[2], q[3]]
+
+
+def _make_pose4x4(xyz: np.ndarray, rot: np.ndarray) -> np.ndarray:
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, :3] = rot
+    mat[:3, 3] = xyz
+    return mat
+
+
+def _clamp_libero_xyz(xyz: np.ndarray) -> np.ndarray:
+    return np.array(
+        [
+            float(np.clip(xyz[0], LIBERO_X_LIMITS[0], LIBERO_X_LIMITS[1])),
+            float(np.clip(xyz[1], LIBERO_Y_LIMITS[0], LIBERO_Y_LIMITS[1])),
+            float(np.clip(xyz[2], LIBERO_Z_LIMITS[0], LIBERO_Z_LIMITS[1])),
+        ],
+        dtype=np.float64,
+    )
+
+
+def _build_rounded_path(
+    waypoints: Sequence[np.ndarray], samples_per_corner: int = 10
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Build a C1-smooth arc-length sampled polyline from 2+ 3D waypoints."""
+    if len(waypoints) < 2:
+        pts = np.asarray(waypoints, dtype=np.float64).reshape(-1, 3)
+        return pts, np.zeros(len(pts), dtype=np.float64), 0.0
+
+    clean: list[np.ndarray] = [np.asarray(waypoints[0], dtype=np.float64)]
+    for wp in waypoints[1:]:
+        p = np.asarray(wp, dtype=np.float64)
+        if float(np.linalg.norm(p - clean[-1])) > 1e-4:
+            clean.append(p)
+    if len(clean) == 1:
+        pts = np.stack([clean[0], clean[0]], axis=0)
+        return pts, np.array([0.0, 0.0], dtype=np.float64), 0.0
+
+    if len(clean) == 2:
+        pts = np.stack(clean, axis=0)
+        length = float(np.linalg.norm(pts[1] - pts[0]))
+        return pts, np.array([0.0, length], dtype=np.float64), length
+
+    dense: list[np.ndarray] = [clean[0]]
+    for i in range(1, len(clean) - 1):
+        prev_p, curr_p, next_p = clean[i - 1], clean[i], clean[i + 1]
+        v_in = curr_p - prev_p
+        v_out = next_p - curr_p
+        len_in = float(np.linalg.norm(v_in))
+        len_out = float(np.linalg.norm(v_out))
+        r = min(0.035, 0.35 * len_in, 0.35 * len_out)
+        p_in = curr_p - (v_in / max(len_in, 1e-9)) * r
+        p_out = curr_p + (v_out / max(len_out, 1e-9)) * r
+        for k in range(samples_per_corner + 1):
+            u = k / samples_per_corner
+            q = (1.0 - u) ** 2 * p_in + 2.0 * (1.0 - u) * u * curr_p + u ** 2 * p_out
+            dense.append(q)
+    dense.append(clean[-1])
+
+    pts = np.stack(dense, axis=0)
+    seg_lens = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+    cum = np.concatenate([[0.0], np.cumsum(seg_lens)])
+    return pts, cum, float(cum[-1])
+
+
+class _SmoothPoseTrajectory:
+    """Continuous-time C1 6-DoF trajectory with Hermite velocity blending for 20 Hz OSC stepping."""
+
+    def __init__(
+        self,
+        waypoints: Sequence[np.ndarray],
+        rot0: np.ndarray,
+        rot1: np.ndarray,
+        *,
+        v0: Optional[np.ndarray] = None,
+        speed_mps: float = DEFAULT_CRUISE_SPEED_MPS,
+        blend_radius_m: float = 0.0,
+        use_tail: bool = True,
+        standard_trapezoid: bool = True,
+    ) -> None:
+        self.pts, self.cum_s, self.total_len = _build_rounded_path(waypoints)
+        self.rot0 = np.asarray(rot0, dtype=np.float64).copy()
+        self.rot1 = np.asarray(rot1, dtype=np.float64).copy()
+        self._rot_delta = _rotvec(self.rot1 @ self.rot0.T)
+        self._rot_angle = float(np.linalg.norm(self._rot_delta))
+
+        self.speed_mps = float(np.clip(speed_mps, 0.01, MAX_ARM_SPEED_MPS))
+        self.v0 = (
+            np.zeros(3, dtype=np.float64)
+            if v0 is None
+            else np.asarray(v0, dtype=np.float64).copy()
+        )
+        self.standard_trapezoid = bool(standard_trapezoid)
+
+        if self.total_len > 1e-6:
+            d0 = self.pts[1] - self.pts[0]
+            self._dir0 = d0 / max(float(np.linalg.norm(d0)), 1e-9)
+        else:
+            self._dir0 = np.zeros(3, dtype=np.float64)
+
+        v_proj = float(np.clip(float(np.dot(self.v0, self._dir0)), 0.0, self.speed_mps))
+        if self.total_len < 0.03:
+            v_proj = 0.0
+        self.v_start = v_proj
+
+        nom_acc = 0.15
+        if self.standard_trapezoid:
+            nom_tail = 0.25 if use_tail else 0.15
+            tail_coeff = 0.5
+        else:
+            nom_tail = 0.50 if use_tail else 0.18
+            tail_coeff = 1.0 / 3.0
+        self._tail_coeff = tail_coeff
+
+        l_min = 0.5 * (self.v_start + self.speed_mps) * nom_acc + tail_coeff * self.speed_mps * nom_tail
+        min_rot_t = self._rot_angle / ARM_TURN_RAD_S
+
+        if self.total_len <= 1e-4:
+            self.t_acc = 0.0
+            self.t_cruise = 0.0
+            self.t_tail = 0.0
+            self.v_peak = 0.0
+            self.v_start = 0.0
+            self.lin_duration_s = 0.0
+        elif self.total_len >= l_min:
+            self.t_acc = nom_acc
+            self.t_tail = nom_tail
+            self.v_peak = self.speed_mps
+            self.t_cruise = (self.total_len - l_min) / self.v_peak
+            self.lin_duration_s = self.t_acc + self.t_cruise + self.t_tail
+        else:
+            scale = math.sqrt(max(self.total_len / max(l_min, 1e-6), 0.04))
+            self.t_acc = max(0.05, nom_acc * scale)
+            min_tail_s = 0.10 if (self.standard_trapezoid or not use_tail) else 0.20
+            self.t_tail = max(min_tail_s, nom_tail * scale)
+            self.t_cruise = 0.0
+            denom = 0.5 * self.t_acc + tail_coeff * self.t_tail
+            max_v_start = max(0.0, (self.total_len - 0.001) / max(0.5 * self.t_acc, 1e-6))
+            self.v_start = min(self.v_start, max_v_start, self.speed_mps)
+            self.v_peak = min(
+                self.speed_mps,
+                max(0.0, (self.total_len - 0.5 * self.v_start * self.t_acc) / max(denom, 1e-6)),
+            )
+            covered = 0.5 * (self.v_start + self.v_peak) * self.t_acc + tail_coeff * self.v_peak * self.t_tail
+            if covered > 1e-7:
+                ratio = self.total_len / covered
+                self.v_start *= ratio
+                self.v_peak *= ratio
+            self.lin_duration_s = self.t_acc + self.t_tail
+
+        self.duration_s = max(self.lin_duration_s, min_rot_t, LIBERO_CONTROL_DT)
+
+        self._v_mismatch = self.v0 - self.v_start * self._dir0
+        if float(np.linalg.norm(self._v_mismatch)) > 1e-3 and self.duration_s > 0.10:
+            desired_blend = 0.15 + min(0.10, float(blend_radius_m) * 2.5)
+            self.t_blend = min(desired_blend, 0.55 * self.duration_s)
+            self.is_blended = True
+        else:
+            self.t_blend = 0.0
+            self.is_blended = float(np.linalg.norm(self.v0)) > 0.015
+
+    @property
+    def end_xyz(self) -> np.ndarray:
+        return self.pts[-1].copy()
+
+    @property
+    def end_pose_4x4(self) -> np.ndarray:
+        return _make_pose4x4(self.end_xyz, self.rot1)
+
+    def _arc_s_and_ds(self, t: float) -> tuple[float, float]:
+        if self.total_len <= 1e-6 or self.lin_duration_s <= 1e-9:
+            return self.total_len, 0.0
+        if t <= 0.0:
+            return 0.0, self.v_start
+        if t >= self.lin_duration_s:
+            return self.total_len, 0.0
+
+        if t <= self.t_acc and self.t_acc > 1e-9:
+            phase = math.pi * t / self.t_acc
+            s = (
+                0.5 * (self.v_start + self.v_peak) * t
+                - 0.5 * (self.v_peak - self.v_start) * (self.t_acc / math.pi) * math.sin(phase)
+            )
+            ds = self.v_start + 0.5 * (self.v_peak - self.v_start) * (1.0 - math.cos(phase))
+            return float(np.clip(s, 0.0, self.total_len)), max(0.0, ds)
+
+        s_acc = 0.5 * (self.v_start + self.v_peak) * self.t_acc
+        t_end_cruise = self.t_acc + self.t_cruise
+        if t <= t_end_cruise:
+            s = s_acc + self.v_peak * (t - self.t_acc)
+            return float(np.clip(s, 0.0, self.total_len)), self.v_peak
+
+        u = max(0.0, self.lin_duration_s - t)
+        if self.t_tail <= 1e-9:
+            return self.total_len, 0.0
+
+        if self.standard_trapezoid:
+            phase = math.pi * u / self.t_tail
+            rem_s = 0.5 * self.v_peak * (u - (self.t_tail / math.pi) * math.sin(phase))
+            s = self.total_len - rem_s
+            ds = 0.5 * self.v_peak * (1.0 - math.cos(phase))
+            return float(np.clip(s, 0.0, self.total_len)), max(0.0, ds)
+
+        frac = u / self.t_tail
+        s = self.total_len - self.v_peak * self.t_tail * (frac ** 3) / 3.0
+        ds = self.v_peak * (frac ** 2)
+        return float(np.clip(s, 0.0, self.total_len)), max(0.0, ds)
+
+    def _sample_polyline(self, s: float) -> tuple[np.ndarray, np.ndarray]:
+        if self.total_len <= 1e-6:
+            return self.pts[-1].copy(), np.zeros(3, dtype=np.float64)
+        idx = int(np.searchsorted(self.cum_s, s, side="right")) - 1
+        idx = max(0, min(idx, len(self.pts) - 2))
+        s0, s1 = self.cum_s[idx], self.cum_s[idx + 1]
+        seg = max(s1 - s0, 1e-9)
+        alpha = float(np.clip((s - s0) / seg, 0.0, 1.0))
+        p = (1.0 - alpha) * self.pts[idx] + alpha * self.pts[idx + 1]
+        tangent = (self.pts[idx + 1] - self.pts[idx]) / seg
+        return p, tangent
+
+    def evaluate(self, t: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return ``(pose_4x4, lin_vel_3, ang_vel_3)`` at elapsed time ``t`` seconds."""
+        t_clamped = float(np.clip(t, 0.0, self.duration_s))
+        s, ds = self._arc_s_and_ds(t_clamped)
+        pos, tangent = self._sample_polyline(s)
+        vel = tangent * ds
+
+        if self.t_blend > 1e-6 and t_clamped < self.t_blend:
+            q = t_clamped / self.t_blend
+            h = t_clamped * ((1.0 - q) ** 2)
+            dh = (1.0 - q) * (1.0 - 3.0 * q)
+            pos = pos + self._v_mismatch * h
+            vel = vel + self._v_mismatch * dh
+
+        u_rot = t_clamped / max(self.duration_s, 1e-6)
+        alpha_rot = 0.5 * (1.0 - math.cos(math.pi * u_rot))
+        dalpha_dt = 0.5 * (math.pi / max(self.duration_s, 1e-6)) * math.sin(math.pi * u_rot)
+        rot = _rotation_from_rotvec(alpha_rot * self._rot_delta) @ self.rot0
+        ang_vel = dalpha_dt * self._rot_delta
+        return _make_pose4x4(_clamp_libero_xyz(pos), rot), vel, ang_vel
+
+
+# ----------------------------------------------------------------------
+# Camera Calibration & RGBDFrame Construction Helpers
+# ----------------------------------------------------------------------
+def _rgbd_frame_supports_robot_mask(frame_cls: type = RGBDFrame) -> bool:
+    """Return True if ``frame_cls`` defines a ``robot_mask`` dataclass field."""
+    dc_fields = getattr(frame_cls, "__dataclass_fields__", None)
+    return bool(dc_fields and "robot_mask" in dc_fields)
+
+
+def _encode_jpeg(rgb: np.ndarray, jpeg_quality: int) -> bytes:
+    quality = int(np.clip(jpeg_quality, 30, 98))
+    ok, buf = cv2.imencode(
+        ".jpg",
+        np.ascontiguousarray(rgb[:, :, ::-1]),
+        [int(cv2.IMWRITE_JPEG_QUALITY), quality],
+    )
+    return buf.tobytes() if ok else b""
+
+
+def _make_rgbd_frame(
+    *,
+    cam_name: str,
+    monotonic_ns: int,
+    rgb: np.ndarray,
+    depth: np.ndarray,
+    rgb_jpeg: bytes,
+    calibration: CameraCalibration,
+    frame_seq: int = 0,
+    robot_mask: Optional[np.ndarray] = None,
+    frame_cls: type = RGBDFrame,
+) -> RGBDFrame:
+    """Build an ``RGBDFrame``, cleanly attaching ``robot_mask`` if supported by ``RGBDFrame``."""
+    kwargs: dict[str, Any] = {
+        "cam_name": str(cam_name),
+        "monotonic_ns": int(monotonic_ns),
+        "rgb": rgb,
+        "depth": depth,
+        "rgb_jpeg": rgb_jpeg,
+        "calibration": calibration,
+        "frame_seq": int(frame_seq),
+    }
+    if _rgbd_frame_supports_robot_mask(frame_cls):
+        kwargs["robot_mask"] = (
+            np.asarray(robot_mask, dtype=bool).copy() if robot_mask is not None else None
+        )
+    return frame_cls(**kwargs)
 
 
 def libero_camera_dict_to_calibration(cam_name: str, cam_dict: dict[str, Any]) -> CameraCalibration:
     """Convert a ``rua_harness.benches.libero`` camera dict into ``CameraCalibration``.
 
-    Both ``rua_harness.vision.cameras.Camera`` and ``async_rua.contracts.CameraCalibration``
-    use the exact same pinhole convention: camera looks along ``-z`` with ``+y`` up,
-    top-left pixel ``(0, 0)``, and ``extrinsic_c2w`` as a 4x4 camera-to-world matrix.
+    Supports both native ``LiberoSim.camera(cam)`` dicts (``pose``, ``focal``,
+    ``width``, ``height``) and calibrated ``CalibratedCameras.camera(cam)``
+    dicts (``pose``, ``k`` / ``K``, ``focal``, ``width``, ``height``), as well
+    as OpenCV-convention ``pose_cv`` dicts (converted via ``CV_TO_GL``).
+    Never synthesizes a hardcoded identity extrinsic matrix.
     """
+    if not isinstance(cam_dict, dict):
+        raise ValueError(f"Camera dict for {cam_name!r} must be a dict, got {type(cam_dict).__name__}")
+
     width = int(cam_dict["width"])
     height = int(cam_dict["height"])
     k = cam_dict.get("k")
+    if k is None:
+        k = cam_dict.get("K")
     if k is not None:
         k_arr = np.asarray(k, dtype=np.float64)
         fx = float(k_arr[0, 0])
@@ -57,9 +512,18 @@ def libero_camera_dict_to_calibration(cam_name: str, cam_dict: dict[str, Any]) -
         cx = (width - 1.0) * 0.5
         cy = (height - 1.0) * 0.5
 
-    pose = np.asarray(cam_dict["pose"], dtype=np.float64).reshape(4, 4)
+    if "pose" in cam_dict and cam_dict["pose"] is not None:
+        pose = np.asarray(cam_dict["pose"], dtype=np.float64).reshape(4, 4)
+    elif "pose_cv" in cam_dict and cam_dict["pose_cv"] is not None:
+        pose = np.asarray(cam_dict["pose_cv"], dtype=np.float64).reshape(4, 4) @ CV_TO_GL
+    else:
+        raise ValueError(f"Camera dict for {cam_name!r} missing required 4x4 'pose' / 'pose_cv'")
+
+    if not np.isfinite(pose).all():
+        raise ValueError(f"Camera pose for {cam_name!r} contains non-finite values")
+
     return CameraCalibration(
-        name=cam_name,
+        name=str(cam_name),
         width=width,
         height=height,
         fx=fx,
@@ -76,6 +540,7 @@ def depth_view_to_rgbd_frame(
     monotonic_ns: Optional[int] = None,
     jpeg_quality: int = 85,
     frame_seq: int = 0,
+    frame_cls: type = RGBDFrame,
 ) -> RGBDFrame:
     """Convert a ``rua_harness.vision.rgbd.DepthView`` into an Async-RUA ``RGBDFrame``."""
     ts = now_ns() if monotonic_ns is None else int(monotonic_ns)
@@ -94,280 +559,1286 @@ def depth_view_to_rgbd_frame(
         cy=float(cam.cy),
         extrinsic_c2w=[[float(v) for v in row] for row in pose.tolist()],
     )
-    ok, buf = cv2.imencode(
-        ".jpg",
-        rgb[:, :, ::-1],
-        [int(cv2.IMWRITE_JPEG_QUALITY), int(np.clip(jpeg_quality, 30, 98))],
-    )
-    return RGBDFrame(
+    robot_mask = getattr(view, "robot", None)
+    return _make_rgbd_frame(
         cam_name=cal.name,
         monotonic_ns=ts,
         rgb=rgb.copy(),
         depth=depth.copy(),
-        rgb_jpeg=buf.tobytes() if ok else b"",
+        rgb_jpeg=_encode_jpeg(rgb, jpeg_quality),
         calibration=cal,
         frame_seq=int(frame_seq),
+        robot_mask=robot_mask,
+        frame_cls=frame_cls,
     )
 
 
-class LiberoRuaHarnessAdapter:
-    """Async-RUA ``RobotHAL`` adapter wrapping Fast-RUA's LIBERO ``Arm`` / ``Robot`` & ``DepthView``.
+# ----------------------------------------------------------------------
+# Active Execution Record for 20 Hz Preemptable Loop
+# ----------------------------------------------------------------------
+@dataclass
+class _ActiveExecution:
+    """Internal state for a single active primitive executed step-by-step at 20 Hz."""
 
-    Supports two attachment modes:
-    1. Pass a live ``robot`` proxy (``rua_harness.benches.libero.proxy.Robot``-like)
-       or ``sim`` + ``arm`` (``rua_harness.benches.libero.sim.LiberoSim`` &
-       ``rua_harness.benches.arm.Arm``) directly to ``__init__``.
-    2. Use :meth:`from_libero_task` to lazily import ``rua_harness.benches.libero``
-       only when a live LIBERO environment is actually requested.
-    """
+    cmd: ActionCommand
+    started_ns: int
+    sim_start_s: float
+    phase: str  # "traj", "gripper_close", "gripper_open", "wait"
+    traj: Optional[_SmoothPoseTrajectory] = None
+    phase_start_sim_s: float = 0.0
+    phase_duration_s: float = 0.0
+    prior_duration_s: float = 0.0
+    planned_end_pose: list[float] = field(default_factory=list)
+    gripper_target_opening: float = 1.0  # 0.0 closed .. 1.0 open
+    gripper_steps: int = 0
+    gripper_goal_sent: bool = False
+    post_traj_action: Optional[str] = None  # "grasp_close" | "place_release" | None
+    compliant_mode: bool = False
+    force_limit_n: float = 5.0
+    settle_steps: int = 0
+    need_preopen_before_descend: bool = False
+
+
+# ----------------------------------------------------------------------
+# Preemptable 20 Hz Wall-Clock LIBERO HAL
+# ----------------------------------------------------------------------
+class LiberoRuaHarnessAdapter:
+    """Preemptable 20 Hz wall-clock ``RobotHAL`` backed by ``LiberoSim`` & ``libero.control.Robot``."""
 
     def __init__(
         self,
-        *,
-        robot: Any = None,
         sim: Any = None,
+        robot: Any = None,
+        *,
         arm: Any = None,
+        robot_factory: Optional[Callable[[Any], Any]] = None,
         view_provider: Optional[Callable[[], dict[str, Any]]] = None,
         camera_names: tuple[str, ...] = ("agentview", "wrist"),
         jpeg_quality: int = 85,
-        poll_hz: float = 20.0,
+        control_hz: float = LIBERO_CONTROL_HZ,
+        render_every_n_steps: int = 1,
+        enable_rendering: bool = True,
+        sync_step_wait_mode: bool = False,
+        use_standard_trapezoid: bool = True,
+        owns_sim: bool = False,
     ) -> None:
-        self._robot = robot
+        if robot is None and arm is not None:
+            robot = arm
+        if sim is None and robot is not None and hasattr(robot, "sim"):
+            sim = robot.sim
+
         self._sim = sim
-        self._arm = arm
+        self._robot = robot
+        self._robot_factory = robot_factory
         self._view_provider = view_provider
         self._camera_names = tuple(camera_names)
-        self._jpeg_quality = int(jpeg_quality)
-        self._poll_period_s = 1.0 / max(1.0, float(poll_hz))
+        self._jpeg_quality = int(np.clip(jpeg_quality, 30, 98))
+        self._control_hz = max(1.0, float(control_hz))
+        self._control_dt = 1.0 / self._control_hz
+        self._step_ns = int(round(self._control_dt * 1_000_000_000))
+        self._render_every_n_steps = max(1, int(render_every_n_steps))
+        self._enable_rendering = bool(enable_rendering)
+        self.sync_step_wait_mode: bool = bool(sync_step_wait_mode)
+        self._use_standard_trapezoid: bool = bool(use_standard_trapezoid)
+        self._owns_sim = bool(owns_sim)
 
+        # Concurrency & thread lifecycle
         self._lock = threading.RLock()
+        self._frame_lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._started_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
-        self._cmd_queue: queue.Queue[Optional[ActionCommand]] = queue.Queue()
-        self._cancel_active = threading.Event()
+        self._startup_error: Optional[BaseException] = None
 
+        # Thread-affine reset handoff (so sim.reset / renderer rebuild stay on the sim thread)
+        self._reset_req_lock = threading.Lock()
+        self._pending_reset_requested: bool = False
+        self._pending_reset_seed: int = 0
+        self._pending_reset_done: Optional[threading.Event] = None
+        self._pending_reset_error: Optional[BaseException] = None
+
+        # Control & safety state
+        self._sim_step_count: int = 0
+        self._sim_time_s: float = 0.0
+        self._sim_over: bool = False
+        self._goal_success: bool = False
         self._motion_mode: MotionMode = "idle"
         self._min_epoch_id: int = 1
-        self._in_flight: Optional[InFlightStatus] = None
-        self._eef_pose: list[float] = [0.35, 0.0, 0.28, 1.0, 0.0, 0.0, 0.0]
-        self._gripper_width: float = MAX_PANDA_GRIPPER_WIDTH
-        self._is_holding: bool = False
-        self._wrench_6d: list[float] = [0.0] * 6
-        self._latest_frames: dict[str, RGBDFrame] = {}
-        self._frame_seq: int = 0
+        self._active_exec: Optional[_ActiveExecution] = None
+        self._queued_blend_cmd: Optional[ActionCommand] = None
+        self._last_blend_handoff_gap_ms: Optional[float] = None
+        self._retract_traj: Optional[_SmoothPoseTrajectory] = None
+        self._retract_start_sim_s: float = 0.0
+        self._preempt_clear_integral: bool = False
 
+        # Cached proprioception (updated strictly on sim thread while running)
+        init_rot = _topdown_tool_rot(0.0)
+        self._tcp_pose_4x4: np.ndarray = _make_pose4x4(np.array(DEFAULT_HOME_XYZ, dtype=np.float64), init_rot)
+        self._prev_tcp_pose_4x4: np.ndarray = self._tcp_pose_4x4.copy()
+        self._hold_pose_4x4: np.ndarray = self._tcp_pose_4x4.copy()
+        self._eef_pose: list[float] = _pose4x4_to_7d(self._tcp_pose_4x4)
+        self._eef_vel: list[float] = [0.0] * 6
+        self._eef_speed_mps: float = 0.0
+        self._gripper_width: float = MAX_PANDA_GRIPPER_WIDTH
+        self._finger_speed: float = 0.0
+        self._target_grip_opening: float = 1.0  # 0.0 closed .. 1.0 open
+        self._joint_pos: list[float] = []
+        self._joint_vel: list[float] = []
+        self._wrench_6d: list[float] = [0.0] * 6
+        self._is_holding: bool = False
+
+        # Fault injection (for tests & safety stress scenarios)
+        self._injected_wrench_6d: np.ndarray = np.zeros(6, dtype=np.float64)
+        self._injected_wrench_until_ns: int = 0
+
+        # Command completion tracking (bounded <= CMD_HISTORY_MAX_ENTRIES)
         self._cmd_events: dict[str, threading.Event] = {}
         self._cmd_results: dict[str, CommandResult] = {}
 
+        # Cached latest state, RGB-D frames, and robot masks
+        self._latest_state: RobotState = self._build_robot_state_locked(now_ns())
+        self._latest_frames: dict[str, RGBDFrame] = {}
+        self._latest_robot_masks: dict[str, np.ndarray] = {}
+        self._frame_seq: int = 0
+
+    # ------------------------------------------------------------------
+    # Factory for Real rua_harness.benches.libero Environments
+    # ------------------------------------------------------------------
     @classmethod
     def from_libero_task(
         cls,
-        task_name: str,
+        suite_name: str,
+        task_id: Optional[int] = None,
         *,
         seed: int = 0,
         size: int = 256,
         embodiment: Optional[str] = None,
+        profile: Optional[str] = None,
         camera_config: Optional[str] = None,
+        camera_view: Optional[str] = None,
+        camera_seed: Optional[int] = None,
+        camera_names: tuple[str, ...] = ("agentview", "wrist"),
+        jpeg_quality: int = 85,
+        render_every_n_steps: int = 1,
+        control_hz: float = LIBERO_CONTROL_HZ,
     ) -> "LiberoRuaHarnessAdapter":
-        """Lazily import and construct a live LIBERO-PRO ``LiberoSim`` + ``Arm`` adapter."""
-        from rua_harness.benches.arm import Arm  # type: ignore[import-not-found]
-        from rua_harness.benches.libero.sim import LiberoSim  # type: ignore[import-not-found]
+        """Lazily import ``rua_harness.benches.libero`` and attach to a real LIBERO task.
 
-        sim = LiberoSim(
-            task=task_name,
-            size=size,
-            embodiment=embodiment,
-            camera_config=camera_config,
+        Accepts either ``from_libero_task("libero_spatial", 0, ...)`` or
+        ``from_libero_task("libero_spatial_t0", ...)``. Raises a clear
+        ``ImportError`` if ``rua_harness``, ``liberopro``, or ``robosuite``
+        is not installed in the active Python environment.
+        """
+        try:
+            from rua_harness.benches.libero import protocol as libero_protocol  # type: ignore[import-not-found]
+            from rua_harness.benches.libero.control import Robot  # type: ignore[import-not-found]
+            from rua_harness.benches.libero.sim import LiberoSim  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ImportError(
+                "LIBERO / rua_harness dependencies are not available in this Python environment. "
+                "Install rua_harness, liberopro, and robosuite (or inject a duck-typed LiberoSim + "
+                f"Robot into LiberoRuaHarnessAdapter(...)). Original error: {exc}"
+            ) from exc
+
+        task_str = (
+            libero_protocol.task_name(suite_name, int(task_id))
+            if task_id is not None
+            else str(suite_name)
         )
-        sim.reset(seed)
-        arm = Arm(sim)
-        return cls(sim=sim, arm=arm)
+        # Validate task format early before allocating simulator resources.
+        libero_protocol.parse_task(task_str)
+
+        try:
+            sim = LiberoSim(
+                task=task_str,
+                size=int(size),
+                embodiment=embodiment,
+                profile=profile,
+                camera_config=camera_config,
+                camera_view=camera_view,
+                camera_seed=camera_seed,
+            )
+            sim.reset(int(seed))
+            robot = Robot(sim)
+        except ImportError as exc:
+            raise ImportError(
+                "LIBERO / robosuite runtime packages are required to instantiate "
+                f"LiberoSim({task_str!r}): {exc}"
+            ) from exc
+
+        return cls(
+            sim=sim,
+            robot=robot,
+            robot_factory=Robot,
+            camera_names=camera_names,
+            jpeg_quality=jpeg_quality,
+            control_hz=control_hz,
+            render_every_n_steps=render_every_n_steps,
+            owns_sim=True,
+        )
 
     # ------------------------------------------------------------------
-    # RobotHAL Lifecycle
+    # Properties & Epoch Controls (v1.1 Atomic Safety Semantics)
+    # ------------------------------------------------------------------
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def sim_step_count(self) -> int:
+        with self._lock:
+            return self._sim_step_count
+
+    @property
+    def sim_time_s(self) -> float:
+        with self._lock:
+            return self._sim_time_s
+
+    @property
+    def min_epoch_id(self) -> int:
+        with self._lock:
+            return self._min_epoch_id
+
+    @property
+    def use_standard_trapezoid(self) -> bool:
+        with self._lock:
+            return self._use_standard_trapezoid
+
+    def bump_min_epoch(self, new_epoch: int) -> int:
+        """Atomically advance the minimum accepted epoch_id (monotonic)."""
+        with self._lock:
+            self._min_epoch_id = max(self._min_epoch_id, int(new_epoch))
+            return self._min_epoch_id
+
+    def reset_min_epoch(self, epoch: int = 1) -> None:
+        """Reset the minimum accepted epoch_id (typically on episode reset)."""
+        with self._lock:
+            self._min_epoch_id = max(1, int(epoch))
+
+    # ------------------------------------------------------------------
+    # RobotHAL Lifecycle: start / stop / close / reset
     # ------------------------------------------------------------------
     def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
+        """Start the independent 20 Hz wall-clock LIBERO control & rendering thread."""
+        if self.is_running:
             return
         self._stop_event.clear()
-        self._refresh_observations()
+        self._started_event.clear()
+        self._startup_error = None
         self._thread = threading.Thread(
-            target=self._worker_loop,
-            name="libero-rua-hal-worker",
+            target=self._wallclock_loop,
+            name="libero-wallclock-20hz",
             daemon=True,
         )
         self._thread.start()
+        if not self._started_event.wait(timeout=15.0):
+            raise RuntimeError("Timed out waiting for LiberoRuaHarnessAdapter 20 Hz thread startup")
+        if self._startup_error is not None:
+            err = self._startup_error
+            self._thread.join(timeout=2.0)
+            self._thread = None
+            raise RuntimeError(f"LiberoRuaHarnessAdapter failed to initialize: {err}") from err
 
     def stop(self) -> None:
+        """Stop the 20 Hz background thread cleanly and abort any in-flight commands."""
         self._stop_event.set()
-        self._cancel_active.set()
-        self._cmd_queue.put(None)
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=5.0)
+        with self._reset_req_lock:
+            if self._pending_reset_done is not None:
+                self._pending_reset_done.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=5.0)
         self._thread = None
-
-    def reset(self, task_spec: Optional[TaskSpec] = None) -> RobotState:
-        seed = int(task_spec.seed) if task_spec is not None else 0
-        self._cancel_active.set()
-        # Drain queued commands
-        while True:
-            try:
-                pending = self._cmd_queue.get_nowait()
-                if pending is not None:
-                    self._record_result(pending, "aborted", "reset requested")
-            except queue.Empty:
-                break
-
         with self._lock:
-            self._motion_mode = "idle"
-            self._min_epoch_id = 1
-            self._in_flight = None
-            if self._sim is not None and hasattr(self._sim, "reset"):
-                self._sim.reset(seed)
-            elif self._robot is not None and hasattr(self._robot, "home"):
-                self._robot.home()
-            self._cancel_active.clear()
-        self._refresh_observations()
+            self._abort_queued_blend_locked("HAL stopped")
+            if self._active_exec is not None:
+                self._finish_active_cmd_locked("aborted", "HAL stopped", launch_queued=False)
+            self._retract_traj = None
+
+    def close(self) -> None:
+        """Stop the background thread and close an owned ``LiberoSim`` instance."""
+        self.stop()
+        if self._owns_sim and self._sim is not None and hasattr(self._sim, "close"):
+            try:
+                self._sim.close()
+            except Exception:
+                pass
+
+    def reset(
+        self,
+        task_spec: Optional[TaskSpec] = None,
+        *,
+        use_standard_trapezoid: Optional[bool] = None,
+    ) -> RobotState:
+        """Reset robot & LIBERO environment for a new episode (thread-affine with sim thread)."""
+        seed = int(task_spec.seed) if task_spec is not None else 0
+        if use_standard_trapezoid is not None:
+            with self._lock:
+                self._use_standard_trapezoid = bool(use_standard_trapezoid)
+
+        if self.is_running:
+            done_evt = threading.Event()
+            with self._reset_req_lock:
+                self._pending_reset_seed = seed
+                self._pending_reset_requested = True
+                self._pending_reset_done = done_evt
+                self._pending_reset_error = None
+            if not done_evt.wait(timeout=15.0):
+                raise RuntimeError("Timed out waiting for background thread reset")
+            with self._reset_req_lock:
+                err = self._pending_reset_error
+            if err is not None:
+                raise RuntimeError(f"LIBERO reset failed on sim thread: {err}") from err
+            return self.get_state()
+
+        self._perform_reset_on_sim_thread(seed)
         return self.get_state()
 
+    def _perform_reset_on_sim_thread(self, seed: int) -> None:
+        """Execute ``sim.reset(seed)``, rebuild ``Robot``, and clear controller state on sim thread."""
+        with self._lock:
+            self._abort_queued_blend_locked("environment reset")
+            if self._active_exec is not None:
+                self._finish_active_cmd_locked("aborted", "environment reset", launch_queued=False)
+            self._last_blend_handoff_gap_ms = None
+            self._retract_traj = None
+            self._preempt_clear_integral = False
+            self._motion_mode = "idle"
+            self._min_epoch_id = 1
+            self._sim_step_count = 0
+            self._sim_time_s = 0.0
+            self._sim_over = False
+            self._goal_success = False
+            self._is_holding = False
+            self._target_grip_opening = 1.0
+            self._injected_wrench_6d[:] = 0.0
+            self._injected_wrench_until_ns = 0
+            self._cmd_events.clear()
+            self._cmd_results.clear()
+
+        if self._sim is not None and hasattr(self._sim, "reset"):
+            self._sim.reset(int(seed))
+            if self._robot_factory is not None:
+                self._robot = self._robot_factory(self._sim)
+            elif self._robot is not None:
+                if hasattr(self._robot, "reset") and callable(self._robot.reset):
+                    self._robot.reset()
+                else:
+                    if hasattr(self._robot, "integral"):
+                        try:
+                            self._robot.integral[:] = 0.0
+                        except Exception:
+                            pass
+                    if hasattr(self._robot, "site_now") and hasattr(self._robot, "hold"):
+                        try:
+                            _, site = self._robot.site_now()
+                            self._robot.hold = site.copy()
+                        except Exception:
+                            pass
+
+        self._sync_proprio_from_sim_thread(reset_prev=True)
+        with self._lock:
+            self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
+            self._eef_vel = [0.0] * 6
+            self._eef_speed_mps = 0.0
+            self._latest_state = self._build_robot_state_locked(now_ns())
+        if self._enable_rendering:
+            self._capture_observations_on_sim_thread()
+
     # ------------------------------------------------------------------
-    # State & RGB-D Observation Bridging
+    # Background 20 Hz Wall-Clock Stepping & Rendering Loop
     # ------------------------------------------------------------------
-    def _refresh_observations(self) -> None:
+    def _wallclock_loop(self) -> None:
+        try:
+            self._sync_proprio_from_sim_thread(reset_prev=True)
+            with self._lock:
+                self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
+                self._latest_state = self._build_robot_state_locked(now_ns())
+            if self._enable_rendering:
+                self._capture_observations_on_sim_thread()
+        except BaseException as exc:
+            self._startup_error = exc
+            self._started_event.set()
+            return
+
+        self._started_event.set()
+
+        next_tick_ns = now_ns() + self._step_ns
+        steps_since_render = 0
+
+        while not self._stop_event.is_set():
+            # 1. Service any pending thread-affine reset request before stepping.
+            reset_done: Optional[threading.Event] = None
+            reset_seed = 0
+            with self._reset_req_lock:
+                if self._pending_reset_requested:
+                    reset_seed = self._pending_reset_seed
+                    reset_done = self._pending_reset_done
+                    self._pending_reset_requested = False
+                    self._pending_reset_done = None
+            if reset_done is not None:
+                try:
+                    self._perform_reset_on_sim_thread(reset_seed)
+                except BaseException as exc:
+                    with self._reset_req_lock:
+                        self._pending_reset_error = exc
+                finally:
+                    next_tick_ns = now_ns() + self._step_ns
+                    steps_since_render = 0
+                    reset_done.set()
+                continue
+
+            # 2. Execute 20 Hz control & simulation step paced by monotonic wall clock.
+            now = now_ns()
+            max_catchup = 2
+            ticks_run = 0
+            while ticks_run == 0 or (now >= next_tick_ns and ticks_run < max_catchup):
+                self._step_once_on_sim_thread()
+                steps_since_render += 1
+                next_tick_ns += self._step_ns
+                ticks_run += 1
+                now = now_ns()
+                if self._stop_event.is_set():
+                    break
+
+            # Prevent runaway drift if OS preempted thread for > 200 ms.
+            if now - next_tick_ns > 200_000_000:
+                next_tick_ns = now + self._step_ns
+
+            # 3. Render RGB-D + robot_mask on this same sim thread.
+            if self._enable_rendering and steps_since_render >= self._render_every_n_steps:
+                steps_since_render = 0
+                self._capture_observations_on_sim_thread()
+
+            # 4. Sleep until next 50 ms wall-clock tick (wakes immediately on stop()).
+            remaining_ns = next_tick_ns - now_ns()
+            if remaining_ns > 500_000:
+                self._stop_event.wait(timeout=(remaining_ns - 250_000) / 1e9)
+
+    # ------------------------------------------------------------------
+    # Single-Step Control & Simulator Execution (Sim Thread ONLY!)
+    # ------------------------------------------------------------------
+    def _step_once_on_sim_thread(self) -> None:
+        """Advance exactly ONE 20 Hz control step on the dedicated sim thread."""
+        with self._lock:
+            mode = self._motion_mode
+            clear_integral = self._preempt_clear_integral
+            self._preempt_clear_integral = False
+
+        if clear_integral and self._robot is not None and hasattr(self._robot, "integral"):
+            try:
+                self._robot.integral[:] = 0.0
+            except Exception:
+                pass
+
+        # If underlying LIBERO episode already ended, refresh goal/state cleanly without re-stepping.
+        if self._sim is not None and bool(getattr(self._sim, "over", False)):
+            self._sync_proprio_from_sim_thread(reset_prev=False)
+            with self._lock:
+                self._sim_over = True
+                if self._active_exec is not None:
+                    if self._goal_success:
+                        self._finish_active_cmd_locked(
+                            "completed", "episode succeeded", launch_queued=False
+                        )
+                    else:
+                        self._finish_active_cmd_locked(
+                            "aborted", "episode horizon reached", launch_queued=False
+                        )
+                self._latest_state = self._build_robot_state_locked(now_ns())
+            return
+
+        # Decide ONE-STEP target poses (prev, target, following) and gripper opening.
+        estop_zero = False
+        grip_opening: Optional[float] = None
+        retract_finished = False
+        retract_traj_ref: Optional[_SmoothPoseTrajectory] = None
+        planned_active: Optional[_ActiveExecution] = None
+
+        with self._lock:
+            sim_t = self._sim_time_s
+            dt = self._control_dt
+
+            if mode == "estop":
+                estop_zero = True
+                prev_pose = self._hold_pose_4x4.copy()
+                target_pose = self._hold_pose_4x4.copy()
+                next_pose = self._hold_pose_4x4.copy()
+            elif mode == "compliant_retract" and self._retract_traj is not None:
+                retract_traj_ref = self._retract_traj
+                elapsed_prev = max(0.0, sim_t - self._retract_start_sim_s)
+                elapsed_cur = elapsed_prev + dt
+                elapsed_next = min(elapsed_cur + dt, retract_traj_ref.duration_s)
+                prev_pose, _, _ = retract_traj_ref.evaluate(elapsed_prev)
+                target_pose, _, _ = retract_traj_ref.evaluate(elapsed_cur)
+                next_pose, _, _ = retract_traj_ref.evaluate(elapsed_next)
+                self._hold_pose_4x4 = target_pose.copy()
+                if elapsed_cur >= retract_traj_ref.duration_s - 1e-9:
+                    retract_finished = True
+            else:
+                prev_pose, target_pose, next_pose, grip_opening = self._plan_active_step_locked(
+                    sim_t, dt
+                )
+                planned_active = self._active_exec
+
+        # Execute EXACTLY ONE 50 ms step on robot/sim (never blocking in arm.follow/goto/grip!).
+        self._apply_single_step_to_backend(
+            prev_tool=prev_pose,
+            target_tool=target_pose,
+            next_tool=next_pose,
+            grip_opening=grip_opening,
+            estop_zero=estop_zero,
+        )
+
+        # Read post-step proprioception, contact/strain wrench, and goal status BEFORE finalizing commands.
+        self._sync_proprio_from_sim_thread(reset_prev=False)
+
+        with self._lock:
+            self._sim_step_count += 1
+            self._sim_time_s = self._sim_step_count * self._control_dt
+            if self._motion_mode == "estop":
+                self._eef_vel = [0.0] * 6
+                self._eef_speed_mps = 0.0
+                self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
+
+            if (
+                retract_finished
+                and retract_traj_ref is not None
+                and self._motion_mode == "compliant_retract"
+                and self._retract_traj is retract_traj_ref
+            ):
+                self._retract_traj = None
+                self._injected_wrench_6d[:] = 0.0
+                self._injected_wrench_until_ns = 0
+
+            # Finalize or advance active command state AFTER post-step proprio + wrench + goal are fresh.
+            self._post_step_update_active_locked(planned_active)
+            self._latest_state = self._build_robot_state_locked(now_ns())
+
+    def _plan_active_step_locked(
+        self, sim_t: float, dt: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, Optional[float]]:
+        """Compute one step's ``(prev_pose, target_pose, next_pose, grip_opening)``."""
+        active = self._active_exec
+        if active is None:
+            h = self._hold_pose_4x4.copy()
+            return h, h, h, None
+
+        if active.phase == "wait":
+            h = self._hold_pose_4x4.copy()
+            return h, h, h, None
+
+        if active.phase == "traj" and active.traj is not None:
+            # Zero-stop Tier 1 corner handoff on the exact 20 Hz tick entering blend zone.
+            if (
+                self._queued_blend_cmd is not None
+                and active.cmd.tier == "T1_BLENDABLE"
+                and self._should_blend_now_locked(active, self._queued_blend_cmd)
+            ):
+                next_cmd = self._queued_blend_cmd
+                self._queued_blend_cmd = None
+                handoff_ns = now_ns()
+                blend_zone = max(
+                    float(active.cmd.blend_radius_m),
+                    float(next_cmd.blend_radius_m),
+                    CORNER_BLEND_MIN_RADIUS_M,
+                )
+                self._finish_active_cmd_locked(
+                    "completed",
+                    f"blended_into:{next_cmd.cmd_id}",
+                    finish_ns=handoff_ns,
+                    launch_queued=False,
+                )
+                active = self._launch_tier1_locked(
+                    next_cmd,
+                    handoff_ns,
+                    was_blending=True,
+                    blend_zone_m=blend_zone,
+                )
+                self._last_blend_handoff_gap_ms = 0.0
+
+            grip_open: Optional[float] = None
+            if active.need_preopen_before_descend:
+                grip_open = 1.0
+                active.need_preopen_before_descend = False
+
+            elapsed_prev = max(0.0, sim_t - active.phase_start_sim_s)
+            elapsed_cur = min(elapsed_prev + dt, active.traj.duration_s)
+            elapsed_next = min(elapsed_cur + dt, active.traj.duration_s)
+
+            if elapsed_prev >= active.traj.duration_s - 1e-9:
+                # Settling at end pose
+                end_p = active.traj.end_pose_4x4
+                self._hold_pose_4x4 = end_p.copy()
+                return end_p, end_p, end_p, grip_open
+
+            prev_pose, _, _ = active.traj.evaluate(elapsed_prev)
+            target_pose, _, _ = active.traj.evaluate(elapsed_cur)
+            next_pose, _, _ = active.traj.evaluate(elapsed_next)
+            self._hold_pose_4x4 = target_pose.copy()
+
+            if active.traj.is_blended and elapsed_cur < active.traj.t_blend:
+                self._motion_mode = "blending"
+            else:
+                self._motion_mode = "moving"
+
+            return prev_pose, target_pose, next_pose, grip_open
+
+        if active.phase in ("gripper_close", "gripper_open"):
+            grip_open = None
+            if not active.gripper_goal_sent:
+                grip_open = active.gripper_target_opening
+                active.gripper_goal_sent = True
+            self._motion_mode = "moving"
+            h = self._hold_pose_4x4.copy()
+            return h, h, h, grip_open
+
+        h = self._hold_pose_4x4.copy()
+        return h, h, h, None
+
+    def _post_step_update_active_locked(self, planned_active: Optional[_ActiveExecution]) -> None:
+        """Update active execution phase/completion using fresh post-step state."""
+        active = self._active_exec
+        if active is None or active is not planned_active:
+            return
+
+        sim_t = self._sim_time_s
+        if self._sim_over:
+            if active.phase == "gripper_open":
+                self._update_holding_after_grip_locked(closing=False)
+            elif active.phase == "gripper_close":
+                self._update_holding_after_grip_locked(closing=True)
+            if self._goal_success:
+                self._finish_active_cmd_locked("completed", "episode succeeded", launch_queued=False)
+            else:
+                self._finish_active_cmd_locked("aborted", "episode horizon reached", launch_queued=False)
+            return
+
+        if active.phase == "wait":
+            if sim_t - active.phase_start_sim_s >= active.phase_duration_s - 1e-9:
+                self._finish_active_cmd_locked("completed", "wait finished")
+            return
+
+        if active.phase == "traj" and active.traj is not None:
+            # Compliant insertion force guard
+            if active.compliant_mode:
+                f_norm = float(np.linalg.norm(self._wrench_6d[:3]))
+                if f_norm >= active.force_limit_n:
+                    relieved = self._tcp_pose_4x4.copy()
+                    relieved[:3, 3] = _clamp_libero_xyz(
+                        relieved[:3, 3] + np.array([0.0, 0.0, 0.002], dtype=np.float64)
+                    )
+                    self._hold_pose_4x4 = relieved
+                    self._finish_active_cmd_locked(
+                        "completed",
+                        f"compliant_insert halted on contact ({f_norm:.2f} N >= {active.force_limit_n:.2f} N)",
+                    )
+                    return
+
+            elapsed = sim_t - active.phase_start_sim_s
+            if elapsed >= active.traj.duration_s - 1e-9:
+                self._hold_pose_4x4 = active.traj.end_pose_4x4.copy()
+                if active.post_traj_action == "grasp_close":
+                    active.prior_duration_s = active.traj.duration_s
+                    active.phase = "gripper_close"
+                    active.phase_start_sim_s = sim_t
+                    active.phase_duration_s = GRIPPER_CLOSE_MAX_STEPS * self._control_dt
+                    active.gripper_steps = 0
+                    active.gripper_goal_sent = False
+                    active.traj = None
+                    return
+                if active.post_traj_action == "place_release":
+                    active.prior_duration_s = active.traj.duration_s
+                    active.phase = "gripper_open"
+                    active.phase_start_sim_s = sim_t
+                    active.phase_duration_s = GRIPPER_OPEN_MAX_STEPS * self._control_dt
+                    active.gripper_steps = 0
+                    active.gripper_goal_sent = False
+                    active.traj = None
+                    return
+
+                # Brief settle so EEF arrives cleanly within Tier 2 barrier speed (<= 0.03 m/s).
+                pos_err = float(np.linalg.norm(self._tcp_pose_4x4[:3, 3] - self._hold_pose_4x4[:3, 3]))
+                active.settle_steps += 1
+                if (
+                    pos_err < 0.012 and self._eef_speed_mps <= TIER2_BARRIER_MAX_SPEED_MPS
+                ) or active.settle_steps >= SETTLE_MAX_STEPS:
+                    self._finish_active_cmd_locked("completed", f"{active.cmd.name} reached target")
+            return
+
+        if active.phase == "gripper_close":
+            active.gripper_steps += 1
+            at_level = self._gripper_at_goal()
+            settled = at_level and active.gripper_steps >= GRIPPER_MIN_STEPS and self._finger_speed < FINGERS_STILL_MPS
+            if settled or active.gripper_steps >= GRIPPER_CLOSE_MAX_STEPS:
+                self._update_holding_after_grip_locked(closing=True)
+                msg = (
+                    f"grasped object (width={self._gripper_width:.4f} m)"
+                    if self._is_holding
+                    else f"gripper closed (width={self._gripper_width:.4f} m)"
+                )
+                self._finish_active_cmd_locked("completed", msg)
+            return
+
+        if active.phase == "gripper_open":
+            active.gripper_steps += 1
+            at_level = self._gripper_at_goal()
+            settled = at_level and active.gripper_steps >= GRIPPER_MIN_STEPS and self._finger_speed < FINGERS_STILL_MPS
+            if settled or active.gripper_steps >= GRIPPER_OPEN_MAX_STEPS:
+                self._update_holding_after_grip_locked(closing=False)
+                self._finish_active_cmd_locked("completed", f"{active.cmd.name} released")
+            return
+
+    def _gripper_at_goal(self) -> bool:
+        if self._robot is not None and hasattr(self._robot, "level") and hasattr(self._robot, "grip_goal"):
+            try:
+                return abs(float(self._robot.level()) - float(self._robot.grip_goal)) < 1e-4
+            except Exception:
+                pass
+        target_w = self._target_grip_opening * MAX_PANDA_GRIPPER_WIDTH
+        return abs(self._gripper_width - target_w) < 0.005
+
+    def _update_holding_after_grip_locked(self, *, closing: bool) -> None:
+        if not closing:
+            self._is_holding = False
+            return
+        if self._sim is not None and hasattr(self._sim, "is_holding"):
+            attr = getattr(self._sim, "is_holding")
+            self._is_holding = bool(attr() if callable(attr) else attr)
+            return
+        self._is_holding = (
+            HOLD_MIN_WIDTH_M < self._gripper_width < HOLD_NEARLY_OPEN_RATIO * MAX_PANDA_GRIPPER_WIDTH
+        )
+
+    def _apply_single_step_to_backend(
+        self,
+        *,
+        prev_tool: np.ndarray,
+        target_tool: np.ndarray,
+        next_tool: np.ndarray,
+        grip_opening: Optional[float],
+        estop_zero: bool,
+    ) -> None:
+        """Send ONE 20 Hz action to ``Robot`` / ``LiberoSim`` (or step detached kinematic state)."""
+        if grip_opening is not None:
+            self._target_grip_opening = float(np.clip(grip_opening, 0.0, 1.0))
+
+        # Path 1: Real or duck-typed libero.control.Robot (subclass of rua_harness.benches.arm.Arm)
+        if self._robot is not None and hasattr(self._robot, "arm_command") and hasattr(self._robot, "step"):
+            if estop_zero:
+                # Freeze gripper goal at current level and command zero OSC delta.
+                if hasattr(self._robot, "level") and hasattr(self._robot, "grip_goal"):
+                    try:
+                        self._robot.grip_goal = float(self._robot.level())
+                    except Exception:
+                        pass
+                if hasattr(self._robot, "action") and self._sim is not None and hasattr(self._sim, "step"):
+                    self._sim.step(self._robot.action(np.zeros(6, dtype=np.float64), 0.0))
+                else:
+                    self._robot.step(np.zeros(6, dtype=np.float64))
+                return
+
+            if grip_opening is not None and hasattr(self._robot, "set_grip"):
+                self._robot.set_grip(self._target_grip_opening)
+
+            link0 = self._sim.link0() if (self._sim is not None and hasattr(self._sim, "link0")) else np.eye(4)
+            inv_link0 = np.linalg.inv(np.asarray(link0, dtype=np.float64))
+
+            def _to_link0_site(tool_pose: np.ndarray) -> np.ndarray:
+                site_arm = tool_pose.copy()
+                site_arm[:3, :3] = tool_pose[:3, :3] @ PANDA_SITE_TO_TOOL.T
+                return inv_link0 @ site_arm
+
+            prev_site = _to_link0_site(prev_tool)
+            target_site = _to_link0_site(target_tool)
+            next_site = _to_link0_site(next_tool)
+
+            arm6 = np.asarray(self._robot.arm_command(prev_site, target_site, next_site), dtype=np.float64)
+            if hasattr(self._robot, "hold"):
+                self._robot.hold = target_site.copy()
+            self._robot.step(arm6)
+            return
+
+        # Path 2: Direct LiberoSim without Robot controller
+        if self._sim is not None and hasattr(self._sim, "step"):
+            action = np.zeros(7, dtype=np.float64)
+            if not estop_zero:
+                cur_tcp = self._tcp_pose_4x4
+                dp = target_tool[:3, 3] - cur_tcp[:3, 3]
+                dr = _rotvec(target_tool[:3, :3] @ cur_tcp[:3, :3].T)
+                # Standard robosuite OSC_POSE delta input scaling (output_max = 0.05 m, 0.5 rad)
+                action[0:3] = np.clip(dp / 0.05, -1.0, 1.0)
+                action[3:6] = np.clip(dr / 0.5, -1.0, 1.0)
+                target_w = self._target_grip_opening * MAX_PANDA_GRIPPER_WIDTH
+                if target_w < self._gripper_width - 0.002:
+                    action[6] = 1.0
+                elif target_w > self._gripper_width + 0.002:
+                    action[6] = -1.0
+                else:
+                    action[6] = 0.0
+            self._sim.step(action)
+            return
+
+        # Path 3: Detached kinematic fallback (no sim/robot attached, e.g. unit smoke test)
+        with self._lock:
+            self._prev_tcp_pose_4x4 = self._tcp_pose_4x4.copy()
+            if not estop_zero:
+                self._tcp_pose_4x4 = target_tool.copy()
+                target_w = self._target_grip_opening * MAX_PANDA_GRIPPER_WIDTH
+                dw = float(np.clip(target_w - self._gripper_width, -0.008, 0.008))
+                self._gripper_width = float(np.clip(self._gripper_width + dw, 0.0, MAX_PANDA_GRIPPER_WIDTH))
+                self._finger_speed = abs(dw) / self._control_dt
+            else:
+                self._finger_speed = 0.0
+
+    # ------------------------------------------------------------------
+    # Proprioception, Wrench / Strain, Goal & RGB-D Reading (Sim Thread ONLY!)
+    # ------------------------------------------------------------------
+    def _sync_proprio_from_sim_thread(self, *, reset_prev: bool) -> None:
+        """Read ``sim.proprio()`` / ``tcp()`` / ``finger_width()`` + wrench + goal on sim thread."""
+        sim = self._sim
+        robot = self._robot
+        dt = self._control_dt
+
+        tcp_mat: Optional[np.ndarray] = None
+        width: Optional[float] = None
+        joints: Optional[np.ndarray] = None
+        finger_speed: Optional[float] = None
+        joint_vel: Optional[list[float]] = None
+
+        if sim is not None:
+            if hasattr(sim, "proprio") and callable(sim.proprio):
+                prop = sim.proprio()
+                if isinstance(prop, dict):
+                    if prop.get("tcp") is not None:
+                        tcp_mat = np.asarray(prop["tcp"], dtype=np.float64).reshape(4, 4)
+                    if prop.get("width") is not None:
+                        width = float(prop["width"])
+                    if prop.get("joints") is not None:
+                        joints = np.asarray(prop["joints"], dtype=np.float64).reshape(-1)
+            if tcp_mat is None and hasattr(sim, "tcp") and callable(sim.tcp):
+                tcp_mat = np.asarray(sim.tcp(), dtype=np.float64).reshape(4, 4)
+            if width is None and hasattr(sim, "finger_width") and callable(sim.finger_width):
+                width = float(sim.finger_width())
+            if joints is None and hasattr(sim, "arm_joints") and callable(sim.arm_joints):
+                joints = np.asarray(sim.arm_joints(), dtype=np.float64).reshape(-1)
+            if hasattr(sim, "finger_speed") and callable(sim.finger_speed):
+                finger_speed = float(sim.finger_speed())
+            if hasattr(sim, "data") and hasattr(sim, "arm_dof"):
+                try:
+                    joint_vel = [float(v) for v in np.asarray(sim.data.qvel[sim.arm_dof], dtype=np.float64)]
+                except Exception:
+                    joint_vel = None
+
+        # Compute EEF velocity (prefer robot.velocity() rotated into arm frame; fallback to finite diff).
+        lin_vel: Optional[np.ndarray] = None
+        ang_vel: Optional[np.ndarray] = None
+        if robot is not None and hasattr(robot, "velocity") and callable(robot.velocity):
+            try:
+                v_l0, w_l0 = robot.velocity()
+                v_l0 = np.asarray(v_l0, dtype=np.float64).reshape(3)
+                w_l0 = np.asarray(w_l0, dtype=np.float64).reshape(3)
+                if sim is not None and hasattr(sim, "link0") and callable(sim.link0):
+                    link0_r = np.asarray(sim.link0(), dtype=np.float64)[:3, :3]
+                    lin_vel = link0_r @ v_l0
+                    ang_vel = link0_r @ w_l0
+                else:
+                    lin_vel, ang_vel = v_l0, w_l0
+            except Exception:
+                lin_vel = None
+
+        wrench_6d = self._read_wrench_6d_on_sim_thread()
+        goal_ok, sim_over = self._eval_goal_on_sim_thread()
+
+        with self._lock:
+            if tcp_mat is not None:
+                self._prev_tcp_pose_4x4 = tcp_mat.copy() if reset_prev else self._tcp_pose_4x4.copy()
+                self._tcp_pose_4x4 = tcp_mat.copy()
+            elif reset_prev:
+                self._prev_tcp_pose_4x4 = self._tcp_pose_4x4.copy()
+
+            if lin_vel is None or ang_vel is None:
+                lin_vel = (self._tcp_pose_4x4[:3, 3] - self._prev_tcp_pose_4x4[:3, 3]) / dt
+                ang_vel = _rotvec(self._tcp_pose_4x4[:3, :3] @ self._prev_tcp_pose_4x4[:3, :3].T) / dt
+
+            if width is not None:
+                if finger_speed is None:
+                    finger_speed = abs(width - self._gripper_width) / dt
+                self._gripper_width = width
+            if finger_speed is not None:
+                self._finger_speed = finger_speed
+            if joints is not None:
+                self._joint_pos = [float(v) for v in joints.tolist()]
+            if joint_vel is not None:
+                self._joint_vel = joint_vel
+
+            if self._is_holding:
+                # Proprioceptive slip/release detection: empty closed fingers or fully open fingers.
+                if (
+                    self._gripper_width <= HOLD_MIN_WIDTH_M
+                    or self._gripper_width >= HOLD_NEARLY_OPEN_RATIO * MAX_PANDA_GRIPPER_WIDTH
+                ):
+                    self._is_holding = False
+
+            self._eef_pose = _pose4x4_to_7d(self._tcp_pose_4x4)
+            self._eef_vel = [
+                float(lin_vel[0]),
+                float(lin_vel[1]),
+                float(lin_vel[2]),
+                float(ang_vel[0]),
+                float(ang_vel[1]),
+                float(ang_vel[2]),
+            ]
+            self._eef_speed_mps = float(np.linalg.norm(lin_vel))
+            self._wrench_6d = [float(v) for v in wrench_6d]
+            self._goal_success = goal_ok
+            self._sim_over = sim_over
+
+    def _read_wrench_6d_on_sim_thread(self) -> np.ndarray:
+        """Estimate real 6D contact/strain wrench from sim FT sensors, contacts, and ``robot.straining()``."""
+        wrench = np.zeros(6, dtype=np.float64)
+        sim = self._sim
+        robot = self._robot
+
+        # 1. Explicit wrench / FT sensor helper on sim (if exposed by backend or fake)
+        if sim is not None:
+            for attr_name in ("wrench_6d", "eef_wrench", "ft_reading", "get_wrench"):
+                fn = getattr(sim, attr_name, None)
+                if callable(fn):
+                    try:
+                        val = np.asarray(fn(), dtype=np.float64).reshape(6)
+                        if np.isfinite(val).all():
+                            wrench = val.copy()
+                            break
+                    except Exception:
+                        pass
+
+        # 2. MuJoCo contacts / sensors on real LiberoSim (lazily importing mujoco only if needed)
+        if float(np.linalg.norm(wrench[:3])) < 1e-6 and sim is not None:
+            m = getattr(sim, "model", None)
+            d = getattr(sim, "data", None)
+            if m is not None and d is not None:
+                # 2a. Named force/torque sensors in robosuite Panda (e.g. gripper0_right_force_ee)
+                try:
+                    if hasattr(m, "sensor") and hasattr(d, "sensordata"):
+                        for f_name, t_name in (
+                            ("gripper0_right_force_ee", "gripper0_right_torque_ee"),
+                            ("eef_force", "eef_torque"),
+                        ):
+                            try:
+                                fid = m.sensor(f_name).id
+                                fadr = int(m.sensor_adr[fid])
+                                wrench[:3] = np.asarray(d.sensordata[fadr : fadr + 3], dtype=np.float64)
+                                try:
+                                    tid = m.sensor(t_name).id
+                                    tadr = int(m.sensor_adr[tid])
+                                    wrench[3:] = np.asarray(d.sensordata[tadr : tadr + 3], dtype=np.float64)
+                                except Exception:
+                                    pass
+                                break
+                            except Exception:
+                                continue
+                except Exception:
+                    pass
+
+                # 2b. External MuJoCo contact forces on robot_geoms
+                if float(np.linalg.norm(wrench[:3])) < 1e-6 and hasattr(d, "ncon") and hasattr(sim, "robot_geoms"):
+                    ncon = int(getattr(d, "ncon", 0))
+                    if ncon > 0:
+                        try:
+                            import mujoco  # lazy import only for live MuJoCo data
+
+                            robot_geoms = set(int(g) for g in np.asarray(sim.robot_geoms).reshape(-1))
+                            site_id = getattr(sim, "site_id", None)
+                            p_site = (
+                                np.asarray(d.site_xpos[site_id], dtype=np.float64)
+                                if site_id is not None
+                                else np.zeros(3, dtype=np.float64)
+                            )
+                            to_start = np.asarray(getattr(sim, "to_start", np.eye(4)), dtype=np.float64)[:3, :3]
+                            cf = np.zeros(6, dtype=np.float64)
+                            f_world_sum = np.zeros(3, dtype=np.float64)
+                            t_world_sum = np.zeros(3, dtype=np.float64)
+                            for i in range(ncon):
+                                con = d.contact[i]
+                                in1 = int(con.geom1) in robot_geoms
+                                in2 = int(con.geom2) in robot_geoms
+                                if in1 == in2:
+                                    continue
+                                mujoco.mj_contactForce(m, d, i, cf)
+                                frame = np.asarray(con.frame, dtype=np.float64).reshape(3, 3)
+                                f_on_2 = frame.T @ cf[:3]
+                                f_on_robot = f_on_2 if in2 else -f_on_2
+                                r_vec = np.asarray(con.pos, dtype=np.float64) - p_site
+                                f_world_sum += f_on_robot
+                                t_world_sum += np.cross(r_vec, f_on_robot)
+                            wrench[:3] = to_start @ f_world_sum
+                            wrench[3:] = to_start @ t_world_sum
+                        except Exception:
+                            pass
+
+        # 3. Joint actuator torque utilization & robot.straining() estimation
+        strain_detected = False
+        torque_ratio = 0.0
+        if robot is not None:
+            if hasattr(robot, "straining") and callable(robot.straining):
+                try:
+                    strain_detected = bool(robot.straining())
+                except Exception:
+                    strain_detected = False
+            if (
+                sim is not None
+                and hasattr(sim, "data")
+                and hasattr(sim.data, "ctrl")
+                and hasattr(robot, "motors")
+                and hasattr(robot, "torque_max")
+            ):
+                try:
+                    ctrl = np.asarray(sim.data.ctrl, dtype=np.float64)
+                    motors = np.asarray(robot.motors, dtype=np.int64)
+                    tmax = np.maximum(np.asarray(robot.torque_max, dtype=np.float64), 1e-6)
+                    ratios = np.abs(ctrl[motors]) / tmax
+                    torque_ratio = float(np.max(ratios)) if ratios.size > 0 else 0.0
+                except Exception:
+                    torque_ratio = 0.0
+
+        est_strain_f = 0.0
+        if strain_detected:
+            est_strain_f = max(STRAIN_FORCE_N, 15.0 * max(1.0, torque_ratio))
+        elif torque_ratio > 0.85:
+            # Smoothly ramp excess torque utilization above 85% into contact force estimate.
+            est_strain_f = STRAIN_FORCE_N * min(1.5, (torque_ratio - 0.85) / 0.14)
+
+        if est_strain_f > float(np.linalg.norm(wrench[:3])):
+            # Orient strain estimate along +z (table/contact resistance) if direction is unknown.
+            if float(np.linalg.norm(wrench[:3])) > 1e-6:
+                wrench[:3] = wrench[:3] * (est_strain_f / float(np.linalg.norm(wrench[:3])))
+            else:
+                wrench[2] = est_strain_f
+            if torque_ratio > 0.85 and float(np.linalg.norm(wrench[3:])) < 1e-6:
+                wrench[3] = 0.15 * est_strain_f
+
+        # 4. Add any active injected fault spike (for tests & FlushGuard verification)
         ts = now_ns()
         with self._lock:
-            # 1. Proprioception from robot proxy or sim/arm
-            if self._robot is not None and hasattr(self._robot, "state"):
-                st = self._robot.state()
-                at = getattr(st, "at", None)
-                if at is not None and len(at) >= 3:
-                    self._eef_pose[:3] = [float(at[0]), float(at[1]), float(at[2])]
-                grip_w = getattr(st, "width_m", getattr(st, "gripper_width", None))
-                if grip_w is not None:
-                    self._gripper_width = float(grip_w)
-                holding = getattr(st, "holding", None)
-                if holding is not None:
-                    self._is_holding = bool(holding)
-            elif self._sim is not None and hasattr(self._sim, "hand_pose"):
-                pose_mat = np.asarray(self._sim.hand_pose(), dtype=np.float64)
-                if pose_mat.shape == (4, 4):
-                    self._eef_pose[:3] = [float(v) for v in pose_mat[:3, 3]]
-                if hasattr(self._sim, "gripper_width"):
-                    self._gripper_width = float(self._sim.gripper_width())
+            if ts < self._injected_wrench_until_ns:
+                wrench = wrench + self._injected_wrench_6d
 
-            # 2. RGB-D frames from DepthView provider or sim/robot cameras
-            new_frames: dict[str, RGBDFrame] = {}
+        return wrench
+
+    def _eval_goal_on_sim_thread(self) -> tuple[bool, bool]:
+        """Evaluate ``(success, over)`` using real ``LiberoSim`` attributes (never ``sim.check_success()``)."""
+        sim = self._sim
+        if sim is None:
+            return False, False
+        ok = bool(getattr(sim, "success", False))
+        if not ok:
+            env = getattr(sim, "env", None)
+            check_fn = getattr(env, "check_success", None)
+            if callable(check_fn):
+                try:
+                    ok = bool(check_fn())
+                    if ok and hasattr(sim, "success"):
+                        sim.success = True
+                except Exception:
+                    ok = False
+        over = bool(getattr(sim, "over", False)) or ok
+        return ok, over
+
+    def _capture_observations_on_sim_thread(self) -> None:
+        """Capture RGB-D + ``robot_mask`` + real camera calibration on the sim thread."""
+        ts = now_ns()
+        new_frames: dict[str, RGBDFrame] = {}
+        new_masks: dict[str, np.ndarray] = {}
+
+        if self._view_provider is not None:
+            views = self._view_provider()
             self._frame_seq += 1
-            if self._view_provider is not None:
-                views = self._view_provider()
-                for cam_name, view in views.items():
-                    new_frames[cam_name] = depth_view_to_rgbd_frame(
-                        view,
-                        monotonic_ns=ts,
-                        jpeg_quality=self._jpeg_quality,
-                        frame_seq=self._frame_seq,
-                    )
-            elif self._robot is not None and hasattr(self._robot, "image") and hasattr(self._robot, "depth"):
+            seq = self._frame_seq
+            for cam_name, view in views.items():
+                frame = depth_view_to_rgbd_frame(
+                    view,
+                    monotonic_ns=ts,
+                    jpeg_quality=self._jpeg_quality,
+                    frame_seq=seq,
+                )
+                new_frames[cam_name] = frame
+                rmask = getattr(view, "robot", None)
+                if rmask is not None:
+                    new_masks[cam_name] = np.asarray(rmask, dtype=bool).copy()
+        elif self._sim is not None and hasattr(self._sim, "observe") and callable(self._sim.observe):
+            obs = self._sim.observe(cams=list(self._camera_names), robot_mask=True)
+            if isinstance(obs, dict):
+                self._frame_seq += 1
+                seq = self._frame_seq
+                images = obs.get("images") or {}
+                depths = obs.get("depth") or {}
+                robots = obs.get("robot") or {}
+                cameras = obs.get("cameras") or {}
                 for cam_name in self._camera_names:
-                    try:
-                        rgb = np.asarray(self._robot.image(cam_name), dtype=np.uint8)
-                        depth = np.asarray(self._robot.depth(cam_name), dtype=np.float32)
-                    except Exception:
+                    if cam_name not in images or cam_name not in depths:
                         continue
-                    h, w = rgb.shape[:2]
-                    f = 0.5 * float(h) / math.tan(math.radians(45.0) * 0.5)
-                    cal = CameraCalibration(
-                        name=cam_name,
-                        width=w,
-                        height=h,
-                        fx=f,
-                        fy=f,
-                        cx=(w - 1.0) * 0.5,
-                        cy=(h - 1.0) * 0.5,
-                        extrinsic_c2w=[[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
-                    )
-                    ok, buf = cv2.imencode(
-                        ".jpg", rgb[:, :, ::-1], [int(cv2.IMWRITE_JPEG_QUALITY), self._jpeg_quality]
-                    )
-                    new_frames[cam_name] = RGBDFrame(
-                        cam_name=cam_name,
-                        monotonic_ns=ts,
-                        rgb=rgb,
-                        depth=depth,
-                        rgb_jpeg=buf.tobytes() if ok else b"",
-                        calibration=cal,
-                        frame_seq=self._frame_seq,
-                    )
-            elif self._sim is not None and hasattr(self._sim, "render"):
-                for cam_name in self._camera_names:
-                    try:
-                        rgb, depth = self._sim.render(cam_name)
+                    cam_dict = cameras.get(cam_name)
+                    if cam_dict is None and hasattr(self._sim, "camera") and callable(self._sim.camera):
                         cam_dict = self._sim.camera(cam_name)
-                    except Exception:
+                    if cam_dict is None:
                         continue
                     cal = libero_camera_dict_to_calibration(cam_name, cam_dict)
-                    rgb_u8 = np.asarray(rgb, dtype=np.uint8)
-                    depth_f32 = np.asarray(depth, dtype=np.float32)
-                    ok, buf = cv2.imencode(
-                        ".jpg", rgb_u8[:, :, ::-1], [int(cv2.IMWRITE_JPEG_QUALITY), self._jpeg_quality]
+                    rgb = np.ascontiguousarray(np.asarray(images[cam_name], dtype=np.uint8))
+                    depth = np.ascontiguousarray(np.asarray(depths[cam_name], dtype=np.float32))
+                    rmask_raw = robots.get(cam_name)
+                    rmask = (
+                        np.ascontiguousarray(np.asarray(rmask_raw, dtype=bool))
+                        if rmask_raw is not None
+                        else None
                     )
-                    new_frames[cam_name] = RGBDFrame(
+                    if rmask is not None:
+                        new_masks[cam_name] = rmask.copy()
+                    new_frames[cam_name] = _make_rgbd_frame(
                         cam_name=cam_name,
                         monotonic_ns=ts,
-                        rgb=rgb_u8,
-                        depth=depth_f32,
-                        rgb_jpeg=buf.tobytes() if ok else b"",
+                        rgb=rgb.copy(),
+                        depth=depth.copy(),
+                        rgb_jpeg=_encode_jpeg(rgb, self._jpeg_quality),
                         calibration=cal,
-                        frame_seq=self._frame_seq,
+                        frame_seq=seq,
+                        robot_mask=rmask,
                     )
 
-            if new_frames:
+        if new_frames:
+            with self._frame_lock:
                 self._latest_frames = new_frames
+                if new_masks:
+                    self._latest_robot_masks = new_masks
 
+    # ------------------------------------------------------------------
+    # State Snapshot & InFlightStatus Computation
+    # ------------------------------------------------------------------
+    def _compute_in_flight_locked(self) -> Optional[InFlightStatus]:
+        active = self._active_exec
+        if active is None:
+            return None
+
+        sim_t = self._sim_time_s
+        elapsed_phase = max(0.0, sim_t - active.phase_start_sim_s)
+
+        if active.phase == "traj" and active.traj is not None:
+            rem_traj = max(0.0, active.traj.duration_s - elapsed_phase)
+            extra_s = 0.0
+            if active.post_traj_action == "grasp_close":
+                extra_s = GRIPPER_CLOSE_MAX_STEPS * self._control_dt
+            elif active.post_traj_action == "place_release":
+                extra_s = GRIPPER_OPEN_MAX_STEPS * self._control_dt
+            total_s = max(active.traj.duration_s + extra_s, 1e-6)
+            rem_total_s = rem_traj + extra_s
+            prog = float(np.clip((total_s - rem_total_s) / total_s, 0.0, 1.0))
+        else:
+            rem_total_s = max(0.0, active.phase_duration_s - elapsed_phase)
+            total_s = max(active.prior_duration_s + active.phase_duration_s, 1e-6)
+            done_s = active.prior_duration_s + min(elapsed_phase, active.phase_duration_s)
+            prog = float(np.clip(done_s / total_s, 0.0, 1.0))
+
+        return InFlightStatus(
+            cmd_id=active.cmd.cmd_id,
+            remaining_time_ms=rem_total_s * 1000.0,
+            planned_end_pose=list(active.planned_end_pose),
+            eef_speed_mps=self._eef_speed_mps,
+            name=active.cmd.name,
+            tier=active.cmd.tier,
+            epoch_id=active.cmd.epoch_id,
+            progress=prog,
+            started_ns=active.started_ns,
+        )
+
+    def _build_robot_state_locked(self, ts_ns: int) -> RobotState:
+        return RobotState(
+            monotonic_ns=ts_ns,
+            eef_pose=list(self._eef_pose),
+            eef_vel=list(self._eef_vel),
+            eef_speed_mps=float(self._eef_speed_mps),
+            gripper_width=float(self._gripper_width),
+            wrench_6d=list(self._wrench_6d),
+            joint_pos=list(self._joint_pos),
+            joint_vel=list(self._joint_vel),
+            in_flight_cmd=self._compute_in_flight_locked(),
+            is_holding_object=bool(self._is_holding),
+            motion_mode=self._motion_mode,
+        )
+
+    # ------------------------------------------------------------------
+    # RobotHAL Public Read API (100% Lock-Cached, Zero Cross-Thread Sim Calls)
+    # ------------------------------------------------------------------
     def get_state(self) -> RobotState:
+        """Return the latest non-blocking proprioceptive ``RobotState``."""
         with self._lock:
-            return RobotState(
-                monotonic_ns=now_ns(),
-                eef_pose=list(self._eef_pose),
-                eef_vel=[0.0] * 6,
-                eef_speed_mps=0.0 if self._in_flight is None else self._in_flight.eef_speed_mps,
-                gripper_width=self._gripper_width,
-                wrench_6d=list(self._wrench_6d),
-                in_flight_cmd=self._in_flight,
-                is_holding_object=self._is_holding,
-                motion_mode=self._motion_mode,
-            )
+            return self._build_robot_state_locked(now_ns())
 
     def get_rgbd_frames(self) -> dict[str, RGBDFrame]:
-        with self._lock:
+        """Return the latest captured RGB-D frames per camera (no GT poses)."""
+        with self._frame_lock:
             return dict(self._latest_frames)
 
+    def get_robot_masks(self) -> dict[str, np.ndarray]:
+        """Return the latest boolean ``(H, W)`` robot segmentation masks per camera."""
+        with self._frame_lock:
+            return {cam: mask.copy() for cam, mask in self._latest_robot_masks.items()}
+
     # ------------------------------------------------------------------
-    # Motion Dispatch & Async Worker
+    # Motion Dispatch, Blending & Tier 2 Barrier Enforcement
     # ------------------------------------------------------------------
     def send_motion(self, cmd: ActionCommand) -> CommandResult:
-        ok, reason = validate_primitive_args(cmd.name, cmd.args)
+        """Submit an ``ActionCommand`` (Tier 0, Tier 1 blending, or Tier 2 barrier)."""
+        res = self._dispatch_motion(cmd)
+        if (
+            self.sync_step_wait_mode
+            and res.status in ("accepted", "blended")
+            and cmd.name not in ("keep_going", "done")
+        ):
+            return self.wait_for_cmd(cmd.cmd_id, timeout_s=15.0)
+        return res
+
+    def execute_sync(self, cmd: ActionCommand, timeout_s: float = 15.0) -> CommandResult:
+        """Helper for Sync baseline mode: send command and block until full completion."""
+        res = self._dispatch_motion(cmd)
+        if res.status in ("accepted", "blended"):
+            return self.wait_for_cmd(cmd.cmd_id, timeout_s=timeout_s)
+        return res
+
+    def _dispatch_motion(self, cmd: ActionCommand) -> CommandResult:
+        ts = now_ns()
+        ok, err_msg = validate_primitive_args(cmd.name, cmd.args)
         if not ok:
-            res = CommandResult(
-                cmd_id=cmd.cmd_id,
-                epoch_id=cmd.epoch_id,
-                status="aborted",
-                message=f"invalid args: {reason}",
-                actual_eef_pose=self.get_state().eef_pose,
-            )
-            self._store_immediate(res)
-            return res
+            with self._lock:
+                res = CommandResult(
+                    cmd_id=cmd.cmd_id,
+                    epoch_id=cmd.epoch_id,
+                    status="aborted",
+                    message=f"invalid primitive args: {err_msg}",
+                    actual_eef_pose=list(self._eef_pose),
+                    monotonic_ns=ts,
+                )
+                self._store_immediate_result_locked(res)
+                return res
+
+        canonical_tier = infer_command_tier(cmd.name)
 
         with self._lock:
+            cur_pose = list(self._eef_pose)
+            cur_pos = self._tcp_pose_4x4[:3, 3].copy()
+            cur_rot = self._tcp_pose_4x4[:3, :3].copy()
+            cur_speed = float(self._eef_speed_mps)
+
+            # 1. Atomic E-stop & stale-epoch gate
             if self._motion_mode == "estop":
                 res = CommandResult(
                     cmd_id=cmd.cmd_id,
                     epoch_id=cmd.epoch_id,
                     status="rejected_barrier",
                     message="hal_in_estop",
-                    actual_eef_pose=list(self._eef_pose),
+                    actual_eef_pose=cur_pose,
+                    monotonic_ns=ts,
                 )
-                self._store_immediate(res)
+                self._store_immediate_result_locked(res)
                 return res
 
             if int(cmd.epoch_id) < self._min_epoch_id:
@@ -376,20 +1847,23 @@ class LiberoRuaHarnessAdapter:
                     epoch_id=cmd.epoch_id,
                     status="rejected_stale_epoch",
                     message=f"hal_stale_epoch:{cmd.epoch_id}<{self._min_epoch_id}",
-                    actual_eef_pose=list(self._eef_pose),
+                    actual_eef_pose=cur_pose,
+                    monotonic_ns=ts,
                 )
-                self._store_immediate(res)
+                self._store_immediate_result_locked(res)
                 return res
 
+            # 2. Tier 0 non-interrupting ops
             if cmd.name == "keep_going":
                 res = CommandResult(
                     cmd_id=cmd.cmd_id,
                     epoch_id=cmd.epoch_id,
                     status="noop",
                     message="continuing current LIBERO motion",
-                    actual_eef_pose=list(self._eef_pose),
+                    actual_eef_pose=cur_pose,
+                    monotonic_ns=ts,
                 )
-                self._store_immediate(res)
+                self._store_immediate_result_locked(res)
                 return res
 
             if cmd.name == "done":
@@ -397,248 +1871,693 @@ class LiberoRuaHarnessAdapter:
                     cmd_id=cmd.cmd_id,
                     epoch_id=cmd.epoch_id,
                     status="completed",
-                    message="task marked done",
-                    actual_eef_pose=list(self._eef_pose),
+                    message=str((cmd.args or {}).get("summary") or "task marked done"),
+                    actual_eef_pose=cur_pose,
+                    monotonic_ns=ts,
                 )
-                self._store_immediate(res)
+                self._store_immediate_result_locked(res)
                 return res
 
-            self._cmd_events[cmd.cmd_id] = threading.Event()
-            self._cancel_active.clear()
-            self._motion_mode = "moving"
-            self._cmd_queue.put(cmd)
-            return CommandResult(
-                cmd_id=cmd.cmd_id,
-                epoch_id=cmd.epoch_id,
-                status="accepted",
-                message=f"queued {cmd.name} for LIBERO backend",
-                actual_eef_pose=list(self._eef_pose),
-            )
+            # Clear non-estop hold/retract modes when a new valid command arrives.
+            if self._motion_mode in ("soft_hold", "compliant_retract"):
+                self._retract_traj = None
+                self._motion_mode = "idle"
 
-    def _store_immediate(self, res: CommandResult) -> None:
-        with self._lock:
-            self._cmd_results[res.cmd_id] = res
-            evt = threading.Event()
-            evt.set()
-            self._cmd_events[res.cmd_id] = evt
+            if cmd.name == "wait":
+                duration_s = max(self._control_dt, float((cmd.args or {}).get("duration_s", 0.2)))
+                self._abort_queued_blend_locked("superseded by wait")
+                if self._active_exec is not None:
+                    self._finish_active_cmd_locked("blended", "superseded by wait", launch_queued=False)
+                self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
+                self._cmd_events[cmd.cmd_id] = threading.Event()
+                self._active_exec = _ActiveExecution(
+                    cmd=cmd,
+                    started_ns=ts,
+                    sim_start_s=self._sim_time_s,
+                    phase="wait",
+                    phase_start_sim_s=self._sim_time_s,
+                    phase_duration_s=duration_s,
+                    planned_end_pose=cur_pose,
+                )
+                self._latest_state = self._build_robot_state_locked(ts)
+                return CommandResult(
+                    cmd_id=cmd.cmd_id,
+                    epoch_id=cmd.epoch_id,
+                    status="accepted",
+                    message=f"waiting {duration_s:.2f}s",
+                    actual_eef_pose=cur_pose,
+                    monotonic_ns=ts,
+                )
 
-    def _record_result(self, cmd: ActionCommand, status: Any, message: str, started_ns: Optional[int] = None) -> None:
-        end_ns = now_ns()
-        dur_ms = 0.0 if started_ns is None else (end_ns - started_ns) / 1_000_000.0
-        with self._lock:
-            res = CommandResult(
-                cmd_id=cmd.cmd_id,
-                epoch_id=cmd.epoch_id,
-                status=status,
-                message=message,
-                actual_eef_pose=list(self._eef_pose),
-                duration_ms=dur_ms,
-                monotonic_ns=end_ns,
-            )
-            self._cmd_results[cmd.cmd_id] = res
-            evt = self._cmd_events.get(cmd.cmd_id)
-            if evt is not None:
-                evt.set()
-
-    def _worker_loop(self) -> None:
-        while not self._stop_event.is_set():
-            try:
-                cmd = self._cmd_queue.get(timeout=self._poll_period_s)
-            except queue.Empty:
-                self._refresh_observations()
-                continue
-            if cmd is None:
-                break
-            self._execute_command(cmd)
-            self._refresh_observations()
-
-    def _execute_command(self, cmd: ActionCommand) -> None:
-        started_ns = now_ns()
-        args = cmd.args or {}
-        with self._lock:
-            cur_xyz = list(self._eef_pose[:3])
-            self._in_flight = InFlightStatus(
-                cmd_id=cmd.cmd_id,
-                remaining_time_ms=500.0,
-                planned_end_pose=list(self._eef_pose),
-                eef_speed_mps=float(args.get("speed_mps", 0.20)),
-                name=cmd.name,
-                tier=cmd.tier,
-                epoch_id=cmd.epoch_id,
-                progress=0.0,
-                started_ns=started_ns,
-            )
-
-        try:
-            if self._cancel_active.is_set():
-                self._record_result(cmd, "aborted", "cancelled before start", started_ns)
-                return
-
-            if cmd.name in ("move_to", "approach_object", "transport_to", "lift"):
-                target_xyz = self._resolve_xyz(cmd.name, cur_xyz, args)
-                speed = float(args.get("speed_mps", 0.22))
-                yaw_deg = math.degrees(float(args["yaw_rad"])) if args.get("yaw_rad") is not None else None
-                if cmd.name == "transport_to" and args.get("clearance_z") is not None:
-                    cz = float(args["clearance_z"])
-                    self._backend_goto([cur_xyz[0], cur_xyz[1], cz], yaw_deg=yaw_deg, speed=speed)
-                    self._backend_goto([target_xyz[0], target_xyz[1], cz], yaw_deg=yaw_deg, speed=speed)
-                self._backend_goto(target_xyz, yaw_deg=yaw_deg, speed=speed)
-            elif cmd.name == "grasp":
-                if args.get("target_xyz") is not None:
-                    self._backend_goto(
-                        [float(v) for v in args["target_xyz"]],
-                        speed=float(args.get("speed_mps", 0.14)),
+            # 3. Tier 2 Execution Barrier Check (0.03 m/s speed gate & non-overlapping barriers)
+            if canonical_tier == "T2_BARRIER":
+                if cur_speed > TIER2_BARRIER_MAX_SPEED_MPS:
+                    res = CommandResult(
+                        cmd_id=cmd.cmd_id,
+                        epoch_id=cmd.epoch_id,
+                        status="rejected_barrier",
+                        message=(
+                            f"Tier 2 barrier rejected {cmd.name}: eef_speed={cur_speed:.4f} m/s "
+                            f"> {TIER2_BARRIER_MAX_SPEED_MPS:.2f} m/s"
+                        ),
+                        actual_eef_pose=cur_pose,
+                        monotonic_ns=ts,
                     )
-                self._backend_gripper("close")
-            elif cmd.name == "release":
-                self._backend_gripper("open")
-            elif cmd.name == "place_on":
-                tx, ty, tz = [float(v) for v in args["target_xyz"]]
-                tz += float(args.get("z_offset_m", 0.0))
-                self._backend_goto([tx, ty, tz], speed=float(args.get("speed_mps", 0.12)))
-                if bool(args.get("release", True)):
-                    self._backend_gripper("open")
-            elif cmd.name == "compliant_insert":
-                if args.get("target_xyz") is not None:
-                    dest = [float(v) for v in args["target_xyz"]]
+                    self._store_immediate_result_locked(res)
+                    return res
+                if self._active_exec is not None and self._active_exec.cmd.tier == "T2_BARRIER":
+                    res = CommandResult(
+                        cmd_id=cmd.cmd_id,
+                        epoch_id=cmd.epoch_id,
+                        status="rejected_barrier",
+                        message=(
+                            f"Tier 2 barrier rejected {cmd.name}: active barrier op "
+                            f"{self._active_exec.cmd.name} still running"
+                        ),
+                        actual_eef_pose=cur_pose,
+                        monotonic_ns=ts,
+                    )
+                    self._store_immediate_result_locked(res)
+                    return res
+
+            # 4. Tier 1 Smooth Waypoint Retargeting & Corner Blending (zero stop!)
+            if canonical_tier == "T1_BLENDABLE" and self._active_exec is not None:
+                active = self._active_exec
+                if active.cmd.tier == "T1_BLENDABLE":
+                    if self._should_blend_now_locked(active, cmd):
+                        self._abort_queued_blend_locked(f"superseded_by:{cmd.cmd_id}")
+                        prev_id = active.cmd.cmd_id
+                        blend_zone = max(
+                            float(active.cmd.blend_radius_m),
+                            float(cmd.blend_radius_m),
+                            CORNER_BLEND_MIN_RADIUS_M,
+                        )
+                        self._cmd_events[cmd.cmd_id] = threading.Event()
+                        self._finish_active_cmd_locked(
+                            "completed",
+                            f"blended_into:{cmd.cmd_id}",
+                            finish_ns=ts,
+                            launch_queued=False,
+                        )
+                        self._launch_tier1_locked(
+                            cmd, ts, was_blending=True, blend_zone_m=blend_zone
+                        )
+                        self._last_blend_handoff_gap_ms = 0.0
+                        self._latest_state = self._build_robot_state_locked(ts)
+                        return CommandResult(
+                            cmd_id=cmd.cmd_id,
+                            epoch_id=cmd.epoch_id,
+                            status="blended",
+                            message=f"blended_from:{prev_id}",
+                            actual_eef_pose=cur_pose,
+                            monotonic_ns=ts,
+                        )
+                    self._abort_queued_blend_locked(f"replaced_by:{cmd.cmd_id}")
+                    self._cmd_events[cmd.cmd_id] = threading.Event()
+                    self._queued_blend_cmd = cmd
+                    return CommandResult(
+                        cmd_id=cmd.cmd_id,
+                        epoch_id=cmd.epoch_id,
+                        status="blended",
+                        message="queued_for_corner_blend",
+                        actual_eef_pose=cur_pose,
+                        monotonic_ns=ts,
+                    )
+
+                if active.cmd.tier == "T2_BARRIER":
+                    self._abort_queued_blend_locked(f"replaced_by:{cmd.cmd_id}")
+                    self._cmd_events[cmd.cmd_id] = threading.Event()
+                    self._queued_blend_cmd = cmd
+                    return CommandResult(
+                        cmd_id=cmd.cmd_id,
+                        epoch_id=cmd.epoch_id,
+                        status="blended",
+                        message="queued_after_barrier",
+                        actual_eef_pose=cur_pose,
+                        monotonic_ns=ts,
+                    )
+
+            # 5. Idle / Barrier Handoff Plan Construction
+            self._abort_queued_blend_locked(f"superseded_by:{cmd.cmd_id}")
+            if self._active_exec is not None:
+                self._finish_active_cmd_locked(
+                    "completed",
+                    f"transitioned to {cmd.name}",
+                    finish_ns=ts,
+                    launch_queued=False,
+                )
+
+            args = cmd.args or {}
+            target_rot = (
+                _topdown_tool_rot(float(args["yaw_rad"]))
+                if args.get("yaw_rad") is not None
+                else cur_rot.copy()
+            )
+            self._cmd_events[cmd.cmd_id] = threading.Event()
+
+            if cmd.name in ("move_to", "approach_object", "lift", "transport_to"):
+                active_t1 = self._launch_tier1_locked(cmd, ts, was_blending=False)
+                dur_ms = active_t1.traj.duration_s * 1000.0 if active_t1.traj else 0.0
+                self._latest_state = self._build_robot_state_locked(ts)
+                return CommandResult(
+                    cmd_id=cmd.cmd_id,
+                    epoch_id=cmd.epoch_id,
+                    status="accepted",
+                    message=f"{cmd.name} queued ({dur_ms:.0f} ms)",
+                    actual_eef_pose=cur_pose,
+                    monotonic_ns=ts,
+                )
+
+            if cmd.name == "grasp":
+                width_m = float(args.get("width_m", 0.0))
+                target_opening = float(np.clip(width_m / MAX_PANDA_GRIPPER_WIDTH, 0.0, 1.0))
+                target_xyz = args.get("target_xyz")
+                speed_mps = float(args.get("speed_mps", 0.14))
+
+                if target_xyz is not None:
+                    dest = _clamp_libero_xyz(np.asarray(target_xyz, dtype=np.float64))
+                    dist = float(np.linalg.norm(dest - cur_pos))
                 else:
-                    dest = [cur_xyz[0], cur_xyz[1], cur_xyz[2] + float(args.get("delta_z", -0.04))]
-                self._backend_goto(dest, speed=float(args.get("speed_mps", 0.06)))
-            elif cmd.name == "wait":
-                steps = max(1, int(round(float(args.get("duration_s", 0.2)) / LIBERO_CONTROL_DT)))
-                if self._robot is not None and hasattr(self._robot, "wait"):
-                    self._robot.wait(steps)
-                elif self._arm is not None and hasattr(self._arm, "wait"):
-                    self._arm.wait(steps)
+                    dest = cur_pos.copy()
+                    dist = 0.0
 
-            self._refresh_observations()
-            status = "aborted" if self._cancel_active.is_set() else "completed"
-            self._record_result(cmd, status, f"{cmd.name} {status}", started_ns)
-        except Exception as exc:
-            self._record_result(cmd, "aborted", f"LIBERO execution error: {exc}", started_ns)
-        finally:
-            with self._lock:
-                self._in_flight = None
-                if self._motion_mode == "moving":
-                    self._motion_mode = "idle"
+                end_pose = _pose4x4_to_7d(_make_pose4x4(dest, target_rot))
+                if dist > 0.004:
+                    xy_err = float(np.linalg.norm(dest[:2] - cur_pos[:2]))
+                    if xy_err > 0.015 and float(cur_pos[2]) > float(dest[2]) + 0.025:
+                        above = _clamp_libero_xyz(
+                            np.array(
+                                [dest[0], dest[1], max(float(cur_pos[2]), float(dest[2]) + 0.07)],
+                                dtype=np.float64,
+                            )
+                        )
+                        grasp_wps = [cur_pos, above, dest]
+                    else:
+                        grasp_wps = [cur_pos, dest]
+                    traj = _SmoothPoseTrajectory(
+                        waypoints=grasp_wps,
+                        rot0=cur_rot,
+                        rot1=target_rot,
+                        v0=np.zeros(3, dtype=np.float64),
+                        speed_mps=speed_mps,
+                        use_tail=False,
+                        standard_trapezoid=True,
+                    )
+                    self._active_exec = _ActiveExecution(
+                        cmd=cmd,
+                        started_ns=ts,
+                        sim_start_s=self._sim_time_s,
+                        phase="traj",
+                        traj=traj,
+                        phase_start_sim_s=self._sim_time_s,
+                        phase_duration_s=traj.duration_s,
+                        planned_end_pose=end_pose,
+                        gripper_target_opening=target_opening,
+                        post_traj_action="grasp_close",
+                        need_preopen_before_descend=(
+                            not self._is_holding and self._gripper_width < 0.070
+                        ),
+                    )
+                else:
+                    self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
+                    self._active_exec = _ActiveExecution(
+                        cmd=cmd,
+                        started_ns=ts,
+                        sim_start_s=self._sim_time_s,
+                        phase="gripper_close",
+                        phase_start_sim_s=self._sim_time_s,
+                        phase_duration_s=GRIPPER_CLOSE_MAX_STEPS * self._control_dt,
+                        planned_end_pose=end_pose,
+                        gripper_target_opening=target_opening,
+                    )
+                self._motion_mode = "moving"
+                self._latest_state = self._build_robot_state_locked(ts)
+                return CommandResult(
+                    cmd_id=cmd.cmd_id,
+                    epoch_id=cmd.epoch_id,
+                    status="accepted",
+                    message="grasp executing",
+                    actual_eef_pose=cur_pose,
+                    monotonic_ns=ts,
+                )
 
-    def _resolve_xyz(self, name: str, cur_xyz: list[float], args: dict[str, Any]) -> list[float]:
-        if name == "lift":
-            tz = float(args["target_z"]) if args.get("target_z") is not None else cur_xyz[2] + float(args.get("delta_z", 0.12))
-            return [cur_xyz[0], cur_xyz[1], tz]
-        tx, ty, tz = [float(v) for v in args["target_xyz"]]
+            if cmd.name == "release":
+                width_m = float(args.get("width_m", MAX_PANDA_GRIPPER_WIDTH))
+                target_opening = float(np.clip(width_m / MAX_PANDA_GRIPPER_WIDTH, 0.0, 1.0))
+                self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
+                self._active_exec = _ActiveExecution(
+                    cmd=cmd,
+                    started_ns=ts,
+                    sim_start_s=self._sim_time_s,
+                    phase="gripper_open",
+                    phase_start_sim_s=self._sim_time_s,
+                    phase_duration_s=GRIPPER_OPEN_MAX_STEPS * self._control_dt,
+                    planned_end_pose=cur_pose,
+                    gripper_target_opening=target_opening,
+                )
+                self._motion_mode = "moving"
+                self._latest_state = self._build_robot_state_locked(ts)
+                return CommandResult(
+                    cmd_id=cmd.cmd_id,
+                    epoch_id=cmd.epoch_id,
+                    status="accepted",
+                    message="release executing",
+                    actual_eef_pose=cur_pose,
+                    monotonic_ns=ts,
+                )
+
+            if cmd.name == "place_on":
+                tx, ty, tz = [float(v) for v in args["target_xyz"]]
+                z_off = float(args.get("z_offset_m", 0.0))
+                do_release = bool(args.get("release", True))
+                width_m = float(args.get("width_m", MAX_PANDA_GRIPPER_WIDTH))
+                target_opening = float(np.clip(width_m / MAX_PANDA_GRIPPER_WIDTH, 0.0, 1.0))
+                speed_mps = float(args.get("speed_mps", 0.12))
+                dest = _clamp_libero_xyz(np.array([tx, ty, tz + z_off], dtype=np.float64))
+                end_pose = _pose4x4_to_7d(_make_pose4x4(dest, target_rot))
+                traj = _SmoothPoseTrajectory(
+                    waypoints=[cur_pos, dest],
+                    rot0=cur_rot,
+                    rot1=target_rot,
+                    v0=np.zeros(3, dtype=np.float64),
+                    speed_mps=speed_mps,
+                    use_tail=False,
+                    standard_trapezoid=True,
+                )
+                self._active_exec = _ActiveExecution(
+                    cmd=cmd,
+                    started_ns=ts,
+                    sim_start_s=self._sim_time_s,
+                    phase="traj",
+                    traj=traj,
+                    phase_start_sim_s=self._sim_time_s,
+                    phase_duration_s=traj.duration_s,
+                    planned_end_pose=end_pose,
+                    gripper_target_opening=target_opening,
+                    post_traj_action="place_release" if do_release else None,
+                )
+                self._motion_mode = "moving"
+                self._latest_state = self._build_robot_state_locked(ts)
+                return CommandResult(
+                    cmd_id=cmd.cmd_id,
+                    epoch_id=cmd.epoch_id,
+                    status="accepted",
+                    message="place_on executing",
+                    actual_eef_pose=cur_pose,
+                    monotonic_ns=ts,
+                )
+
+            if cmd.name == "compliant_insert":
+                speed_mps = float(np.clip(args.get("speed_mps", 0.06), 0.01, 0.10))
+                if args.get("target_xyz") is not None:
+                    dest = _clamp_libero_xyz(np.asarray(args["target_xyz"], dtype=np.float64))
+                else:
+                    dz = float(args.get("delta_z", -0.04))
+                    dest = _clamp_libero_xyz(cur_pos + np.array([0.0, 0.0, dz], dtype=np.float64))
+                force_limit_n = (
+                    float(args["force_limit_n"])
+                    if args.get("force_limit_n") is not None
+                    else float(cmd.stop_on_force_n)
+                )
+                end_pose = _pose4x4_to_7d(_make_pose4x4(dest, target_rot))
+                traj = _SmoothPoseTrajectory(
+                    waypoints=[cur_pos, dest],
+                    rot0=cur_rot,
+                    rot1=target_rot,
+                    v0=np.zeros(3, dtype=np.float64),
+                    speed_mps=speed_mps,
+                    use_tail=False,
+                    standard_trapezoid=True,
+                )
+                self._active_exec = _ActiveExecution(
+                    cmd=cmd,
+                    started_ns=ts,
+                    sim_start_s=self._sim_time_s,
+                    phase="traj",
+                    traj=traj,
+                    phase_start_sim_s=self._sim_time_s,
+                    phase_duration_s=traj.duration_s,
+                    planned_end_pose=end_pose,
+                    compliant_mode=True,
+                    force_limit_n=force_limit_n,
+                )
+                self._motion_mode = "moving"
+                self._latest_state = self._build_robot_state_locked(ts)
+                return CommandResult(
+                    cmd_id=cmd.cmd_id,
+                    epoch_id=cmd.epoch_id,
+                    status="accepted",
+                    message="compliant_insert executing",
+                    actual_eef_pose=cur_pose,
+                    monotonic_ns=ts,
+                )
+
+            raise ValueError(f"Unhandled primitive {cmd.name!r}")
+
+    def _should_blend_now_locked(self, active: _ActiveExecution, next_cmd: ActionCommand) -> bool:
+        if active.cmd.tier != "T1_BLENDABLE" or active.phase != "traj" or active.traj is None:
+            return False
+        blend_zone = max(
+            float(active.cmd.blend_radius_m),
+            float(next_cmd.blend_radius_m),
+            CORNER_BLEND_MIN_RADIUS_M,
+        )
+        cur_pos = self._tcp_pose_4x4[:3, 3]
+        dist_to_target = float(np.linalg.norm(cur_pos - active.traj.end_xyz))
+        rem_ms = max(
+            0.0,
+            (active.traj.duration_s - (self._sim_time_s - active.phase_start_sim_s)) * 1000.0,
+        )
+        return (dist_to_target <= blend_zone) or (rem_ms <= CORNER_BLEND_REM_MS)
+
+    def _build_tier1_waypoints(
+        self, name: str, cur_pos: np.ndarray, args: dict[str, Any]
+    ) -> list[np.ndarray]:
+        if name == "move_to":
+            dest = _clamp_libero_xyz(np.asarray(args["target_xyz"], dtype=np.float64))
+            return [cur_pos, dest]
+
         if name == "approach_object":
-            tz += float(args.get("z_offset_m", args.get("clearance_m", 0.0)))
-        return [tx, ty, tz]
+            tx, ty, tz = [float(v) for v in args["target_xyz"]]
+            z_off = float(args.get("z_offset_m", args.get("clearance_m", 0.0)))
+            dest = _clamp_libero_xyz(np.array([tx, ty, tz + z_off], dtype=np.float64))
+            return [cur_pos, dest]
 
-    def _backend_goto(
+        if name == "lift":
+            if args.get("target_z") is not None:
+                tz = float(args["target_z"])
+            else:
+                tz = float(cur_pos[2]) + float(args.get("delta_z", 0.12))
+            dest = _clamp_libero_xyz(np.array([cur_pos[0], cur_pos[1], tz], dtype=np.float64))
+            return [cur_pos, dest]
+
+        if name == "transport_to":
+            dest = _clamp_libero_xyz(np.asarray(args["target_xyz"], dtype=np.float64))
+            clearance_z = args.get("clearance_z")
+            if clearance_z is not None:
+                cz = float(np.clip(float(clearance_z), LIBERO_Z_LIMITS[0], LIBERO_Z_LIMITS[1]))
+                if cz > max(float(cur_pos[2]), float(dest[2])) + 0.015:
+                    wp1 = _clamp_libero_xyz(np.array([cur_pos[0], cur_pos[1], cz], dtype=np.float64))
+                    wp2 = _clamp_libero_xyz(np.array([dest[0], dest[1], cz], dtype=np.float64))
+                    return [cur_pos, wp1, wp2, dest]
+            return [cur_pos, dest]
+
+        raise ValueError(f"Unexpected Tier 1 primitive {name!r}")
+
+    def _launch_tier1_locked(
         self,
-        xyz: list[float],
+        cmd: ActionCommand,
+        started_ns: int,
         *,
-        yaw_deg: Optional[float] = None,
-        speed: float = 0.22,
-    ) -> None:
-        if self._robot is not None and hasattr(self._robot, "goto"):
-            self._robot.goto(tuple(xyz), yaw=yaw_deg, speed=min(speed, 0.25))
-        elif self._arm is not None and hasattr(self._arm, "goto"):
-            self._arm.goto(tuple(xyz), yaw=yaw_deg, speed=min(speed, 0.25))
-        with self._lock:
-            self._eef_pose[:3] = [float(v) for v in xyz]
+        was_blending: bool,
+        blend_zone_m: Optional[float] = None,
+    ) -> _ActiveExecution:
+        cur_pos = self._tcp_pose_4x4[:3, 3].copy()
+        cur_rot = self._tcp_pose_4x4[:3, :3].copy()
+        cur_vel = np.asarray(self._eef_vel[:3], dtype=np.float64)
+        args = cmd.args or {}
+        target_rot = (
+            _topdown_tool_rot(float(args["yaw_rad"]))
+            if args.get("yaw_rad") is not None
+            else cur_rot.copy()
+        )
+        speed_mps = float(args.get("speed_mps", DEFAULT_CRUISE_SPEED_MPS))
+        waypoints = self._build_tier1_waypoints(cmd.name, cur_pos, args)
+        eff_blend_r = float(cmd.blend_radius_m if blend_zone_m is None else blend_zone_m)
+        traj = _SmoothPoseTrajectory(
+            waypoints=waypoints,
+            rot0=cur_rot,
+            rot1=target_rot,
+            v0=cur_vel if was_blending else np.zeros(3, dtype=np.float64),
+            speed_mps=speed_mps,
+            blend_radius_m=eff_blend_r,
+            use_tail=True,
+            standard_trapezoid=self._use_standard_trapezoid,
+        )
+        active = _ActiveExecution(
+            cmd=cmd,
+            started_ns=started_ns,
+            sim_start_s=self._sim_time_s,
+            phase="traj",
+            traj=traj,
+            phase_start_sim_s=self._sim_time_s,
+            phase_duration_s=traj.duration_s,
+            planned_end_pose=_pose4x4_to_7d(traj.end_pose_4x4),
+        )
+        self._active_exec = active
+        self._motion_mode = "blending" if was_blending else "moving"
+        return active
 
-    def _backend_gripper(self, opening: str | float) -> None:
-        if self._robot is not None and hasattr(self._robot, "gripper"):
-            res = self._robot.gripper(opening)
-            with self._lock:
-                if hasattr(res, "width_m"):
-                    self._gripper_width = float(res.width_m)
-                if hasattr(res, "holding") and res.holding is not None:
-                    self._is_holding = bool(res.holding)
-        elif self._arm is not None and hasattr(self._arm, "gripper"):
-            self._arm.gripper(opening)
-        else:
-            with self._lock:
-                self._gripper_width = 0.02 if opening == "close" else MAX_PANDA_GRIPPER_WIDTH
-                self._is_holding = opening == "close"
+    def _abort_queued_blend_locked(self, reason: str) -> None:
+        queued = self._queued_blend_cmd
+        if queued is None:
+            return
+        self._queued_blend_cmd = None
+        res = CommandResult(
+            cmd_id=queued.cmd_id,
+            epoch_id=queued.epoch_id,
+            status="aborted",
+            message=f"queued_blend_aborted:{reason}",
+            actual_eef_pose=list(self._eef_pose),
+            duration_ms=0.0,
+            monotonic_ns=now_ns(),
+        )
+        self._cmd_results[queued.cmd_id] = res
+        evt = self._cmd_events.get(queued.cmd_id)
+        if evt is not None:
+            evt.set()
+        self._prune_cmd_history_locked()
+
+    def _finish_active_cmd_locked(
+        self,
+        status: CommandStatus,
+        message: str,
+        *,
+        finish_ns: Optional[int] = None,
+        launch_queued: bool = True,
+    ) -> None:
+        active = self._active_exec
+        if active is None:
+            return
+        self._active_exec = None
+        if self._motion_mode in ("moving", "blending"):
+            self._motion_mode = "idle"
+
+        done_ns = now_ns() if finish_ns is None else int(finish_ns)
+        dur_ms = (done_ns - active.started_ns) / 1_000_000.0
+        res = CommandResult(
+            cmd_id=active.cmd.cmd_id,
+            epoch_id=active.cmd.epoch_id,
+            status=status,
+            message=message,
+            actual_eef_pose=list(self._eef_pose),
+            duration_ms=dur_ms,
+            monotonic_ns=done_ns,
+        )
+        self._cmd_results[active.cmd.cmd_id] = res
+        evt = self._cmd_events.get(active.cmd.cmd_id)
+        if evt is not None:
+            evt.set()
+        self._prune_cmd_history_locked()
+
+        if launch_queued and status == "completed" and self._queued_blend_cmd is not None:
+            next_cmd = self._queued_blend_cmd
+            self._queued_blend_cmd = None
+            self._launch_tier1_locked(next_cmd, done_ns, was_blending=False)
+            self._last_blend_handoff_gap_ms = 0.0
+
+    def _store_immediate_result_locked(self, res: CommandResult) -> None:
+        self._cmd_results[res.cmd_id] = res
+        evt = threading.Event()
+        evt.set()
+        self._cmd_events[res.cmd_id] = evt
+        self._prune_cmd_history_locked()
+
+    def _prune_cmd_history_locked(self) -> None:
+        """Keep ``_cmd_results`` and ``_cmd_events`` strictly bounded (<= 512 entries)."""
+        if len(self._cmd_results) <= CMD_HISTORY_MAX_ENTRIES:
+            return
+        protected: set[str] = set()
+        if self._active_exec is not None:
+            protected.add(self._active_exec.cmd.cmd_id)
+        if self._queued_blend_cmd is not None:
+            protected.add(self._queued_blend_cmd.cmd_id)
+        keys = list(self._cmd_results.keys())
+        drop_count = len(keys) - CMD_HISTORY_KEEP_ENTRIES
+        for k in keys[:drop_count]:
+            if k in protected:
+                continue
+            self._cmd_results.pop(k, None)
+            self._cmd_events.pop(k, None)
 
     def wait_for_cmd(self, cmd_id: str, timeout_s: float = 10.0) -> CommandResult:
+        """Block until a submitted command completes, blends away, or is aborted."""
         with self._lock:
             existing = self._cmd_results.get(cmd_id)
             if existing is not None:
                 return existing
             evt = self._cmd_events.get(cmd_id)
+
         if evt is None:
+            st = self.get_state()
             return CommandResult(
                 cmd_id=cmd_id,
                 epoch_id=0,
                 status="aborted",
                 message=f"unknown cmd_id {cmd_id!r}",
-                actual_eef_pose=self.get_state().eef_pose,
+                actual_eef_pose=st.eef_pose,
             )
-        evt.wait(timeout=max(0.0, float(timeout_s)))
+
+        finished = evt.wait(timeout=max(0.0, float(timeout_s)))
         with self._lock:
             res = self._cmd_results.get(cmd_id)
-        if res is not None:
+        if finished and res is not None:
             return res
+
+        st = self.get_state()
         return CommandResult(
             cmd_id=cmd_id,
-            epoch_id=0,
+            epoch_id=st.in_flight_cmd.epoch_id if st.in_flight_cmd else 0,
             status="aborted",
-            message=f"timed out waiting for {cmd_id!r}",
-            actual_eef_pose=self.get_state().eef_pose,
+            message=f"wait_for_cmd timed out after {timeout_s:.2f}s",
+            actual_eef_pose=st.eef_pose,
         )
 
     # ------------------------------------------------------------------
-    # Safety Flush Responses & Goal Check
+    # L1 / L2 / L3 Safety Flush Responses (Preempt <= 1 Step, Zero Cross-Thread Sim Calls!)
     # ------------------------------------------------------------------
-    def bump_min_epoch(self, new_epoch: int) -> int:
-        with self._lock:
-            self._min_epoch_id = max(self._min_epoch_id, int(new_epoch))
-            return self._min_epoch_id
-
-    def reset_min_epoch(self, epoch: int = 1) -> None:
-        with self._lock:
-            self._min_epoch_id = max(1, int(epoch))
-
     def soft_hold(self, reason: str = "", *, new_epoch: Optional[int] = None) -> RobotState:
+        """L1 response: immediately abort active/queued motion and hold pose on next 20 Hz tick.
+
+        Never downgrades an active L3 ``estop`` lock and never touches ``sim`` directly.
+        """
         with self._lock:
             if new_epoch is not None:
                 self._min_epoch_id = max(self._min_epoch_id, int(new_epoch))
             if self._motion_mode == "estop":
-                return self.get_state()
-            self._cancel_active.set()
+                return self._build_robot_state_locked(now_ns())
+            self._abort_queued_blend_locked(f"L1 soft_hold: {reason}")
+            if self._active_exec is not None:
+                self._finish_active_cmd_locked(
+                    "aborted", f"L1 soft_hold: {reason}", launch_queued=False
+                )
+            self._retract_traj = None
+            cur_pos = self._tcp_pose_4x4[:3, 3].copy()
+            cur_vel = np.asarray(self._eef_vel[:3], dtype=np.float64)
+            # Small braking margin along current velocity for smooth deceleration.
+            hold_pos = _clamp_libero_xyz(cur_pos + cur_vel * 0.025)
+            self._hold_pose_4x4 = _make_pose4x4(hold_pos, self._tcp_pose_4x4[:3, :3].copy())
+            self._preempt_clear_integral = True
             self._motion_mode = "soft_hold"
-            self._in_flight = None
-        return self.get_state()
+            self._latest_state = self._build_robot_state_locked(now_ns())
+            return self._latest_state
 
     def compliant_retract(
-        self, distance_m: float = 0.05, reason: str = "", *, new_epoch: Optional[int] = None
+        self,
+        distance_m: float = 0.05,
+        reason: str = "",
+        *,
+        new_epoch: Optional[int] = None,
     ) -> RobotState:
+        """L2 response: immediately abort motion and retract smoothly on the 20 Hz sim thread.
+
+        Never downgrades an active L3 ``estop`` lock and never touches ``sim`` from caller thread.
+        """
+        dist = float(np.clip(distance_m, 0.01, 0.20))
         with self._lock:
             if new_epoch is not None:
                 self._min_epoch_id = max(self._min_epoch_id, int(new_epoch))
             if self._motion_mode == "estop":
-                return self.get_state()
-            self._cancel_active.set()
+                return self._build_robot_state_locked(now_ns())
+            self._abort_queued_blend_locked(f"L2 compliant_retract: {reason}")
+            if self._active_exec is not None:
+                self._finish_active_cmd_locked(
+                    "aborted", f"L2 compliant_retract: {reason}", launch_queued=False
+                )
+            cur_pos = self._tcp_pose_4x4[:3, 3].copy()
+            cur_rot = self._tcp_pose_4x4[:3, :3].copy()
+            retreat_vec = np.array([-0.3 * dist, 0.0, dist], dtype=np.float64)
+            target_pos = _clamp_libero_xyz(cur_pos + retreat_vec)
+            self._retract_traj = _SmoothPoseTrajectory(
+                waypoints=[cur_pos, target_pos],
+                rot0=cur_rot,
+                rot1=cur_rot,
+                v0=np.zeros(3, dtype=np.float64),
+                speed_mps=0.22,
+                use_tail=False,
+                standard_trapezoid=True,
+            )
+            self._retract_start_sim_s = self._sim_time_s
+            self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
+            self._preempt_clear_integral = True
             self._motion_mode = "compliant_retract"
-            self._in_flight = None
-            target = [self._eef_pose[0] - 0.3 * distance_m, self._eef_pose[1], self._eef_pose[2] + distance_m]
-        self._backend_goto(target, speed=0.15)
-        return self.get_state()
+            self._latest_state = self._build_robot_state_locked(now_ns())
+            return self._latest_state
 
     def hard_estop(self, reason: str = "", *, new_epoch: Optional[int] = None) -> RobotState:
-        self._cancel_active.set()
+        """L3 response: immediate non-downgradable brake lock until ``clear_estop()`` or ``reset()``."""
         with self._lock:
             if new_epoch is not None:
                 self._min_epoch_id = max(self._min_epoch_id, int(new_epoch))
+            self._abort_queued_blend_locked(f"L3 hard_estop: {reason}")
+            if self._active_exec is not None:
+                self._finish_active_cmd_locked(
+                    "aborted", f"L3 hard_estop: {reason}", launch_queued=False
+                )
+            self._retract_traj = None
+            self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
+            self._eef_vel = [0.0] * 6
+            self._eef_speed_mps = 0.0
+            self._preempt_clear_integral = True
             self._motion_mode = "estop"
-            self._in_flight = None
-        return self.get_state()
+            self._latest_state = self._build_robot_state_locked(now_ns())
+            return self._latest_state
 
+    def clear_estop(self) -> RobotState:
+        """Release L3 ``estop`` lock back to ``idle`` without resetting the environment."""
+        with self._lock:
+            if self._motion_mode == "estop":
+                self._motion_mode = "idle"
+            self._latest_state = self._build_robot_state_locked(now_ns())
+            return self._latest_state
+
+    def inject_force_spike(self, wrench_6d: Sequence[float], duration_ms: float = 400.0) -> None:
+        """Inject an external 6D wrench spike into the adapter's wrench readout (for testing)."""
+        if len(wrench_6d) != 6:
+            raise ValueError(f"wrench_6d must have length 6, got {len(wrench_6d)}")
+        ts = now_ns()
+        with self._lock:
+            self._injected_wrench_6d = np.array([float(v) for v in wrench_6d], dtype=np.float64)
+            self._injected_wrench_until_ns = ts + int(max(0.0, float(duration_ms)) * 1_000_000)
+            self._wrench_6d = [
+                float(self._wrench_6d[i] + self._injected_wrench_6d[i]) for i in range(6)
+            ]
+            self._latest_state = self._build_robot_state_locked(ts)
+
+    # ------------------------------------------------------------------
+    # Goal Evaluation (Runner / Verifier ONLY)
+    # ------------------------------------------------------------------
     def check_goal(self) -> tuple[bool, dict[str, Any]]:
-        if self._sim is not None:
-            if hasattr(self._sim, "check_success"):
-                ok = bool(self._sim.check_success())
-                return ok, {"backend": "libero", "success": ok}
-            ok = bool(getattr(self._sim, "success", False))
-            return ok, {"backend": "libero", "success": ok}
-        return False, {"backend": "libero_detached", "success": False}
+        """Evaluate LIBERO episode success via cached sim-thread result (or direct check if stopped)."""
+        if self._sim is None:
+            return False, {"backend": "libero_detached", "success": False}
+        if self.is_running:
+            with self._lock:
+                ok = bool(self._goal_success)
+                steps = int(self._sim_step_count)
+                over = bool(self._sim_over)
+            return ok, {"backend": "libero", "success": ok, "steps": steps, "over": over}
+        ok, over = self._eval_goal_on_sim_thread()
+        with self._lock:
+            self._goal_success = ok
+            self._sim_over = over
+            steps = int(self._sim_step_count)
+        return ok, {"backend": "libero", "success": ok, "steps": steps, "over": over}
+
+    # Context-manager convenience so tests & runners never leak background threads.
+    def __enter__(self) -> "LiberoRuaHarnessAdapter":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.stop()
