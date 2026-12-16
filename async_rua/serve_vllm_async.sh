@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
-# Launch Fast-RUA vLLM server tuned for Async-RUA v1.0:
-# - Prefix Caching enabled (Section 1 static prefix -> ~100% KV hit)
-# - Chunked Prefill enabled
-# - Non-thinking mode (enable_thinking=false)
+# Launch Fast-RUA vLLM server tuned for Async-RUA v1.2:
+# - Single-GPU safe default (`CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0}`)
+# - Hybrid Mamba/GDN prefix caching aligned (`--mamba-cache-mode align --block-size 128`)
+#   without duplicating flags across `SPEC_METHOD=dflash|mtp|none`
+# - Chunked Prefill + Automatic Prefix Caching enabled
+# - Non-thinking mode (`enable_thinking=false`)
+# - Optional FP8 quantization: `FP8_QUANT=0` (off, default), `fp8` (upstream),
+#   or `fp8_per_tensor` (local patched vLLM)
 # - Does NOT touch or disturb any other repository or running services on the host.
 set -euo pipefail
 
@@ -10,6 +14,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 : "${MODEL_PATH:?Set MODEL_PATH to a Fast-RUA checkpoint (e.g. Fast-RUA-9B-SFT or Fast-RUA-27B-RL/Real)}"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 export SERVED_NAME="${SERVED_NAME:-fast-rua-qwen27b}"
 export HOST="${HOST:-127.0.0.1}"
 export PORT="${PORT:-18080}"
@@ -19,12 +24,49 @@ export GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.80}"
 export MAX_MODEL_LEN="${MAX_MODEL_LEN:-32768}"
 export MAX_IMAGES="${MAX_IMAGES:-6}"
 
-EXTRA_FLAGS=(
-  --enable-prefix-caching
-  --enable-chunked-prefill
-)
-if [[ "${FP8_QUANT:-0}" == "1" ]]; then
-  EXTRA_FLAGS+=(--quantization fp8_per_tensor --enforce-eager)
-fi
+EXTRA_FLAGS=()
+case "$SPEC_METHOD" in
+  dflash)
+    # serving/serve_vllm.sh already appends --mamba-cache-mode align --block-size 128
+    # --enable-prefix-caching --enable-chunked-prefill for SPEC_METHOD=dflash.
+    ;;
+  mtp)
+    # serving/serve_vllm.sh already appends --enable-prefix-caching --enable-chunked-prefill
+    # for SPEC_METHOD=mtp; add only the hybrid Mamba/GDN prefix-cache alignment flags.
+    EXTRA_FLAGS+=(
+      --mamba-cache-mode align
+      --block-size 128
+    )
+    ;;
+  none|"")
+    # serving/serve_vllm.sh adds no extra caching flags for SPEC_METHOD=none.
+    EXTRA_FLAGS+=(
+      --mamba-cache-mode align
+      --block-size 128
+      --enable-prefix-caching
+      --enable-chunked-prefill
+    )
+    ;;
+  *)
+    echo "Error: unknown SPEC_METHOD='$SPEC_METHOD' (expected: dflash | mtp | none)" >&2
+    exit 1
+    ;;
+esac
+
+FP8_QUANT="${FP8_QUANT:-0}"
+case "$FP8_QUANT" in
+  0|""|none|false|off)
+    ;;
+  fp8)
+    EXTRA_FLAGS+=(--quantization fp8)
+    ;;
+  fp8_per_tensor|1)
+    EXTRA_FLAGS+=(--quantization fp8_per_tensor --enforce-eager)
+    ;;
+  *)
+    echo "Error: unknown FP8_QUANT='$FP8_QUANT' (expected: 0 | fp8 | fp8_per_tensor)" >&2
+    exit 1
+    ;;
+esac
 
 exec bash "$REPO_ROOT/serving/serve_vllm.sh" "${EXTRA_FLAGS[@]}" "$@"

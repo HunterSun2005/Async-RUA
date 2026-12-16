@@ -72,6 +72,29 @@ def _extract_system_text(messages: list[dict[str, Any]]) -> str:
 def _extract_rcr_text(messages: list[dict[str, Any]]) -> str:
     if len(messages) < 2:
         return ""
+
+    # 1. `multi_turn_tool` layout: RCR history lives in append-only `tool` messages.
+    tool_chunks = [
+        str(m.get("content", ""))
+        for m in messages
+        if m.get("role") == "tool" and isinstance(m.get("content"), str)
+    ]
+    if tool_chunks:
+        return "\n".join(tool_chunks)
+
+    # 2. `system_user` layout: `[RCR_HISTORY]` is block 0 or top section of the `user` turn.
+    for msg in messages[1:]:
+        content = msg.get("content", "")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    txt = str(block.get("text", ""))
+                    if "[RCR_HISTORY]" in txt:
+                        return txt.split("[DYNAMIC_STATE]", 1)[0].strip()
+        elif isinstance(content, str) and "[RCR_HISTORY]" in content:
+            return content.split("[DYNAMIC_STATE]", 1)[0].strip()
+
+    # 3. Fallback for legacy 3-message layout (`messages[1]` assistant string).
     content = messages[1].get("content", "")
     return content if isinstance(content, str) else ""
 

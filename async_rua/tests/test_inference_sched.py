@@ -131,8 +131,8 @@ def test_static_prefix_hash_invariant_across_10_turns_and_flushes() -> None:
     for turn in range(1, 11):
         snap = _make_snapshot(epoch_id=epoch, turn_tag=turn)
         msgs = ctx.build_messages(snap, trigger_reason="lookahead" if turn > 1 else "initial")
-        assert len(msgs) == 3
-        assert msgs[0]["role"] == "system"
+        assert len(msgs) == 2
+        assert [m["role"] for m in msgs] == ["system", "user"]
         if first_system_content is None:
             first_system_content = msgs[0]["content"]
         else:
@@ -187,7 +187,6 @@ def test_static_prefix_hash_invariant_across_10_turns_and_flushes() -> None:
     tampered = [
         {"role": "system", "content": "MUTATED_SYSTEM_PREFIX"},
         msgs[1],
-        msgs[2],
     ]
     assert ctx.estimate_prefix_cache_hit_rate(tampered) < 0.10
 
@@ -213,12 +212,17 @@ def test_rcr_folding_after_5_turns_with_images() -> None:
         )
         last_msgs = ctx.build_messages(snap, trigger_reason="lookahead")
 
-    # Section 2 (messages[1]) must contain ZERO raw image_url payloads.
-    sec2 = last_msgs[1]
-    assert sec2["role"] == "assistant"
-    assert isinstance(sec2["content"], str)
-    assert "image_url" not in sec2["content"]
-    assert "data:image/jpeg" not in sec2["content"]
+    # Default `system_user` layout emits valid [system, user] turns (NEVER system -> assistant -> user).
+    assert [m["role"] for m in last_msgs] == ["system", "user"]
+    user_msg = last_msgs[1]
+    assert isinstance(user_msg["content"], list)
+
+    # Section 2 (first text block of user turn) must contain ZERO raw image_url payloads.
+    sec2_block = user_msg["content"][0]
+    assert sec2_block["type"] == "text"
+    assert "[RCR_HISTORY]" in sec2_block["text"]
+    assert "image_url" not in sec2_block["text"]
+    assert "data:image/jpeg" not in sec2_block["text"]
 
     rcr_lines = ctx.get_rcr_lines()
     # Turns 1, 2, 3 (older than max_image_turns=2 relative to turn 5) must be folded into RCR lines.
@@ -232,11 +236,8 @@ def test_rcr_folding_after_5_turns_with_images() -> None:
     # Turn 5 (latest) must not be folded yet.
     assert not any("turn=5" in ln for ln in rcr_lines)
 
-    # Section 3 (messages[2]) must have ONLY the single latest snapshot's images (turn 5).
-    sec3 = last_msgs[2]
-    assert sec3["role"] == "user"
-    assert isinstance(sec3["content"], list)
-    img_blocks = [b for b in sec3["content"] if b.get("type") == "image_url"]
+    # Section 3 tail must have ONLY the single latest snapshot's images (turn 5).
+    img_blocks = [b for b in user_msg["content"] if b.get("type") == "image_url"]
     assert len(img_blocks) == 2
 
     decoded_imgs = [
@@ -263,7 +264,7 @@ def test_rcr_folding_after_5_turns_with_images() -> None:
     )
     msgs_big = ctx.build_messages(big_snap, trigger_reason="lookahead")
     assert ctx.estimate_prefix_cache_hit_rate(msgs_big) > 0.50
-    assert len(msgs_big[1]["content"]) < 2000
+    assert len(msgs_big[1]["content"][0]["text"]) < 2000
 
 
 # ----------------------------------------------------------------------
@@ -337,8 +338,10 @@ def test_record_flush_rewrites_pending_and_eliminates_ghosts() -> None:
     )
     snap_post_flush = _make_snapshot(epoch_id=2, in_flight_cmd=stale_inflight)
     msgs = ctx.build_messages(snap_post_flush, trigger_reason="interrupt_flush")
-    assert "in_flight_cmd: none" in msgs[2]["content"]
-    assert "cmd_inflight_1" not in msgs[2]["content"]
+    assert [m["role"] for m in msgs] == ["system", "user"]
+    dynamic_tail = msgs[1]["content"].split("[DYNAMIC_STATE]", 1)[1]
+    assert "in_flight_cmd: none" in dynamic_tail
+    assert "cmd_inflight_1" not in dynamic_tail
 
 
 # ----------------------------------------------------------------------
@@ -834,8 +837,7 @@ def test_vllm_client_real_sse_streaming_tool_calls_and_abort() -> None:
         try:
             msgs = [
                 {"role": "system", "content": "Static system prompt"},
-                {"role": "assistant", "content": "[RCR_HISTORY]"},
-                {"role": "user", "content": "epoch_id=3 trigger=lookahead"},
+                {"role": "user", "content": "[RCR_HISTORY]\n\n[DYNAMIC_STATE] epoch_id=3 trigger=lookahead"},
             ]
 
             # 1. JSON content SSE stream.

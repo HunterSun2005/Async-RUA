@@ -1,14 +1,23 @@
-"""Preemptable OpenAI-compatible vLLM / SGLang async SSE client for Async-RUA v1.0.
+"""Preemptable Dual-Mode OpenAI-compatible vLLM / SGLang async SSE client (Async-RUA v1.2).
 
 Defaults match Fast-RUA's non-thinking vLLM serving setup (`serving/serve_vllm.sh`):
 - `base_url="http://127.0.0.1:18080/v1"`
 - `model="fast-rua-qwen27b"`
 - `enable_thinking=False` via `extra_body={"chat_template_kwargs": {"enable_thinking": False}}`
+- `max_tokens=1024`
 - `stream=True`, `stream_options={"include_usage": True}`
+- `send_abort_endpoint=False` (relies primarily on immediate TCP SSE stream closure
+  + task cancellation without depending on non-existent upstream `POST /v1/abort`,
+  with optional `abort_endpoint_path` for SGLang `/abort_request` or custom gateways)
 
-Supports immediate mid-flight SSE cancellation (`abort_request` / `abort_all`)
-by cancelling the active HTTP streaming task (closing the TCP connection so
-vLLM aborts server-side generation) plus optional best-effort `/abort` POST.
+Protocol modes (`protocol_mode`):
+- `"native_json"` (default): Parses concise JSON primitive outputs, JSON `<tool_call>`,
+  Qwen3 XML `<tool_call><function=...>`, and OpenAI SSE `delta.tool_calls`.
+- `"fast_rua_python"` (Mode A): Auto-attaches `FAST_RUA_PYTHON_TOOLS` (`python(code)`
+  and `finish(status, summary)`) and compiles cells safely via pure AST
+  (`python_compiler.compile_fast_rua_tool_call`).
+- `"native_tools"` (Mode B): Auto-attaches `NATIVE_ASYNC_TOOLS` (all Tier 0/1/2
+  primitives from `PRIMITIVE_REGISTRY`).
 """
 
 from __future__ import annotations
@@ -17,7 +26,7 @@ import asyncio
 import json
 import re
 import time
-from typing import Any, Optional
+from typing import Any, Literal, Optional, Sequence
 
 import httpx
 
@@ -25,10 +34,22 @@ from async_rua.contracts.types import (
     ActionCommand,
     CommandTier,
     InferenceResponse,
+    SceneObject,
     WorldSnapshot,
     make_id,
 )
+from async_rua.scheduler.python_compiler import (
+    FAST_RUA_PYTHON_TOOLS,
+    NATIVE_ASYNC_TOOLS,
+    compile_fast_rua_tool_call,
+    compile_python_cell_to_commands,
+)
 
+ProtocolMode = Literal["native_json", "fast_rua_python", "native_tools"]
+
+_VALID_PROTOCOL_MODES: frozenset[str] = frozenset(
+    {"native_json", "fast_rua_python", "native_tools"}
+)
 _VALID_TIERS: set[str] = {"T0_READONLY", "T1_BLENDABLE", "T2_BARRIER"}
 _T0_PRIMITIVES: set[str] = {"keep_going", "wait", "done", "observe", "noop"}
 _T2_PRIMITIVES: set[str] = {
@@ -53,8 +74,12 @@ _META_KEYS: set[str] = {
     "thought",
     "reason",
 }
-_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+
+_TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
+_QWEN_XML_FUNC_RE = re.compile(r"<function=([^>\s]+)\s*>(.*?)</function>", re.DOTALL)
+_QWEN_XML_PARAM_RE = re.compile(r"<parameter=([^>\s]+)\s*>(.*?)</parameter>", re.DOTALL)
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+_PYTHON_FENCE_RE = re.compile(r"```python\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 
 
 def infer_command_tier(name: str, explicit_tier: Optional[str] = None) -> CommandTier:
@@ -67,6 +92,127 @@ def infer_command_tier(name: str, explicit_tier: Optional[str] = None) -> Comman
     if norm in _T2_PRIMITIVES:
         return "T2_BARRIER"
     return "T1_BLENDABLE"
+
+
+def _unwrap_xml_param_value(raw: str) -> str:
+    """Strip ONLY the single wrapper newline adjacent to `<parameter=...>` tags."""
+    val = raw
+    if val.startswith("\r\n"):
+        val = val[2:]
+    elif val.startswith("\n"):
+        val = val[1:]
+    if val.endswith("\r\n"):
+        val = val[:-2]
+    elif val.endswith("\n"):
+        val = val[:-1]
+    return val
+
+
+def _parse_xml_param_typed(fn_name: str, param_name: str, raw_val: str) -> Any:
+    unwrapped = _unwrap_xml_param_value(raw_val)
+    if fn_name.strip().lower() == "python" and param_name.strip().lower() == "code":
+        return unwrapped
+    stripped = unwrapped.strip()
+    if not stripped:
+        return ""
+    try:
+        return json.loads(stripped)
+    except ValueError:
+        return stripped
+
+
+def extract_qwen_xml_tool_calls(text: str) -> list[dict[str, Any]]:
+    """Extract tool calls from Qwen3/Qwen3.8 XML `<tool_call>` blocks (both XML and JSON forms).
+
+    Supports:
+    - Qwen3.8 XML format:
+      `<tool_call><function=python><parameter=code>...</parameter></function></tool_call>`
+    - Qwen3 JSON format:
+      `<tool_call>{"name": "move_to", "arguments": {...}}</tool_call>`
+    - Standalone `<function=...>...</function>` fallback if `<tool_call>` wrapper was stripped.
+    """
+    stripped = text.strip()
+    if not stripped:
+        return []
+
+    calls: list[dict[str, Any]] = []
+    blocks = _TOOL_CALL_BLOCK_RE.findall(stripped)
+    if not blocks and "<function=" in stripped:
+        blocks = [stripped]
+
+    for block in blocks:
+        inner = block.strip()
+        if not inner:
+            continue
+
+        # 1. Qwen3.8 XML `<function=name><parameter=k>v</parameter></function>` format.
+        func_matches = _QWEN_XML_FUNC_RE.findall(inner)
+        if func_matches:
+            for fn_name, fn_body in func_matches:
+                fn_clean = fn_name.strip()
+                if not fn_clean:
+                    continue
+                params: dict[str, Any] = {}
+                for p_name, p_raw in _QWEN_XML_PARAM_RE.findall(fn_body):
+                    params[p_name.strip()] = _parse_xml_param_typed(fn_clean, p_name, p_raw)
+                calls.append(
+                    {
+                        "id": f"xml_call_{len(calls)}",
+                        "type": "function",
+                        "function": {
+                            "name": fn_clean,
+                            "arguments": json.dumps(params, ensure_ascii=False),
+                        },
+                    }
+                )
+            continue
+
+        # 2. JSON `<tool_call>{"name": ..., "arguments": ...}</tool_call>` format.
+        try:
+            obj = json.loads(inner)
+        except ValueError:
+            continue
+
+        items = obj if isinstance(obj, list) else [obj]
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            fn_name = item.get("name")
+            if not isinstance(fn_name, str) or not fn_name.strip():
+                continue
+            raw_args = item.get("arguments")
+            if raw_args is None:
+                raw_args = item.get("args")
+            if isinstance(raw_args, dict):
+                args_dict = dict(raw_args)
+            elif isinstance(raw_args, str):
+                try:
+                    loaded = json.loads(raw_args)
+                    args_dict = loaded if isinstance(loaded, dict) else {}
+                except ValueError:
+                    args_dict = {}
+            else:
+                args_dict = {
+                    k: v
+                    for k, v in item.items()
+                    if k not in ("name", "arguments", "args")
+                }
+            # Preserve meta fields (tier, blend_radius_m, stop_on_force_n, rationale) if present.
+            for meta_key in ("tier", "blend_radius_m", "stop_on_force_n", "rationale", "cmd_id"):
+                if meta_key in item and meta_key not in args_dict:
+                    args_dict[meta_key] = item[meta_key]
+            calls.append(
+                {
+                    "id": f"json_call_{len(calls)}",
+                    "type": "function",
+                    "function": {
+                        "name": fn_name.strip(),
+                        "arguments": json.dumps(args_dict, ensure_ascii=False),
+                    },
+                }
+            )
+
+    return calls
 
 
 def _command_from_obj(obj: dict[str, Any], epoch_id: int) -> Optional[ActionCommand]:
@@ -112,10 +258,11 @@ def _command_from_obj(obj: dict[str, Any], epoch_id: int) -> Optional[ActionComm
         force_raw = args.pop("stop_on_force_n")
     stop_on_force_n = 8.0 if force_raw is None else float(force_raw)
 
-    rationale = str(obj.get("rationale") or obj.get("thought") or "")
+    rationale = str(obj.get("rationale") or obj.get("thought") or args.pop("rationale", "") or "")
+    cmd_id = str(obj.get("cmd_id") or args.pop("cmd_id", "") or make_id("cmd"))
 
     return ActionCommand(
-        cmd_id=str(obj.get("cmd_id") or make_id("cmd")),
+        cmd_id=cmd_id,
         epoch_id=int(epoch_id),
         tier=tier,
         name=name,
@@ -127,24 +274,13 @@ def _command_from_obj(obj: dict[str, Any], epoch_id: int) -> Optional[ActionComm
 
 
 def _extract_json_candidates(text: str) -> list[Any]:
-    """Extract JSON objects/arrays from raw text, fences, or Qwen XML tool tags."""
+    """Extract JSON objects/arrays from raw text or markdown code fences."""
     candidates: list[Any] = []
     stripped = text.strip()
     if not stripped:
         return candidates
 
-    # 1. Qwen3 XML <tool_call>{...}</tool_call> tags.
-    xml_matches = _TOOL_CALL_RE.findall(stripped)
-    if xml_matches:
-        for block in xml_matches:
-            try:
-                candidates.append(json.loads(block))
-            except ValueError:
-                pass
-        if candidates:
-            return candidates
-
-    # 2. Markdown code fences.
+    # 1. Markdown code fences.
     fence_matches = _CODE_FENCE_RE.findall(stripped)
     for block in fence_matches:
         try:
@@ -154,14 +290,14 @@ def _extract_json_candidates(text: str) -> list[Any]:
     if candidates:
         return candidates
 
-    # 3. Whole text as JSON.
+    # 2. Whole text as JSON.
     try:
         candidates.append(json.loads(stripped))
         return candidates
     except ValueError:
         pass
 
-    # 4. Balanced JSON object/array extraction from prose.
+    # 3. Balanced JSON object/array extraction from prose.
     decoder = json.JSONDecoder()
     idx = 0
     n = len(stripped)
@@ -179,35 +315,76 @@ def _extract_json_candidates(text: str) -> list[Any]:
     return candidates
 
 
+def _decode_tool_call_args(raw_args: Any) -> dict[str, Any]:
+    if isinstance(raw_args, dict):
+        return dict(raw_args)
+    if isinstance(raw_args, str) and raw_args.strip():
+        try:
+            loaded = json.loads(raw_args)
+            if isinstance(loaded, dict):
+                return loaded
+        except ValueError:
+            return {}
+    return {}
+
+
 def parse_action_commands(
     raw_text: str,
     tool_calls: Optional[list[dict[str, Any]]],
     epoch_id: int,
+    *,
+    protocol_mode: ProtocolMode = "native_json",
+    scene_objects: Sequence[SceneObject] = (),
+    default_blend_radius_m: float = 0.03,
 ) -> list[ActionCommand]:
-    """Parse OpenAI tool calls or concise JSON primitive output into ActionCommands."""
+    """Parse OpenAI tool calls, Qwen3.8 XML tool calls, Fast-RUA `python(code)`, or JSON into ActionCommands."""
     commands: list[ActionCommand] = []
 
-    if tool_calls:
-        for call in tool_calls:
+    effective_tool_calls: list[dict[str, Any]] = list(tool_calls or [])
+    if not effective_tool_calls and raw_text:
+        effective_tool_calls = extract_qwen_xml_tool_calls(raw_text)
+
+    if effective_tool_calls:
+        for call in effective_tool_calls:
             fn = call.get("function") or {}
             name = fn.get("name")
-            if not name:
+            if not isinstance(name, str) or not name.strip():
                 continue
-            raw_args = fn.get("arguments", "{}")
-            args_obj: dict[str, Any] = {}
-            if isinstance(raw_args, dict):
-                args_obj = dict(raw_args)
-            elif isinstance(raw_args, str) and raw_args.strip():
-                try:
-                    loaded = json.loads(raw_args)
-                    if isinstance(loaded, dict):
-                        args_obj = loaded
-                except ValueError:
-                    args_obj = {}
-            cmd = _command_from_obj({"name": name, "args": args_obj}, epoch_id=epoch_id)
+            norm_name = name.strip().lower()
+            args_obj = _decode_tool_call_args(fn.get("arguments", "{}"))
+
+            if protocol_mode == "fast_rua_python" or norm_name in ("python", "finish"):
+                compiled = compile_fast_rua_tool_call(
+                    name,
+                    args_obj,
+                    epoch_id=epoch_id,
+                    scene_objects=scene_objects,
+                    default_blend_radius_m=default_blend_radius_m,
+                )
+                if compiled:
+                    commands.extend(compiled)
+                    continue
+                if norm_name in ("python", "finish"):
+                    continue
+
+            cmd = _command_from_obj({"name": name.strip(), "args": args_obj}, epoch_id=epoch_id)
             if cmd is not None:
                 commands.append(cmd)
-        if commands:
+        return commands
+
+    # Mode A fallback: raw ```python ... ``` cell without XML/JSON tool wrapper.
+    if protocol_mode == "fast_rua_python" and raw_text:
+        py_fences = _PYTHON_FENCE_RE.findall(raw_text)
+        if py_fences:
+            for block in py_fences:
+                commands.extend(
+                    compile_python_cell_to_commands(
+                        block,
+                        epoch_id=epoch_id,
+                        scene_objects=scene_objects,
+                        default_blend_radius_m=default_blend_radius_m,
+                    )
+                )
             return commands
 
     for cand in _extract_json_candidates(raw_text):
@@ -245,16 +422,23 @@ class _StreamAccumulator:
         self.completion_tokens: int = 0
         self.finish_reason: Optional[str] = None
 
+    def _ingest_usage(self, usage: dict[str, Any]) -> None:
+        if usage.get("prompt_tokens") is not None:
+            self.prompt_tokens = int(usage["prompt_tokens"])
+        if usage.get("completion_tokens") is not None:
+            self.completion_tokens = int(usage["completion_tokens"])
+        details = usage.get("prompt_tokens_details")
+        if isinstance(details, dict) and details.get("cached_tokens") is not None:
+            self.cached_tokens = int(details["cached_tokens"])
+        elif usage.get("cached_tokens") is not None:
+            self.cached_tokens = int(usage["cached_tokens"])
+        elif usage.get("prompt_cache_hit_tokens") is not None:
+            self.cached_tokens = int(usage["prompt_cache_hit_tokens"])
+
     def add_chunk(self, chunk: dict[str, Any]) -> None:
         usage = chunk.get("usage")
         if isinstance(usage, dict):
-            self.prompt_tokens = int(usage.get("prompt_tokens") or self.prompt_tokens)
-            self.completion_tokens = int(usage.get("completion_tokens") or self.completion_tokens)
-            details = usage.get("prompt_tokens_details")
-            if isinstance(details, dict) and details.get("cached_tokens") is not None:
-                self.cached_tokens = int(details["cached_tokens"])
-            elif usage.get("cached_tokens") is not None:
-                self.cached_tokens = int(usage["cached_tokens"])
+            self._ingest_usage(usage)
 
         for choice in chunk.get("choices") or []:
             if (choice.get("index") or 0) != 0:
@@ -328,17 +512,28 @@ class PreemptableVLLMClient:
         enable_thinking: bool = False,
         temperature: float = 0.0,
         top_p: float = 1.0,
-        max_tokens: int = 256,
+        max_tokens: int = 1024,
         timeout_s: float = 15.0,
         ema_alpha: float = 0.3,
         default_latency_ms: float = 350.0,
         send_abort_endpoint: bool = False,
+        abort_endpoint_path: str = "/abort",
+        protocol_mode: ProtocolMode = "native_json",
+        default_blend_radius_m: float = 0.03,
         extra_body: Optional[dict[str, Any]] = None,
         tools: Optional[list[dict[str, Any]]] = None,
     ) -> None:
+        if protocol_mode not in _VALID_PROTOCOL_MODES:
+            raise ValueError(
+                f"Invalid protocol_mode={protocol_mode!r}; expected one of {sorted(_VALID_PROTOCOL_MODES)}"
+            )
         self.base_url = base_url.rstrip("/")
         self._completions_url = f"{self.base_url}/chat/completions"
-        self._abort_url = f"{self.base_url}/abort"
+        self.abort_endpoint_path = str(abort_endpoint_path)
+        if self.abort_endpoint_path.startswith(("http://", "https://")):
+            self._abort_url = self.abort_endpoint_path
+        else:
+            self._abort_url = f"{self.base_url}/{self.abort_endpoint_path.lstrip('/')}"
         self.model = model
         self.api_key = api_key
         self.enable_thinking = bool(enable_thinking)
@@ -348,7 +543,17 @@ class PreemptableVLLMClient:
         self.timeout_s = float(timeout_s)
         self.ema_alpha = float(ema_alpha)
         self.send_abort_endpoint = bool(send_abort_endpoint)
-        self.tools = tools
+        self.protocol_mode: ProtocolMode = protocol_mode
+        self.default_blend_radius_m = float(default_blend_radius_m)
+
+        if tools is not None:
+            self.tools: Optional[list[dict[str, Any]]] = list(tools)
+        elif self.protocol_mode == "fast_rua_python":
+            self.tools = list(FAST_RUA_PYTHON_TOOLS)
+        elif self.protocol_mode == "native_tools":
+            self.tools = list(NATIVE_ASYNC_TOOLS)
+        else:
+            self.tools = None
 
         self.extra_body: dict[str, Any] = {
             "chat_template_kwargs": {"enable_thinking": self.enable_thinking}
@@ -366,7 +571,37 @@ class PreemptableVLLMClient:
         self._active_tasks: dict[str, asyncio.Task[Any]] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._abort_reasons: dict[str, str] = {}
+        self._abort_start_ts: dict[str, float] = {}
+        self._last_abort_latency_ms: float = 0.0
+        self._abort_latencies_ms: list[float] = []
         self._http: Optional[httpx.AsyncClient] = None
+
+    @property
+    def abort_latency_ms(self) -> float:
+        """Most recent measured abort latency (ms) from abort call to TCP stream close."""
+        return self._last_abort_latency_ms
+
+    @property
+    def last_abort_latency_ms(self) -> float:
+        """Alias for `abort_latency_ms`."""
+        return self._last_abort_latency_ms
+
+    def get_abort_latencies_ms(self) -> list[float]:
+        """Return all recorded real abort latencies (ms)."""
+        return list(self._abort_latencies_ms)
+
+    def get_mean_abort_latency_ms(self) -> float:
+        """Return mean recorded real abort latency (ms), or 0.0 if none."""
+        if not self._abort_latencies_ms:
+            return 0.0
+        return round(sum(self._abort_latencies_ms) / len(self._abort_latencies_ms), 3)
+
+    def _finalize_abort_latency(self, request_id: str) -> None:
+        t0 = self._abort_start_ts.pop(request_id, None)
+        if t0 is not None:
+            ms = round(max(0.0, (time.monotonic() - t0) * 1000.0), 3)
+            self._last_abort_latency_ms = ms
+            self._abort_latencies_ms.append(ms)
 
     def _get_http(self) -> httpx.AsyncClient:
         if self._http is None or self._http.is_closed:
@@ -418,7 +653,10 @@ class PreemptableVLLMClient:
         task_instruction: str = "",
     ) -> InferenceResponse:
         """Execute a streaming OpenAI chat completion that can be preempted mid-flight."""
-        del snapshot, task_instruction  # Pure message-driven network inference.
+        del task_instruction
+        scene_objects: Sequence[SceneObject] = (
+            snapshot.scene_objects if snapshot is not None else ()
+        )
         start_t = time.monotonic()
         cancel_event = asyncio.Event()
         acc = _StreamAccumulator(start_t)
@@ -426,6 +664,7 @@ class PreemptableVLLMClient:
         # Handle the case where abort_request arrived right before generate started.
         if request_id in self._abort_reasons:
             reason = self._abort_reasons.pop(request_id)
+            self._finalize_abort_latency(request_id)
             return InferenceResponse(
                 request_id=request_id,
                 epoch_id=epoch_id,
@@ -449,6 +688,7 @@ class PreemptableVLLMClient:
             elapsed_ms = (time.monotonic() - start_t) * 1000.0
             if request_id in self._abort_reasons or cancel_event.is_set():
                 reason = self._abort_reasons.get(request_id, "aborted")
+                self._finalize_abort_latency(request_id)
                 return InferenceResponse(
                     request_id=request_id,
                     epoch_id=epoch_id,
@@ -462,17 +702,37 @@ class PreemptableVLLMClient:
                     aborted=True,
                     abort_reason=reason,
                 )
-            # External cancellation of the caller itself: ensure stream task is cancelled and propagate.
             if not stream_task.done():
                 stream_task.cancel()
+            raise
+        except httpx.HTTPError:
+            if request_id in self._abort_reasons or cancel_event.is_set():
+                elapsed_ms = (time.monotonic() - start_t) * 1000.0
+                reason = self._abort_reasons.get(request_id, "aborted")
+                self._finalize_abort_latency(request_id)
+                return InferenceResponse(
+                    request_id=request_id,
+                    epoch_id=epoch_id,
+                    commands=[],
+                    raw_text=acc.raw_text,
+                    latency_ms=elapsed_ms,
+                    ttft_ms=acc.ttft_ms,
+                    prompt_tokens=acc.prompt_tokens,
+                    cached_tokens=acc.cached_tokens,
+                    completion_tokens=acc.completion_tokens,
+                    aborted=True,
+                    abort_reason=reason,
+                )
             raise
         finally:
             self._active_tasks.pop(request_id, None)
             self._cancel_events.pop(request_id, None)
             self._abort_reasons.pop(request_id, None)
+            self._abort_start_ts.pop(request_id, None)
 
         elapsed_ms = (time.monotonic() - start_t) * 1000.0
         if cancel_event.is_set():
+            self._finalize_abort_latency(request_id)
             return InferenceResponse(
                 request_id=request_id,
                 epoch_id=epoch_id,
@@ -487,7 +747,14 @@ class PreemptableVLLMClient:
                 abort_reason=self._abort_reasons.get(request_id, "aborted"),
             )
 
-        commands = parse_action_commands(acc.raw_text, acc.ordered_tool_calls, epoch_id=epoch_id)
+        commands = parse_action_commands(
+            acc.raw_text,
+            acc.ordered_tool_calls,
+            epoch_id=epoch_id,
+            protocol_mode=self.protocol_mode,
+            scene_objects=scene_objects,
+            default_blend_radius_m=self.default_blend_radius_m,
+        )
         self._update_ema(elapsed_ms)
 
         return InferenceResponse(
@@ -521,11 +788,12 @@ class PreemptableVLLMClient:
             json=payload,
             headers=req_headers,
         ) as response:
+            if cancel_event.is_set():
+                raise asyncio.CancelledError()
             response.raise_for_status()
             content_type = response.headers.get("content-type", "")
 
             if "event-stream" not in content_type.lower():
-                # Graceful fallback for non-streaming JSON endpoint.
                 body = await response.aread()
                 data = json.loads(body.decode("utf-8"))
                 self._ingest_non_streaming(data, acc)
@@ -570,13 +838,7 @@ class PreemptableVLLMClient:
     def _ingest_non_streaming(data: dict[str, Any], acc: _StreamAccumulator) -> None:
         usage = data.get("usage")
         if isinstance(usage, dict):
-            acc.prompt_tokens = int(usage.get("prompt_tokens") or 0)
-            acc.completion_tokens = int(usage.get("completion_tokens") or 0)
-            details = usage.get("prompt_tokens_details")
-            if isinstance(details, dict) and details.get("cached_tokens") is not None:
-                acc.cached_tokens = int(details["cached_tokens"])
-            elif usage.get("cached_tokens") is not None:
-                acc.cached_tokens = int(usage["cached_tokens"])
+            acc._ingest_usage(usage)
         choices = data.get("choices") or []
         if choices:
             msg = choices[0].get("message") or {}
@@ -591,17 +853,24 @@ class PreemptableVLLMClient:
             acc.ttft_ms = (time.monotonic() - acc.start_t) * 1000.0
 
     async def abort_request(self, request_id: str, reason: str = "epoch_changed") -> bool:
-        """Immediately cancel an in-flight SSE stream (and optionally notify /abort)."""
+        """Immediately cancel an in-flight SSE TCP stream and measure real abort latency."""
         task = self._active_tasks.get(request_id)
         event = self._cancel_events.get(request_id)
         if task is None and event is None:
             return False
 
         self._abort_reasons[request_id] = reason
+        self._abort_start_ts[request_id] = time.monotonic()
         if event is not None:
             event.set()
         if task is not None and not task.done():
             task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=0.05)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
+
+        self._finalize_abort_latency(request_id)
 
         if self.send_abort_endpoint:
             asyncio.create_task(self._post_abort_best_effort(request_id, reason))
