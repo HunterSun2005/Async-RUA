@@ -1165,3 +1165,153 @@ def test_recorder_events_strictly_monotonic_with_sensor_ts_in_payload() -> None:
     assert scene_evts and all("capture_monotonic_ns" in e.payload for e in scene_evts)
     assert occ_evts and all("frame_monotonic_ns" in e.payload for e in occ_evts)
     assert moved_evts and all("capture_monotonic_ns" in e.payload for e in moved_evts)
+
+
+# ---------------------------------------------------------------------------
+# 8. Phase v1.1 tests: concurrency safety, live epoch_provider, clean teardown
+# ---------------------------------------------------------------------------
+
+
+def test_concurrent_get_snapshot_and_run_loop_thread_safe() -> None:
+    """Hammering get_snapshot() & measure_once() immediately at 30 Hz must never race or raise."""
+
+    class _RaceDetectingSegmenter:
+        """Wraps ColorDepthSegmenter and asserts no two threads ever enter segment() simultaneously."""
+
+        def __init__(self) -> None:
+            self._inner = ColorDepthSegmenter(table_z=0.0)
+            self._busy = threading.Lock()
+            self.close_calls = 0
+
+        def segment(
+            self,
+            frame: RGBDFrame,
+            *,
+            expected_labels: Optional[list[str]] = None,
+            robot_mask: Optional[np.ndarray] = None,
+        ) -> Any:
+            acquired = self._busy.acquire(blocking=False)
+            assert acquired, "Concurrent re-entry into segmenter detected!"
+            try:
+                return self._inner.segment(
+                    frame, expected_labels=expected_labels, robot_mask=robot_mask
+                )
+            finally:
+                self._busy.release()
+
+        def close(self) -> None:
+            self.close_calls += 1
+
+    boxes = [
+        _SyntheticBox("red_cube", (0.45, 0.00, 0.025), (0.05, 0.05, 0.05), (230, 25, 25)),
+        _SyntheticBox("blue_zone", (0.35, -0.10, 0.001), (0.09, 0.09, 0.002), (30, 80, 235)),
+    ]
+    hal = _SyntheticSceneHAL(boxes)
+    hal.start()
+    seg = _RaceDetectingSegmenter()
+    daemon = PerceptionDaemon(
+        hal,
+        rate_hz=30.0,
+        segmenter=seg,
+        depth_noise_std_m=0.002,
+        drop_frame_prob=0.05,
+        seed=11,
+    )
+
+    errors: list[BaseException] = []
+    snapshots: list[WorldSnapshot] = []
+    snaps_lock = threading.Lock()
+
+    def worker(worker_idx: int) -> None:
+        try:
+            for step in range(12):
+                snap = daemon.get_snapshot(epoch_id=worker_idx + 1)
+                assert isinstance(snap, WorldSnapshot)
+                assert snap.epoch_id == worker_idx + 1
+                assert snap.max_skew_ms <= 30.0
+                with snaps_lock:
+                    snapshots.append(snap)
+                if step % 4 == 0:
+                    daemon.measure_once()
+                time.sleep(0.005)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    daemon.start()
+    # Immediately hammer get_snapshot() before the first background tick settles
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+
+    # Verify idempotent stop() and close() cleanly join threads and close segmenter once
+    daemon.stop()
+    daemon.stop()
+    daemon.close()
+    daemon.close()
+    hal.stop()
+
+    assert errors == [], f"Concurrent access raised errors: {errors!r}"
+    assert len(snapshots) == 72
+    assert not daemon.is_running
+    assert seg.close_calls == 1
+
+
+def test_perception_recorder_uses_live_epoch_provider() -> None:
+    """Recorded 'perception' events must carry live dynamic epoch_id from epoch_provider, never 0."""
+    boxes = [
+        _SyntheticBox("red_cube", (0.45, 0.00, 0.025), (0.05, 0.05, 0.05), (230, 25, 25)),
+    ]
+    hal = _SyntheticSceneHAL(boxes)
+    hal.start()
+    recorder = MockEventRecorder()
+
+    current_epoch = {"value": 1}
+    daemon = PerceptionDaemon(
+        hal,
+        rate_hz=25.0,
+        recorder=recorder,
+        epoch_provider=lambda: current_epoch["value"],
+        expected_labels=["red_cube"],
+    )
+
+    # Epoch 1: initial scene_update via measure_once() + live loop
+    daemon.start()
+    try:
+        time.sleep(0.10)
+
+        # Bump to Epoch 2 and trigger wrist occlusion_detected + scene_update
+        current_epoch["value"] = 2
+        hal.inject_camera_occlusion("wrist", 120.0)
+        time.sleep(0.10)
+
+        # Swap epoch_provider dynamically via set_epoch_provider() to Epoch 3 and trigger target_moved
+        epoch_v3 = {"value": 3}
+        daemon.set_epoch_provider(lambda: epoch_v3["value"])
+        time.sleep(0.06)
+        hal.move_box("red_cube", (0.50, 0.00, 0.025))
+        time.sleep(0.12)
+    finally:
+        daemon.close()
+        hal.stop()
+
+    perc_events = [e for e in recorder.get_events() if e.stream == "perception"]
+    assert perc_events, "Expected perception events in recorder"
+    assert all(e.epoch_id != 0 for e in perc_events), (
+        f"Found hardcoded epoch_id=0 in perception events: {perc_events}"
+    )
+
+    scene_epochs = {e.epoch_id for e in perc_events if e.event_type == "scene_update"}
+    assert {1, 2, 3}.issubset(scene_epochs), f"Expected epochs 1, 2, 3 in scene_update, got {scene_epochs}"
+
+    occ_events = [e for e in perc_events if e.event_type == "occlusion_detected"]
+    assert occ_events and any(e.epoch_id == 2 for e in occ_events), (
+        f"Expected occlusion_detected with epoch_id=2, got {occ_events}"
+    )
+
+    moved_events = [e for e in perc_events if e.event_type == "target_moved"]
+    assert moved_events and any(e.epoch_id == 3 for e in moved_events), (
+        f"Expected target_moved with epoch_id=3, got {moved_events}"
+    )

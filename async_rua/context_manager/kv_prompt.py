@@ -42,19 +42,23 @@ Rules:
    {"name": "<primitive>", "args": {...}, "tier": "<T0_READONLY|T1_BLENDABLE|T2_BARRIER>", "blend_radius_m": 0.025, "stop_on_force_n": 8.0}
 2. Respect safety tiers:
    - T0_READONLY: keep_going, wait, done (non-actuating)
-   - T1_BLENDABLE: move_to, lift, approach, retreat (smooth corner blending)
-   - T2_BARRIER: grasp, release, place_on (requires full velocity settle before execution)
+   - T1_BLENDABLE: move_to, approach_object, lift, transport_to (smooth corner blending)
+   - T2_BARRIER: grasp, release, place_on, compliant_insert (requires full velocity settle <= 0.03 m/s before execution)
 3. Never blindly move toward an occluded object; emit wait if the required target is occluded.
 4. When ABORTED_BY_FLUSH(...) appears in history, treat the aborted command as cancelled and replan strictly from the latest actual_eef_pose and latest perceived scene_objects.
 5. During heartbeat triggers, if the current in_flight_cmd is progressing cleanly toward an unchanged target, emit {"name": "keep_going", "args": {}, "tier": "T0_READONLY"}."""
 
 DEFAULT_PRIMITIVES_DOC = """Primitives:
-- move_to(target_xyz=[x,y,z], target_quat=[qx,qy,qz,qw]?) [T1_BLENDABLE]: Move EEF to target pose with optional corner blend_radius_m.
-- lift(delta_z=float, target_xyz=[x,y,z]?) [T1_BLENDABLE]: Lift EEF vertically to clear table or obstacles.
-- grasp(obj_id=str, label=str, target_xyz=[x,y,z]?) [T2_BARRIER]: Close gripper to grasp object after velocity settles.
-- release(target_label=str?, target_xyz=[x,y,z]?) [T2_BARRIER]: Open gripper to place/release held object.
-- keep_going() [T0_READONLY]: Continue current in-flight motion without modification.
-- wait(duration_ms=int, reason=str?) [T0_READONLY]: Pause briefly (e.g. while target is occluded).
+- move_to(target_xyz=[x,y,z], yaw_rad=float?, speed_mps=float?) [T1_BLENDABLE]: Move EEF smoothly to target world position with optional corner blend_radius_m.
+- approach_object(target_xyz=[x,y,z], z_offset_m=float?, object_label=str?, yaw_rad=float?, speed_mps=float?) [T1_BLENDABLE]: Move smoothly to a pre-grasp/approach waypoint above or near an object.
+- lift(delta_z=float?, target_z=float?, speed_mps=float?) [T1_BLENDABLE]: Lift EEF vertically to clear table or obstacles.
+- transport_to(target_xyz=[x,y,z], clearance_z=float?, yaw_rad=float?, speed_mps=float?) [T1_BLENDABLE]: Transport EEF (and held object) smoothly to destination with optional obstacle clearance_z.
+- grasp(target_xyz=[x,y,z]?, width_m=float?, object_label=str?, speed_mps=float?) [T2_BARRIER]: Execution-barrier grasp: descend gently if target_xyz given and close fingers.
+- release(width_m=float?) [T2_BARRIER]: Execution-barrier release: open fingers and let held object settle.
+- place_on(target_xyz=[x,y,z], z_offset_m=float?, release=bool?, width_m=float?, speed_mps=float?) [T2_BARRIER]: Execution-barrier placement onto a zone or block.
+- compliant_insert(target_xyz=[x,y,z]?, delta_z=float?, speed_mps=float?) [T2_BARRIER]: Slow contact-guarded insertion stopping gently on force contact.
+- keep_going(note=str?) [T0_READONLY]: Continue current in-flight motion without modification.
+- wait(duration_s=float?) [T0_READONLY]: Hold pose steady briefly (e.g. while target is occluded).
 - done(summary=str?) [T0_READONLY]: Signal that the task goal is achieved."""
 
 

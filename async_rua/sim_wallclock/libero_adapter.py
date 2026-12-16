@@ -147,6 +147,7 @@ class LiberoRuaHarnessAdapter:
         self._cancel_active = threading.Event()
 
         self._motion_mode: MotionMode = "idle"
+        self._min_epoch_id: int = 1
         self._in_flight: Optional[InFlightStatus] = None
         self._eef_pose: list[float] = [0.35, 0.0, 0.28, 1.0, 0.0, 0.0, 0.0]
         self._gripper_width: float = MAX_PANDA_GRIPPER_WIDTH
@@ -219,6 +220,7 @@ class LiberoRuaHarnessAdapter:
 
         with self._lock:
             self._motion_mode = "idle"
+            self._min_epoch_id = 1
             self._in_flight = None
             if self._sim is not None and hasattr(self._sim, "reset"):
                 self._sim.reset(seed)
@@ -361,8 +363,19 @@ class LiberoRuaHarnessAdapter:
                 res = CommandResult(
                     cmd_id=cmd.cmd_id,
                     epoch_id=cmd.epoch_id,
-                    status="aborted",
-                    message="adapter is in estop",
+                    status="rejected_barrier",
+                    message="hal_in_estop",
+                    actual_eef_pose=list(self._eef_pose),
+                )
+                self._store_immediate(res)
+                return res
+
+            if int(cmd.epoch_id) < self._min_epoch_id:
+                res = CommandResult(
+                    cmd_id=cmd.cmd_id,
+                    epoch_id=cmd.epoch_id,
+                    status="rejected_stale_epoch",
+                    message=f"hal_stale_epoch:{cmd.epoch_id}<{self._min_epoch_id}",
                     actual_eef_pose=list(self._eef_pose),
                 )
                 self._store_immediate(res)
@@ -577,25 +590,46 @@ class LiberoRuaHarnessAdapter:
     # ------------------------------------------------------------------
     # Safety Flush Responses & Goal Check
     # ------------------------------------------------------------------
-    def soft_hold(self, reason: str = "") -> RobotState:
-        self._cancel_active.set()
+    def bump_min_epoch(self, new_epoch: int) -> int:
         with self._lock:
+            self._min_epoch_id = max(self._min_epoch_id, int(new_epoch))
+            return self._min_epoch_id
+
+    def reset_min_epoch(self, epoch: int = 1) -> None:
+        with self._lock:
+            self._min_epoch_id = max(1, int(epoch))
+
+    def soft_hold(self, reason: str = "", *, new_epoch: Optional[int] = None) -> RobotState:
+        with self._lock:
+            if new_epoch is not None:
+                self._min_epoch_id = max(self._min_epoch_id, int(new_epoch))
+            if self._motion_mode == "estop":
+                return self.get_state()
+            self._cancel_active.set()
             self._motion_mode = "soft_hold"
             self._in_flight = None
         return self.get_state()
 
-    def compliant_retract(self, distance_m: float = 0.05, reason: str = "") -> RobotState:
-        self._cancel_active.set()
+    def compliant_retract(
+        self, distance_m: float = 0.05, reason: str = "", *, new_epoch: Optional[int] = None
+    ) -> RobotState:
         with self._lock:
+            if new_epoch is not None:
+                self._min_epoch_id = max(self._min_epoch_id, int(new_epoch))
+            if self._motion_mode == "estop":
+                return self.get_state()
+            self._cancel_active.set()
             self._motion_mode = "compliant_retract"
             self._in_flight = None
             target = [self._eef_pose[0] - 0.3 * distance_m, self._eef_pose[1], self._eef_pose[2] + distance_m]
         self._backend_goto(target, speed=0.15)
         return self.get_state()
 
-    def hard_estop(self, reason: str = "") -> RobotState:
+    def hard_estop(self, reason: str = "", *, new_epoch: Optional[int] = None) -> RobotState:
         self._cancel_active.set()
         with self._lock:
+            if new_epoch is not None:
+                self._min_epoch_id = max(self._min_epoch_id, int(new_epoch))
             self._motion_mode = "estop"
             self._in_flight = None
         return self.get_state()

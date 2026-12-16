@@ -12,8 +12,13 @@ from typing import Any, Optional
 import pytest
 from aiohttp import web
 
-from async_rua.context_manager import DEFAULT_PRIMITIVES_DOC, ThreeSectionContextManager
+from async_rua.context_manager import (
+    DEFAULT_PRIMITIVES_DOC,
+    DEFAULT_SYSTEM_PREAMBLE,
+    ThreeSectionContextManager,
+)
 from async_rua.contracts import (
+    TIER2_BARRIER_MAX_SPEED_MPS,
     ActionCommand,
     CommandResult,
     ContextManager,
@@ -33,6 +38,7 @@ from async_rua.contracts.mocks import (
     MockPerceptionSource,
     MockRobotHAL,
 )
+from async_rua.flush_guard import EpochFlushGuard
 from async_rua.scheduler import (
     AsyncScheduler,
     PreemptableVLLMClient,
@@ -1277,6 +1283,32 @@ def test_sim_llm_self_occlusion_recovery_and_t2_lookahead() -> None:
         assert r_place.commands[0].name == "move_to"
         assert 0.030 <= r_place.commands[0].args["target_xyz"][2] <= 0.050
 
+        # Closed empty fingers (e.g., after mid-air drop) must reopen via `release` before descending!
+        snap_closed_empty = _make_snapshot(
+            epoch_id=2,
+            objects=[
+                _make_obj("red_cube", (0.45, -0.10, 0.024), bbox=(0.048, 0.048, 0.048)),
+                _make_obj("blue_zone", (0.46, 0.13, 0.003), bbox=(0.12, 0.12, 0.006)),
+            ],
+            eef_pose=[0.45, -0.10, 0.18, 1.0, 0.0, 0.0, 0.0],
+            gripper_width=0.045,
+            is_holding=False,
+        )
+        ctx_drop = ThreeSectionContextManager(include_images=False)
+        drop_instr = "Pick up the red_cube and place it onto the blue_zone."
+        ctx_drop.reset(drop_instr, DEFAULT_PRIMITIVES_DOC)
+        r_reopen = await sim.generate(
+            ctx_drop.build_messages(snap_closed_empty, trigger_reason="interrupt_flush"),
+            epoch_id=2,
+            request_id="reopen_before_pick",
+            snapshot=snap_closed_empty,
+            task_instruction=drop_instr,
+        )
+        assert r_reopen.commands[0].name == "release"
+        assert r_reopen.commands[0].tier == "T2_BARRIER"
+        assert r_reopen.commands[0].args["width_m"] == pytest.approx(0.08)
+        assert r_reopen.commands[0].rationale == "reopen_closed_gripper_before_pick"
+
     asyncio.run(_run())
 
 
@@ -1791,5 +1823,379 @@ def test_m2_llm_stall_safety_no_deadlock_and_target_moved_guard() -> None:
         assert res.success is True
         assert elapsed_s >= 1.5  # Confirms the 1.5s stall actually occurred.
         assert elapsed_s < 8.0   # Finished cleanly after stall ended without deadlock.
+
+    asyncio.run(_run())
+
+
+# ----------------------------------------------------------------------
+# 10. Phase v1.1: E-Stop Halt, Inference Error Recovery, Destination Move,
+#     Mid-Air Drop Detection, BarrierGate Wiring, & Prompt Schema Alignment
+# ----------------------------------------------------------------------
+
+
+def test_kv_prompt_schema_aligned_with_primitive_library() -> None:
+    assert "approach_object" in DEFAULT_PRIMITIVES_DOC
+    assert "transport_to" in DEFAULT_PRIMITIVES_DOC
+    assert "place_on" in DEFAULT_PRIMITIVES_DOC
+    assert "compliant_insert" in DEFAULT_PRIMITIVES_DOC
+    assert "yaw_rad" in DEFAULT_PRIMITIVES_DOC
+    assert "object_label" in DEFAULT_PRIMITIVES_DOC
+    assert "target_quat" not in DEFAULT_PRIMITIVES_DOC
+    assert "retreat" not in DEFAULT_SYSTEM_PREAMBLE
+
+
+def test_l3_hard_estop_halts_scheduler_immediately_no_spin() -> None:
+    async def _run() -> None:
+        for mode in ("m2_lookahead", "m1_sequential"):
+            red = _make_obj("red_cube", (0.45, -0.12, 0.024), bbox=(0.048, 0.048, 0.048))
+            zone = _make_obj("blue_zone", (0.46, 0.13, 0.003), bbox=(0.12, 0.12, 0.006))
+            hal = _TimedMotionMockHAL(t1_duration_s=0.50, t2_duration_s=0.20, objects=[red, zone])
+            perc = MockPerceptionSource(objects=[red, zone])
+            _wire_sync_perception(hal, perc)
+            recorder = MockEventRecorder()
+            guard = EpochFlushGuard(hal=hal, recorder=recorder, initial_epoch=1)
+            ctx = ThreeSectionContextManager(include_images=False)
+            sim = SimulatedPreemptableLLMClient(
+                prefill_hit_ms=30.0,
+                prefill_miss_ms=40.0,
+                decode_ms=40.0,
+                jitter_ms=0.0,
+                chunk_interval_ms=5.0,
+            )
+            sched = AsyncScheduler(
+                hal=hal,
+                perception=perc,
+                flush_guard=guard,
+                context_manager=ctx,
+                inference_client=sim,
+                recorder=recorder,
+                config=SchedulerConfig(mode=mode, max_steps=40, timeout_s=5.0),
+            )
+
+            async def _trigger_l3() -> None:
+                await asyncio.sleep(0.06)
+                guard.trigger_flush("L3_HARD_ESTOP", "critical_force_30n", hal.get_state())
+
+            spec = TaskSpec(
+                task_id=f"estop_test_{mode}",
+                instruction="Pick up the red_cube and place it onto the blue_zone.",
+                objects=[],
+                goal={},
+                timeout_s=5.0,
+            )
+            ep_task = asyncio.create_task(sched.run_episode(spec))
+            inj_task = asyncio.create_task(_trigger_l3())
+            res = await ep_task
+            await inj_task
+
+            assert res.success is False
+            assert res.details["estop_latched"] is True
+            assert res.details["steps"] <= 2
+            assert any(
+                e.stream == "scheduler" and e.event_type == "episode_halted_estop"
+                for e in recorder.get_events()
+            )
+            assert sched.get_active_cmd() is None
+
+    asyncio.run(_run())
+
+
+def test_http_500_and_timeout_errors_caught_and_soft_hold_triggered() -> None:
+    async def _run() -> None:
+        server_mode = {"kind": "500"}
+
+        async def handle_completions(request: web.Request) -> web.StreamResponse:
+            if server_mode["kind"] == "500":
+                return web.json_response({"error": "backend crashed"}, status=500)
+            # Timeout mode: sleep longer than client timeout_s.
+            await asyncio.sleep(2.0)
+            return web.json_response({"choices": []})
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", handle_completions)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+        try:
+            for kind, sched_mode in (("500", "m2_lookahead"), ("timeout", "m1_sequential")):
+                server_mode["kind"] = kind
+                hal = MockRobotHAL()
+                soft_hold_calls: list[str] = []
+                orig_soft_hold = hal.soft_hold
+
+                def _spy_soft_hold(reason: str = "", _orig=orig_soft_hold, _log=soft_hold_calls) -> RobotState:
+                    _log.append(reason)
+                    return _orig(reason=reason)
+
+                hal.soft_hold = _spy_soft_hold  # type: ignore[method-assign]
+                perc = MockPerceptionSource()
+                recorder = MockEventRecorder()
+                guard = EpochFlushGuard(hal=hal, recorder=recorder, initial_epoch=1)
+                ctx = ThreeSectionContextManager(include_images=False)
+                client = PreemptableVLLMClient(
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                    model="fast-rua-qwen27b",
+                    timeout_s=0.12 if kind == "timeout" else 2.0,
+                )
+                try:
+                    sched = AsyncScheduler(
+                        hal=hal,
+                        perception=perc,
+                        flush_guard=guard,
+                        context_manager=ctx,
+                        inference_client=client,
+                        recorder=recorder,
+                        config=SchedulerConfig(
+                            mode=sched_mode,
+                            max_consecutive_inference_errors=2,
+                            inference_error_backoff_s=0.02,
+                            max_steps=10,
+                            timeout_s=4.0,
+                        ),
+                    )
+                    spec = TaskSpec(
+                        task_id=f"http_err_{kind}",
+                        instruction="Pick up the red_cube.",
+                        objects=[],
+                        goal={},
+                        timeout_s=4.0,
+                    )
+                    res = await sched.run_episode(spec)
+                    assert res.success is False
+                    assert res.details["inference_failed"] is True
+                    assert len(soft_hold_calls) >= 1
+                    err_evts = [
+                        e
+                        for e in recorder.get_events()
+                        if e.stream == "inference" and e.event_type == "error"
+                    ]
+                    assert len(err_evts) >= 2
+                finally:
+                    await client.aclose()
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_target_moved_preserves_trigger_and_detects_destination_move_while_holding() -> None:
+    async def _run() -> None:
+        red = _make_obj("red_cube", (0.43, -0.12, 0.024), bbox=(0.048, 0.048, 0.048))
+        blue = _make_obj("blue_cube", (0.47, 0.10, 0.024), bbox=(0.048, 0.048, 0.048))
+        hal = _TimedMotionMockHAL(t1_duration_s=0.45, t2_duration_s=0.15, objects=[red, blue])
+        perc = MockPerceptionSource(objects=[red, blue])
+        _wire_sync_perception(hal, perc)
+        recorder = MockEventRecorder()
+        guard = EpochFlushGuard(hal=hal, recorder=recorder, initial_epoch=1)
+        ctx = ThreeSectionContextManager(include_images=False)
+        sim = SimulatedPreemptableLLMClient(
+            prefill_hit_ms=10.0,
+            prefill_miss_ms=15.0,
+            decode_ms=10.0,
+            jitter_ms=0.0,
+            chunk_interval_ms=2.0,
+        )
+        sched = AsyncScheduler(
+            hal=hal,
+            perception=perc,
+            flush_guard=guard,
+            context_manager=ctx,
+            inference_client=sim,
+            recorder=recorder,
+            config=SchedulerConfig(mode="m2_lookahead", target_moved_flush_m=0.02),
+        )
+
+        # Robot is holding red_cube at [0.43, -0.12, 0.18].
+        hal.is_holding = True
+        hal.eef_pose = [0.43, -0.12, 0.18, 1.0, 0.0, 0.0, 0.0]
+        red.pos_xyz = (0.43, -0.12, 0.18)
+
+        # 1. Held object moving inside gripper (xy dist <= 0.09 m) must NOT trigger flush.
+        ep0 = guard.epoch_id
+        sched.on_target_moved(red, 0.05)
+        assert guard.epoch_id == ep0
+
+        # 2. Destination block (blue_cube at [0.47, 0.10], > 0.09 m away) moving > 2 cm while holding
+        #    MUST trigger L1 flush and preserve pending_trigger == "interrupt_target_moved"!
+        blue.pos_xyz = (0.52, 0.14, 0.024)
+        sched.on_target_moved(blue, 0.064)
+        assert guard.epoch_id == ep0 + 1
+        with sched._state_lock:
+            assert sched._pending_trigger == "interrupt_target_moved"
+
+        # 3. Also verify EpochFlushGuard.check_target_displacement preserves "interrupt_target_moved".
+        guard.check_target_displacement(0.05, hal.get_state(), label="blue_cube")
+        assert guard.epoch_id == ep0 + 2
+        with sched._state_lock:
+            assert sched._pending_trigger == "interrupt_target_moved"
+
+    asyncio.run(_run())
+
+
+def test_mid_air_object_drop_triggers_l1_flush_and_replan() -> None:
+    async def _run() -> None:
+        red = _make_obj("red_cube", (0.44, -0.12, 0.024), bbox=(0.048, 0.048, 0.048))
+        zone = _make_obj("blue_zone", (0.46, 0.13, 0.003), bbox=(0.12, 0.12, 0.006))
+        hal = _TimedMotionMockHAL(t1_duration_s=0.35, t2_duration_s=0.14, objects=[red, zone])
+        perc = MockPerceptionSource(objects=[red, zone])
+        _wire_sync_perception(hal, perc)
+        recorder = MockEventRecorder()
+        guard = EpochFlushGuard(hal=hal, recorder=recorder, initial_epoch=1)
+        ctx = ThreeSectionContextManager(include_images=False)
+        sim = SimulatedPreemptableLLMClient(
+            prefill_hit_ms=10.0,
+            prefill_miss_ms=15.0,
+            decode_ms=15.0,
+            jitter_ms=0.0,
+            chunk_interval_ms=3.0,
+            default_latency_ms=40.0,
+        )
+
+        def _check_goal() -> tuple[bool, dict[str, Any]]:
+            placed = (
+                not hal.is_holding
+                and abs(red.pos_xyz[0] - zone.pos_xyz[0]) < 0.05
+                and abs(red.pos_xyz[1] - zone.pos_xyz[1]) < 0.05
+            )
+            return placed, {}
+
+        hal.check_goal = _check_goal  # type: ignore[method-assign]
+
+        sched = AsyncScheduler(
+            hal=hal,
+            perception=perc,
+            flush_guard=guard,
+            context_manager=ctx,
+            inference_client=sim,
+            recorder=recorder,
+            config=SchedulerConfig(
+                mode="m2_lookahead",
+                poll_interval_ms=10.0,
+                max_steps=40,
+                timeout_s=10.0,
+            ),
+        )
+
+        dropped_once = {"done": False}
+
+        async def _inject_mid_air_drop() -> None:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                st = hal.get_state()
+                if (
+                    st.is_holding_object
+                    and st.in_flight_cmd is not None
+                    and st.in_flight_cmd.name in ("lift", "move_to")
+                    and not dropped_once["done"]
+                ):
+                    # Drop the cube mid-transport onto a new table spot!
+                    hal.is_holding = False
+                    hal.held_obj = None
+                    red.pos_xyz = (0.48, -0.02, 0.024)
+                    dropped_once["done"] = True
+                    return
+                await asyncio.sleep(0.01)
+
+        spec = TaskSpec(
+            task_id="m2_mid_air_drop_test",
+            instruction="Pick up the red_cube and place it onto the blue_zone.",
+            objects=[],
+            goal={},
+            timeout_s=10.0,
+        )
+        ep_task = asyncio.create_task(sched.run_episode(spec))
+        drop_task = asyncio.create_task(_inject_mid_air_drop())
+        res = await ep_task
+        await drop_task
+
+        assert dropped_once["done"] is True
+        assert res.success is True
+        assert res.flush_count >= 1
+        assert any("object_dropped_mid_transport" in ln for ln in ctx.get_rcr_lines())
+        # Re-grasped after drop (total grasps >= 2).
+        assert len([c for c, _, _ in hal.dispatch_log if c.name == "grasp"]) >= 2
+
+    asyncio.run(_run())
+
+
+def test_barrier_gate_wired_in_m2_scheduler() -> None:
+    async def _run() -> None:
+        red = _make_obj("red_cube", (0.45, -0.12, 0.024), bbox=(0.048, 0.048, 0.048))
+        zone = _make_obj("blue_zone", (0.46, 0.13, 0.003), bbox=(0.12, 0.12, 0.006))
+        hal = _TimedMotionMockHAL(t1_duration_s=0.45, t2_duration_s=0.14, objects=[red, zone])
+        # Start hovering right above red_cube so first motion is descend -> lookahead emits grasp T2_BARRIER.
+        hal.eef_pose = [0.45, -0.12, 0.16, 1.0, 0.0, 0.0, 0.0]
+
+        orig_refresh = hal._refresh
+
+        def _high_speed_refresh() -> None:
+            orig_refresh()
+            if (
+                hal.in_flight is not None
+                and hal.in_flight.tier == "T1_BLENDABLE"
+                and hal.in_flight.remaining_time_ms > 35.0
+            ):
+                hal.in_flight.eef_speed_mps = 0.12
+
+        hal._refresh = _high_speed_refresh  # type: ignore[method-assign]
+
+        perc = MockPerceptionSource(objects=[red, zone])
+        _wire_sync_perception(hal, perc)
+        recorder = MockEventRecorder()
+        guard = EpochFlushGuard(
+            hal=hal,
+            recorder=recorder,
+            initial_epoch=1,
+            barrier_max_speed_mps=TIER2_BARRIER_MAX_SPEED_MPS,
+        )
+        ctx = ThreeSectionContextManager(include_images=False)
+        sim = SimulatedPreemptableLLMClient(
+            prefill_hit_ms=10.0,
+            prefill_miss_ms=15.0,
+            decode_ms=20.0,
+            jitter_ms=0.0,
+            chunk_interval_ms=4.0,
+            default_latency_ms=200.0,
+        )
+
+        def _check_goal() -> tuple[bool, dict[str, Any]]:
+            return hal.is_holding, {}
+
+        hal.check_goal = _check_goal  # type: ignore[method-assign]
+
+        sched = AsyncScheduler(
+            hal=hal,
+            perception=perc,
+            flush_guard=guard,
+            context_manager=ctx,
+            inference_client=sim,
+            recorder=recorder,
+            config=SchedulerConfig(
+                mode="m2_lookahead",
+                lookahead_margin_ms=40.0,
+                poll_interval_ms=10.0,
+                max_steps=15,
+                timeout_s=8.0,
+            ),
+        )
+        spec = TaskSpec(
+            task_id="m2_barrier_gate_test",
+            instruction="Pick up the red_cube and place it onto the blue_zone.",
+            objects=[],
+            goal={},
+            timeout_s=8.0,
+        )
+        res = await sched.run_episode(spec)
+
+        assert res.success is True
+        flush_evts = [e for e in recorder.get_events() if e.stream == "flush"]
+        assert any(e.event_type == "barrier_queued" for e in flush_evts)
+        assert any(e.event_type == "barrier_released" for e in flush_evts)
+        grasp_dispatches = [(c, spd) for c, _, spd in hal.dispatch_log if c.name == "grasp"]
+        assert len(grasp_dispatches) >= 1
+        assert all(spd <= TIER2_BARRIER_MAX_SPEED_MPS for _, spd in grasp_dispatches)
 
     asyncio.run(_run())

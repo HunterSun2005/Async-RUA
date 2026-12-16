@@ -1,6 +1,6 @@
-"""Main orchestrator for Async-RUA v1.0 supporting one-click switching between
-original synchronous Fast-RUA (`sync`), Milestone 1 (`async_m1`), and full
-Skydive asynchronous streaming (`async_m2`).
+"""Main orchestrator for Async-RUA v1.0/v1.1 supporting one-click switching between
+original synchronous Fast-RUA (`sync`), fair apples-to-apples synchronous ablation
+(`sync_fair`), Milestone 1 (`async_m1`), and full Skydive asynchronous streaming (`async_m2`).
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ from async_rua.scheduler import (
 )
 from async_rua.sim_wallclock import MuJoCoWallClockHAL, get_benchmark_tasks, get_task_by_id
 
-RunMode = Literal["sync", "async_m1", "async_m2"]
+RunMode = Literal["sync", "sync_fair", "async_m1", "async_m2"]
 LLMBackend = Literal["sim", "vllm"]
 
 
@@ -60,7 +60,7 @@ class RunnerConfig:
     sim_prefill_miss_ms: float = 220.0
     sim_decode_ms: float = 200.0
     sim_jitter_ms: float = 15.0
-    lookahead_margin_ms: float = 40.0
+    lookahead_margin_ms: float = 80.0
     lookahead_speed_threshold_mps: float = 0.08
     heartbeat_interval_ms: float = 1000.0
     target_moved_flush_m: float = 0.02
@@ -104,25 +104,34 @@ class AsyncRUARunner:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.stop()
 
-    def _build_inference_client(self, *, force_cache_miss: bool = False) -> InferenceClient:
+    def _build_inference_client(
+        self, *, force_cache_miss: bool = False
+    ) -> tuple[InferenceClient, bool]:
+        """Return `(client, owns_client)` so caller-injected clients are never closed mid-suite."""
         if self._external_inference is not None:
-            return self._external_inference
+            return self._external_inference, False
         if self.config.llm_backend == "vllm":
-            return PreemptableVLLMClient(
-                base_url=self.config.vllm_url,
-                model=self.config.vllm_model,
-                api_key=self.config.vllm_api_key,
+            return (
+                PreemptableVLLMClient(
+                    base_url=self.config.vllm_url,
+                    model=self.config.vllm_model,
+                    api_key=self.config.vllm_api_key,
+                ),
+                True,
             )
-        return SimulatedPreemptableLLMClient(
-            prefill_hit_ms=(
-                self.config.sim_prefill_miss_ms
-                if force_cache_miss
-                else self.config.sim_prefill_hit_ms
+        return (
+            SimulatedPreemptableLLMClient(
+                prefill_hit_ms=(
+                    self.config.sim_prefill_miss_ms
+                    if force_cache_miss
+                    else self.config.sim_prefill_hit_ms
+                ),
+                prefill_miss_ms=self.config.sim_prefill_miss_ms,
+                decode_ms=self.config.sim_decode_ms,
+                jitter_ms=self.config.sim_jitter_ms,
+                seed=self.config.seed,
             ),
-            prefill_miss_ms=self.config.sim_prefill_miss_ms,
-            decode_ms=self.config.sim_decode_ms,
-            jitter_ms=self.config.sim_jitter_ms,
-            seed=self.config.seed,
+            True,
         )
 
     def _make_recorder(self, task_id: str, mode: RunMode) -> TimelineRecorder:
@@ -149,23 +158,32 @@ class AsyncRUARunner:
         *,
         mode: Optional[RunMode] = None,
     ) -> TaskEvalResult:
-        """Run one episode in `sync`, `async_m1`, or `async_m2` mode."""
+        """Run one episode in `sync`, `sync_fair`, `async_m1`, or `async_m2` mode."""
         run_mode = mode or self.config.mode
         self.start()
 
-        if run_mode == "sync":
-            return await self._run_sync_episode(task_spec)
+        if run_mode in ("sync", "sync_fair"):
+            return await self._run_sync_episode(task_spec, fair=(run_mode == "sync_fair"))
         return await self._run_async_episode(task_spec, mode=run_mode)
 
-    async def _run_sync_episode(self, task_spec: TaskSpec) -> TaskEvalResult:
-        """Original synchronous Fast-RUA baseline:
-        - Waits for each motion to reach complete rest (no blending, no lookahead).
-        - Runs on-demand synchronous `detect_3d` round-trip (`measure_once`) while arm idles.
-        - Calls LLM sequentially after perception finishes (no persistent 3D daemon, no prefix lock).
+    async def _run_sync_episode(
+        self, task_spec: TaskSpec, *, fair: bool = False
+    ) -> TaskEvalResult:
+        """Synchronous Fast-RUA baseline.
+
+        - `sync` (`fair=False`): naive baseline with per-turn on-demand `detect_3d` round-trip
+          (`sync_detect_3d_ms`), no KV prefix locking (`force_cache_miss=True`), rest-to-rest
+          motions without blending.
+        - `sync_fair` (`fair=True`): apples-to-apples ablation with identical KV Prefix Cache
+          reuse (`force_cache_miss=False`), crisp standard symmetric trapezoid deceleration
+          (`use_standard_trapezoid=True`, zero artificial 620 ms landing tail), and realistic
+          per-phase `detect_3d` (only on initial measurement and post-release verification,
+          0 ms round-trip sleep on intermediate moves).
         """
-        self.hal.reset(task_spec)
+        mode_name: Literal["sync", "sync_fair"] = "sync_fair" if fair else "sync"
+        self.hal.reset(task_spec, use_standard_trapezoid=True)
         expected_labels = [str(o["label"]) for o in task_spec.objects]
-        recorder = self._make_recorder(task_spec.task_id, "sync")
+        recorder = self._make_recorder(task_spec.task_id, mode_name)
         guard = EpochFlushGuard(hal=self.hal, recorder=recorder)
         perception = PerceptionDaemon(
             self.hal,
@@ -177,6 +195,7 @@ class AsyncRUARunner:
             ),
             expected_labels=expected_labels,
             recorder=recorder,
+            epoch_provider=lambda: guard.epoch_id,
         )
         # Wait briefly for the first EGL frame after reset.
         await asyncio.sleep(0.08)
@@ -184,23 +203,23 @@ class AsyncRUARunner:
         ctx = ThreeSectionContextManager(include_images=self.config.include_images_in_prompt)
         primitives_doc = render_primitives_doc()
         ctx.reset(task_spec.instruction, primitives_doc)
-        # In sync mode without 3-section prefix locking, appending fresh images each turn causes
-        # periodic prefix cache invalidation; we model realistic sync prefill overhead cleanly.
-        client = self._build_inference_client(force_cache_miss=True)
+        client, owns_client = self._build_inference_client(force_cache_miss=(not fair))
 
         t0 = time.monotonic()
         deadline = t0 + min(float(task_spec.timeout_s), float(self.config.timeout_s))
         idle_gaps_ms: list[float] = []
+        prefix_hit_rates: list[float] = []
         total_commands = 0
         last_motion_end_ns: Optional[int] = None
         done_signaled = False
         steps = 0
+        need_detect_3d = True
 
         recorder.record(
             "scheduler",
             "episode_start",
             guard.epoch_id,
-            {"task_id": task_spec.task_id, "mode": "sync"},
+            {"task_id": task_spec.task_id, "mode": mode_name},
         )
 
         try:
@@ -212,23 +231,37 @@ class AsyncRUARunner:
                 steps += 1
                 epoch_id = guard.epoch_id
 
-                # 1. Synchronous on-demand detect_3d round-trip while arm sits stationary.
-                recorder.record("perception", "sync_detect_3d_start", epoch_id, {})
+                # 1. On-demand synchronous detect_3d:
+                #    - `sync`: every turn pays `sync_detect_3d_ms`
+                #    - `sync_fair`: only initial & post-release turns pay `sync_detect_3d_ms`;
+                #      intermediate moves refresh RGB-D state with 0 ms extra round-trip sleep.
+                rt_ms = self.config.sync_detect_3d_ms if (not fair or need_detect_3d) else 0.0
+                recorder.record(
+                    "perception",
+                    "sync_detect_3d_start",
+                    epoch_id,
+                    {"simulated_roundtrip_ms": rt_ms},
+                )
                 await asyncio.to_thread(
                     perception.measure_once,
-                    simulated_roundtrip_ms=self.config.sync_detect_3d_ms,
+                    simulated_roundtrip_ms=rt_ms,
                 )
+                need_detect_3d = False
                 snapshot = perception.get_snapshot(epoch_id=epoch_id)
                 recorder.record(
                     "snapshot",
                     "captured",
                     epoch_id,
-                    {"mode": "sync", "num_objects": len(snapshot.scene_objects)},
+                    {"mode": mode_name, "num_objects": len(snapshot.scene_objects)},
                 )
 
-                # 2. Synchronous sequential LLM turn while arm continues idling.
+                # 2. Synchronous sequential LLM turn while arm sits stationary.
                 messages = ctx.build_messages(snapshot, trigger_reason="motion_complete")
-                req_id = make_id("sync_req")
+                if fair:
+                    hit_rate = ctx.estimate_prefix_cache_hit_rate(messages)
+                    if steps > 1:
+                        prefix_hit_rates.append(hit_rate)
+                req_id = make_id(f"{mode_name}_req")
                 recorder.record("inference", "started", epoch_id, {"request_id": req_id})
                 resp = await client.generate(
                     messages,
@@ -260,7 +293,7 @@ class AsyncRUARunner:
                         await asyncio.sleep(0.05)
                         continue
 
-                    # Sync mode disables motion blending (blend_radius_m = 0.0).
+                    # Sync modes disable motion blending (blend_radius_m = 0.0).
                     sync_cmd = ActionCommand(
                         cmd_id=cmd.cmd_id,
                         epoch_id=epoch_id,
@@ -274,7 +307,9 @@ class AsyncRUARunner:
 
                     dispatch_ns = now_ns()
                     if last_motion_end_ns is not None:
-                        idle_gaps_ms.append(round(max(0.0, (dispatch_ns - last_motion_end_ns) / 1e6), 2))
+                        idle_gaps_ms.append(
+                            round(max(0.0, (dispatch_ns - last_motion_end_ns) / 1e6), 2)
+                        )
 
                     ctx.record_command_dispatched(sync_cmd)
                     recorder.record(
@@ -290,13 +325,16 @@ class AsyncRUARunner:
                     )
                     total_commands += 1
                     ctx.record_command_settled(res)
-                    last_motion_end_ns = now_ns()
+                    last_motion_end_ns = res.monotonic_ns if res.monotonic_ns > 0 else now_ns()
                     recorder.record("execution", "settled", epoch_id, res.to_dict())
+                    if sync_cmd.name in ("release", "place_on"):
+                        need_detect_3d = True
 
                 if done_signaled:
                     break
         finally:
-            if hasattr(client, "close"):
+            perception.close()
+            if owns_client and hasattr(client, "close"):
                 close_res = client.close()  # type: ignore[attr-defined]
                 if asyncio.iscoroutine(close_res):
                     await close_res
@@ -304,7 +342,7 @@ class AsyncRUARunner:
                 "scheduler",
                 "episode_end",
                 guard.epoch_id,
-                {"mode": "sync", "steps": steps},
+                {"mode": mode_name, "steps": steps},
             )
             recorder.flush()
             rec_path = str(recorder.output_path) if recorder.output_path else None
@@ -314,9 +352,14 @@ class AsyncRUARunner:
         goal_ok, goal_details = self.hal.check_goal()
         mean_gap = round(sum(idle_gaps_ms) / len(idle_gaps_ms), 2) if idle_gaps_ms else 0.0
         max_gap = round(max(idle_gaps_ms), 2) if idle_gaps_ms else 0.0
+        mean_hit = (
+            round(sum(prefix_hit_rates) / len(prefix_hit_rates), 4)
+            if prefix_hit_rates
+            else 0.0
+        )
         return TaskEvalResult(
             task_id=task_spec.task_id,
-            mode="sync",
+            mode=mode_name,
             success=bool(goal_ok),
             wall_time_s=wall_time_s,
             mean_idle_gap_ms=mean_gap,
@@ -326,7 +369,7 @@ class AsyncRUARunner:
             blended_commands=0,
             flush_count=0,
             aborted_inferences=0,
-            prefix_cache_hit_rate=0.0,
+            prefix_cache_hit_rate=mean_hit,
             record_path=rec_path,
             details={"steps": steps, "done_signaled": done_signaled, "goal_details": goal_details},
         )
@@ -340,7 +383,9 @@ class AsyncRUARunner:
         """Run Async-RUA M1 (persistent 3D daemon + KV prefix cache + flush guard)
         or M2 (full lookahead streaming + motion blending + preemptable abort).
         """
-        self.hal.reset(task_spec)
+        # All modes (sync, sync_fair, async_m1, async_m2) share identical crisp standard
+        # trapezoid physics so A/B comparisons have zero trajectory-profile asymmetry.
+        self.hal.reset(task_spec, use_standard_trapezoid=True)
         expected_labels = [str(o["label"]) for o in task_spec.objects]
         recorder = self._make_recorder(task_spec.task_id, mode)
         guard = EpochFlushGuard(hal=self.hal, recorder=recorder)
@@ -355,15 +400,17 @@ class AsyncRUARunner:
             ),
             expected_labels=expected_labels,
             recorder=recorder,
+            epoch_provider=lambda: guard.epoch_id,
         )
         ctx = ThreeSectionContextManager(include_images=self.config.include_images_in_prompt)
-        client = self._build_inference_client(force_cache_miss=False)
+        client, owns_client = self._build_inference_client(force_cache_miss=False)
 
         sched_mode = "m2_lookahead" if mode == "async_m2" else "m1_sequential"
         sched_cfg = SchedulerConfig(
             mode=sched_mode,
             primitives_doc=render_primitives_doc(),
             lookahead_margin_ms=self.config.lookahead_margin_ms,
+            lookahead_speed_threshold_mps=self.config.lookahead_speed_threshold_mps,
             heartbeat_interval_ms=self.config.heartbeat_interval_ms,
             max_steps=self.config.max_steps,
             timeout_s=self.config.timeout_s,
@@ -382,15 +429,15 @@ class AsyncRUARunner:
         )
 
         perception.start()
-        guard.start_watchdog(poll_hz=100.0)
+        guard.start_watchdog(poll_hz=100.0, active_cmd_provider=scheduler.get_active_cmd)
         try:
             # Allow persistent 3D daemon to acquire its initial scene table before step 0.
             await asyncio.sleep(0.18)
             result = await scheduler.run_episode(task_spec)
         finally:
             guard.stop_watchdog()
-            perception.stop()
-            if hasattr(client, "close"):
+            perception.close()
+            if owns_client and hasattr(client, "close"):
                 close_res = client.close()  # type: ignore[attr-defined]
                 if asyncio.iscoroutine(close_res):
                     await close_res
@@ -415,8 +462,14 @@ class AsyncRUARunner:
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Async-RUA v1.0 Runner (sync / async_m1 / async_m2)")
-    p.add_argument("--mode", choices=("sync", "async_m1", "async_m2"), default="async_m2")
+    p = argparse.ArgumentParser(
+        description="Async-RUA v1.1 Runner (sync / sync_fair / async_m1 / async_m2)"
+    )
+    p.add_argument(
+        "--mode",
+        choices=("sync", "sync_fair", "async_m1", "async_m2"),
+        default="async_m2",
+    )
     p.add_argument("--task", default="all", help="Task ID or 'all' for the 5-task suite")
     p.add_argument("--llm-backend", choices=("sim", "vllm"), default="sim")
     p.add_argument("--vllm-url", default="http://127.0.0.1:18080/v1")

@@ -5,19 +5,24 @@ Implements the frozen `FlushController` protocol from `async_rua.contracts.inter
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import threading
 from collections import deque
-from typing import Callable, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 from async_rua.contracts.interfaces import EventRecorder, RobotHAL
 from async_rua.contracts.types import (
     ActionCommand,
+    CommandResult,
     FlushEvent,
     FlushLevel,
+    RGBDFrame,
     RobotState,
     SceneObject,
+    TIER2_BARRIER_MAX_SPEED_MPS,
+    TaskSpec,
     now_ns,
 )
 
@@ -34,6 +39,23 @@ DEFAULT_WORKSPACE_BOUNDS: tuple[
     (-0.45, 0.45),  # y in [-0.45, 0.45] m
     (-0.02, 0.65),  # z in [-0.02, 0.65] m
 )
+
+
+def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return True if callable `fn` accepts keyword argument `kwarg`."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 def is_barrier_command(cmd: ActionCommand) -> bool:
@@ -62,7 +84,7 @@ class EpochFlushGuard:
         l2_debounce_ms: float = 150.0,
         l1_displacement_threshold_m: float = 0.02,
         l2_tracking_residual_m: float = 0.06,
-        barrier_max_speed_mps: float = 0.03,
+        barrier_max_speed_mps: float = TIER2_BARRIER_MAX_SPEED_MPS,
         barrier_max_remaining_ms: float = 40.0,
         clock_ns: Callable[[], int] = now_ns,
     ) -> None:
@@ -73,6 +95,9 @@ class EpochFlushGuard:
         if l2_debounce_ms < 0:
             raise ValueError("l2_debounce_ms must be non-negative")
 
+        # Strict lock ordering: `_hal_flush_lock` (outer) -> `_lock` (inner).
+        # NEVER acquire `_hal_flush_lock` while holding `_lock`.
+        self._hal_flush_lock = threading.RLock()
         self._lock = threading.RLock()
         self._epoch_id: int = int(initial_epoch)
         self._hal: Optional[RobotHAL] = hal
@@ -521,6 +546,15 @@ class EpochFlushGuard:
             )
             return coalesced_evt, True
 
+        # Phase 1.5: immediately propagate new_epoch to HAL if supported, closing TOCTOU windows.
+        if hal is not None:
+            bump_fn = getattr(hal, "bump_min_epoch", None)
+            if callable(bump_fn):
+                try:
+                    bump_fn(new_epoch)
+                except Exception as exc:
+                    logger.exception("HAL bump_min_epoch(%d) failed: %s", new_epoch, exc)
+
         # Phase 2a: purge stale-epoch queued commands from attached BarrierGates before emitting FlushEvent.
         purge_reason = f"flush:{level}:{reason}"
         for gate in barrier_gates:
@@ -532,24 +566,62 @@ class EpochFlushGuard:
             except Exception:
                 logger.exception("BarrierGate purge failed during %s flush", level)
 
-        # Phase 2b: execute HAL hardware/sim safety response outside guard lock to prevent deadlock.
+        # Phase 2b: execute HAL hardware/sim safety response serialized under `_hal_flush_lock`.
+        # Strict lock ordering: `_hal_flush_lock` (outer) -> `_lock` (inner).
         actual_pose = list(state.eef_pose)
         hal_error: Optional[str] = None
+        hal_flush_skipped = False
         if hal is not None:
-            try:
-                if level == "L1_SOFT_HOLD":
-                    hal_state = hal.soft_hold(reason=reason)
-                elif level == "L2_COMPLIANT_ABORT":
-                    hal_state = hal.compliant_retract(
-                        distance_m=retract_distance_m, reason=reason
+            with self._hal_flush_lock:
+                # Re-propagate min_epoch inside the serialized HAL critical section.
+                bump_fn = getattr(hal, "bump_min_epoch", None)
+                if callable(bump_fn):
+                    try:
+                        bump_fn(new_epoch)
+                    except Exception as exc:
+                        logger.exception("HAL bump_min_epoch(%d) failed: %s", new_epoch, exc)
+
+                # Non-downgradable L3 / newer-epoch guard:
+                # A racing L1/L2 thread MUST NEVER overwrite an L3 hard e-stop or a newer flush.
+                with self._lock:
+                    superseded = level != "L3_HARD_ESTOP" and (
+                        self._estop_latched or self._epoch_id > new_epoch
                     )
+
+                if superseded:
+                    hal_flush_skipped = True
                 else:
-                    hal_state = hal.hard_estop(reason=reason)
-                if hal_state is not None and getattr(hal_state, "eef_pose", None):
-                    actual_pose = list(hal_state.eef_pose)
-            except Exception as exc:
-                hal_error = repr(exc)
-                logger.exception("HAL %s handler failed during flush: %s", level, exc)
+                    try:
+                        if level == "L1_SOFT_HOLD":
+                            if _accepts_kwarg(hal.soft_hold, "new_epoch"):
+                                hal_state = hal.soft_hold(
+                                    reason=reason, new_epoch=new_epoch  # type: ignore[call-arg]
+                                )
+                            else:
+                                hal_state = hal.soft_hold(reason=reason)
+                        elif level == "L2_COMPLIANT_ABORT":
+                            if _accepts_kwarg(hal.compliant_retract, "new_epoch"):
+                                hal_state = hal.compliant_retract(
+                                    distance_m=retract_distance_m,
+                                    reason=reason,
+                                    new_epoch=new_epoch,  # type: ignore[call-arg]
+                                )
+                            else:
+                                hal_state = hal.compliant_retract(
+                                    distance_m=retract_distance_m, reason=reason
+                                )
+                        else:
+                            if _accepts_kwarg(hal.hard_estop, "new_epoch"):
+                                hal_state = hal.hard_estop(
+                                    reason=reason, new_epoch=new_epoch  # type: ignore[call-arg]
+                                )
+                            else:
+                                hal_state = hal.hard_estop(reason=reason)
+                        if hal_state is not None and getattr(hal_state, "eef_pose", None):
+                            actual_pose = list(hal_state.eef_pose)
+                    except Exception as exc:
+                        hal_error = repr(exc)
+                        logger.exception("HAL %s handler failed during flush: %s", level, exc)
 
         evt = FlushEvent(
             old_epoch=old_epoch,
@@ -562,10 +634,14 @@ class EpochFlushGuard:
             monotonic_ns=ts,
         )
 
-        # Phase 3: commit finalized FlushEvent to history & debounce cache.
+        # Phase 3: commit finalized FlushEvent to history & update `_last_flush_event` monotonically.
         with self._lock:
             self._history.append(evt)
-            self._last_flush_event = evt
+            if (
+                self._last_flush_event is None
+                or evt.new_epoch >= self._last_flush_event.new_epoch
+            ):
+                self._last_flush_event = evt
             if level == "L2_COMPLIANT_ABORT" and self._last_l2_flush_ns == ts:
                 self._last_l2_event = evt
 
@@ -573,6 +649,8 @@ class EpochFlushGuard:
         payload = evt.to_dict()
         if hal_error is not None:
             payload["hal_error"] = hal_error
+        if hal_flush_skipped:
+            payload["hal_flush_skipped"] = True
         self._record(recorder, "flush_triggered", evt.new_epoch, payload, evt.monotonic_ns)
 
         for cb in callbacks:
@@ -1054,4 +1132,201 @@ class BarrierGate:
 
 # Ergonomic alias matching `BarrierQueue` references in docs/schedulers.
 BarrierQueue = BarrierGate
+
+
+class GuardedRobotHAL:
+    """TOCTOU-safe `RobotHAL` wrapper synchronized with an `EpochFlushGuard`.
+
+    Atomically verifies `cmd.epoch_id == guard.epoch_id`, `cmd.epoch_id >= min_epoch_id`,
+    and `not guard.estop_latched` under `guard._hal_flush_lock` before forwarding to
+    `hal.send_motion(cmd)`. Protects mocks and adapters that lack internal `_min_epoch_id`.
+    """
+
+    def __init__(
+        self,
+        hal: RobotHAL,
+        guard: EpochFlushGuard,
+        *,
+        enforce_barrier: bool = False,
+    ) -> None:
+        self._hal = hal
+        self._guard = guard
+        self._enforce_barrier = bool(enforce_barrier)
+        self._epoch_lock = threading.Lock()
+        self._min_epoch_id: int = guard.epoch_id
+        self._rejected_stale_count: int = 0
+        self._rejected_estop_count: int = 0
+
+    @property
+    def wrapped_hal(self) -> RobotHAL:
+        return self._hal
+
+    @property
+    def min_epoch_id(self) -> int:
+        with self._epoch_lock:
+            return self._min_epoch_id
+
+    @property
+    def rejected_stale_count(self) -> int:
+        with self._epoch_lock:
+            return self._rejected_stale_count
+
+    @property
+    def rejected_estop_count(self) -> int:
+        with self._epoch_lock:
+            return self._rejected_estop_count
+
+    def bump_min_epoch(self, new_epoch: int) -> None:
+        """Monotonically advance minimum accepted command epoch (and forward if supported)."""
+        with self._epoch_lock:
+            if new_epoch > self._min_epoch_id:
+                self._min_epoch_id = int(new_epoch)
+        inner_bump = getattr(self._hal, "bump_min_epoch", None)
+        if callable(inner_bump):
+            inner_bump(int(new_epoch))
+
+    # ------------------------------------------------------------------
+    # RobotHAL Protocol methods
+    # ------------------------------------------------------------------
+
+    def start(self) -> None:
+        self._hal.start()
+
+    def stop(self) -> None:
+        self._hal.stop()
+
+    def reset(self, task_spec: Optional[TaskSpec] = None) -> RobotState:
+        with self._guard._hal_flush_lock:
+            state = self._hal.reset(task_spec)
+            with self._epoch_lock:
+                self._min_epoch_id = self._guard.epoch_id
+            return state
+
+    def get_state(self) -> RobotState:
+        return self._hal.get_state()
+
+    def get_rgbd_frames(self) -> dict[str, RGBDFrame]:
+        return self._hal.get_rgbd_frames()
+
+    def send_motion(self, cmd: ActionCommand) -> CommandResult:
+        """Atomically verify epoch & e-stop under the shared HAL flush lock before dispatching."""
+        with self._guard._hal_flush_lock:
+            with self._guard._lock:
+                current_epoch = self._guard._epoch_id
+                estop_latched = self._guard._estop_latched
+            with self._epoch_lock:
+                min_epoch = max(self._min_epoch_id, current_epoch)
+
+            if cmd.epoch_id != current_epoch or cmd.epoch_id < min_epoch:
+                with self._epoch_lock:
+                    self._rejected_stale_count += 1
+                return CommandResult(
+                    cmd_id=cmd.cmd_id,
+                    epoch_id=cmd.epoch_id,
+                    status="rejected_stale_epoch",
+                    message=(
+                        f"rejected_stale_epoch: cmd.epoch_id={cmd.epoch_id} "
+                        f"!= current_epoch={current_epoch} (min_epoch={min_epoch})"
+                    ),
+                )
+
+            if estop_latched:
+                with self._epoch_lock:
+                    self._rejected_estop_count += 1
+                return CommandResult(
+                    cmd_id=cmd.cmd_id,
+                    epoch_id=cmd.epoch_id,
+                    status="aborted",
+                    message="rejected_estop_latched: L3 hard e-stop active until reset_estop()",
+                )
+
+            if self._enforce_barrier:
+                ok, reason = self._guard.validate_command(cmd, self._hal.get_state())
+                if not ok:
+                    status = (
+                        "rejected_stale_epoch"
+                        if "stale_epoch" in reason
+                        else ("aborted" if "estop" in reason else "rejected_barrier")
+                    )
+                    return CommandResult(
+                        cmd_id=cmd.cmd_id,
+                        epoch_id=cmd.epoch_id,
+                        status=status,
+                        message=reason,
+                    )
+
+            res = self._hal.send_motion(cmd)
+
+            # Re-verify epoch/estop post-dispatch: if a flush bumped epoch concurrently while
+            # `self._hal.send_motion` ran, report the superseding rejection/abort honestly;
+            # the flush's HAL call will run immediately upon releasing `_hal_flush_lock`.
+            with self._guard._lock:
+                post_epoch = self._guard._epoch_id
+                post_estop = self._guard._estop_latched
+
+            if post_estop:
+                with self._epoch_lock:
+                    self._rejected_estop_count += 1
+                return CommandResult(
+                    cmd_id=cmd.cmd_id,
+                    epoch_id=cmd.epoch_id,
+                    status="aborted",
+                    message="aborted_by_concurrent_estop: L3 e-stop latched during send_motion",
+                    actual_eef_pose=res.actual_eef_pose,
+                )
+
+            if post_epoch != cmd.epoch_id:
+                with self._epoch_lock:
+                    self._rejected_stale_count += 1
+                return CommandResult(
+                    cmd_id=cmd.cmd_id,
+                    epoch_id=cmd.epoch_id,
+                    status="rejected_stale_epoch",
+                    message=(
+                        f"superseded_by_concurrent_flush: cmd.epoch_id={cmd.epoch_id} "
+                        f"!= post_epoch={post_epoch}"
+                    ),
+                    actual_eef_pose=res.actual_eef_pose,
+                )
+
+            return res
+
+    def wait_for_cmd(self, cmd_id: str, timeout_s: float = 10.0) -> CommandResult:
+        return self._hal.wait_for_cmd(cmd_id, timeout_s=timeout_s)
+
+    def soft_hold(self, reason: str = "", *, new_epoch: Optional[int] = None) -> RobotState:
+        with self._guard._hal_flush_lock:
+            if new_epoch is not None:
+                self.bump_min_epoch(new_epoch)
+            if new_epoch is not None and _accepts_kwarg(self._hal.soft_hold, "new_epoch"):
+                return self._hal.soft_hold(reason=reason, new_epoch=new_epoch)  # type: ignore[call-arg]
+            return self._hal.soft_hold(reason=reason)
+
+    def compliant_retract(
+        self,
+        distance_m: float = 0.05,
+        reason: str = "",
+        *,
+        new_epoch: Optional[int] = None,
+    ) -> RobotState:
+        with self._guard._hal_flush_lock:
+            if new_epoch is not None:
+                self.bump_min_epoch(new_epoch)
+            if new_epoch is not None and _accepts_kwarg(self._hal.compliant_retract, "new_epoch"):
+                return self._hal.compliant_retract(
+                    distance_m=distance_m, reason=reason, new_epoch=new_epoch  # type: ignore[call-arg]
+                )
+            return self._hal.compliant_retract(distance_m=distance_m, reason=reason)
+
+    def hard_estop(self, reason: str = "", *, new_epoch: Optional[int] = None) -> RobotState:
+        with self._guard._hal_flush_lock:
+            if new_epoch is not None:
+                self.bump_min_epoch(new_epoch)
+            if new_epoch is not None and _accepts_kwarg(self._hal.hard_estop, "new_epoch"):
+                return self._hal.hard_estop(reason=reason, new_epoch=new_epoch)  # type: ignore[call-arg]
+            return self._hal.hard_estop(reason=reason)
+
+    def check_goal(self) -> tuple[bool, dict[str, Any]]:
+        return self._hal.check_goal()
+
 

@@ -572,6 +572,9 @@ class SimulatedPreemptableLLMClient:
         flush_match = _FLUSH_LINE_RE.search(last_rcr)
         recent_flush_level = flush_match.group(1) if flush_match else None
         recent_flush_reason = flush_match.group(2).strip() if flush_match else ""
+        dropped_mid_transport = "object_dropped_mid_transport" in recent_flush_reason
+        if dropped_mid_transport and trigger_reason in ("interrupt_flush", "recovery"):
+            self._occluded_waits.clear()
 
         scene_objects = list(snapshot.scene_objects)
         obstacles = [o for o in scene_objects if _is_obstacle_label(o.label) and o.status == "tracked"]
@@ -840,6 +843,24 @@ class SimulatedPreemptableLLMClient:
         # Macro-state A: Not holding -> approach & grasp `pick_obj`
         # ------------------------------------------------------------------
         if not holding:
+            # Re-open closed empty fingers (e.g., after mid-air object drop or missed grasp)
+            # before approaching/descending so fingers never collide top-down with the object.
+            if (
+                float(snapshot.gripper_width) < 0.068
+                and not speculative_post_release
+                and not (inflight is not None and inflight.name in ("release", "place_on"))
+            ):
+                return ActionCommand(
+                    cmd_id=make_id("cmd"),
+                    epoch_id=epoch_id,
+                    tier="T2_BARRIER",
+                    name="release",
+                    args={"width_m": 0.08},
+                    blend_radius_m=0.0,
+                    stop_on_force_n=8.0,
+                    rationale="reopen_closed_gripper_before_pick",
+                )
+
             assert pick_obj is not None
             px, py, pz = pick_obj.pos_xyz
             pick_h = float(pick_obj.bbox_xyz[2])
@@ -871,6 +892,7 @@ class SimulatedPreemptableLLMClient:
 
             # 2. Directly hovering above pick_obj -> descend to pre-grasp/grasp pose.
             if d_xy <= 0.03 and ref_z > grasp_z + 0.025:
+                rat_prefix = "redescend_dropped" if dropped_mid_transport else "descend_to"
                 return ActionCommand(
                     cmd_id=make_id("cmd"),
                     epoch_id=epoch_id,
@@ -879,7 +901,7 @@ class SimulatedPreemptableLLMClient:
                     args={"target_xyz": [round(px, 4), round(py, 4), round(grasp_z, 4)]},
                     blend_radius_m=0.015,
                     stop_on_force_n=8.0,
-                    rationale=f"descend_to_{pick_obj.label}",
+                    rationale=f"{rat_prefix}_{pick_obj.label}",
                 )
 
             # 3. Check obstacle crossing before horizontal travel.
@@ -925,8 +947,9 @@ class SimulatedPreemptableLLMClient:
                     rationale="lift_clear_before_transit",
                 )
 
-            # 5. Move to hover above pick_obj (re-approaches new pos cleanly after L1 teleport!).
+            # 5. Move to hover above pick_obj (re-approaches new pos cleanly after L1 teleport or drop!).
             target_hover_z = max(hover_z, safe_transit_z) if blocking_obs is not None else hover_z
+            rat_prefix = "reapproach_dropped" if dropped_mid_transport else "hover_above"
             return ActionCommand(
                 cmd_id=make_id("cmd"),
                 epoch_id=epoch_id,
@@ -935,7 +958,7 @@ class SimulatedPreemptableLLMClient:
                 args={"target_xyz": [round(px, 4), round(py, 4), round(target_hover_z, 4)]},
                 blend_radius_m=0.035,
                 stop_on_force_n=8.0,
-                rationale=f"hover_above_{pick_obj.label}",
+                rationale=f"{rat_prefix}_{pick_obj.label}",
             )
 
         # ------------------------------------------------------------------

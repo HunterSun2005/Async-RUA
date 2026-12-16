@@ -37,6 +37,7 @@ from async_rua.contracts import (
     MotionMode,
     RGBDFrame,
     RobotState,
+    TIER2_BARRIER_MAX_SPEED_MPS,
     TaskSpec,
     now_ns,
 )
@@ -61,12 +62,13 @@ PHYSICS_DT: float = 1.0 / PHYSICS_HZ  # 0.004 s
 PHYSICS_STEP_NS: int = int(round(PHYSICS_DT * 1_000_000_000))  # 4_000_000 ns
 DEFAULT_RENDER_EVERY_N_STEPS: int = 10  # 25 Hz RGB-D rendering
 DEFAULT_CRUISE_SPEED_MPS: float = 0.22
-TIER2_BARRIER_MAX_SPEED_MPS: float = 0.05
 CORNER_BLEND_MIN_RADIUS_M: float = 0.03
 CORNER_BLEND_REM_MS: float = 280.0
 GRIPPER_CLOSE_DURATION_S: float = 0.36
 GRIPPER_OPEN_DURATION_S: float = 0.24
 GRIPPER_SETTLE_DURATION_S: float = 0.12
+CMD_HISTORY_MAX_ENTRIES: int = 512
+CMD_HISTORY_KEEP_ENTRIES: int = 256
 
 
 def _yaw_to_downward_quat_xyzw(yaw_rad: float) -> list[float]:
@@ -267,7 +269,7 @@ def _build_mjcf_xml(task_spec: TaskSpec) -> str:
     <position name="act_x" joint="eef_x" kp="2200" kv="92" forcerange="-90 90"/>
     <position name="act_y" joint="eef_y" kp="2200" kv="92" forcerange="-90 90"/>
     <position name="act_z" joint="eef_z" kp="2400" kv="96" forcerange="-90 90"/>
-    <position name="act_yaw" joint="eef_yaw" kp="120" kv="18" forcerange="-20 20"/>
+    <position name="act_yaw" joint="eef_yaw" kp="220" kv="18" forcerange="-20 20"/>
     <position name="act_finger_left" joint="finger_left_joint" kp="220" kv="14" forcerange="-15 15"/>
     <position name="act_finger_right" joint="finger_right_joint" kp="220" kv="14" forcerange="-15 15"/>
   </actuator>
@@ -344,12 +346,14 @@ class _SmoothTrajectory:
         speed_mps: float = DEFAULT_CRUISE_SPEED_MPS,
         blend_radius_m: float = 0.0,
         use_tail: bool = True,
+        standard_trapezoid: bool = False,
     ) -> None:
         self.pts, self.cum_s, self.total_len = _build_rounded_path(waypoints)
         self.yaw0 = float(yaw0)
         self.yaw1 = float(yaw1)
         self.speed_mps = float(np.clip(speed_mps, 0.02, 0.50))
         self.v0 = np.zeros(3, dtype=np.float64) if v0 is None else np.asarray(v0, dtype=np.float64).copy()
+        self.standard_trapezoid = bool(standard_trapezoid)
 
         # Initial unit tangent direction along the nominal path.
         if self.total_len > 1e-6:
@@ -365,12 +369,23 @@ class _SmoothTrajectory:
             v_proj = 0.0
         self.v_start = v_proj
 
-        # Velocity profile phase durations: acc -> cruise -> quadratic ease-out tail.
-        # nom_tail=0.62s ensures non-blended approaches hold eef_speed_mps < 0.08 m/s
-        # throughout the final ~350 ms lookahead window.
+        # Velocity profile phase durations:
+        # - Lookahead mode (standard_trapezoid=False, use_tail=True): nom_tail=0.62s
+        #   quadratic ease-out (tail integral = 1/3 * v_peak * t_tail) keeps
+        #   eef_speed_mps < 0.08 m/s throughout the final ~350 ms lookahead window.
+        # - Fair-Sync standard trapezoid mode (standard_trapezoid=True): crisp symmetric
+        #   trapezoid decel (nom_tail=0.25s, avg a_decel ~0.9 m/s^2, tail integral =
+        #   0.5 * v_peak * t_tail) with NO artificial lookahead landing tail.
         nom_acc = 0.16
-        nom_tail = 0.62 if use_tail else 0.20
-        l_min = 0.5 * (self.v_start + self.speed_mps) * nom_acc + (1.0 / 3.0) * self.speed_mps * nom_tail
+        if self.standard_trapezoid:
+            nom_tail = 0.25 if use_tail else 0.18
+            tail_coeff = 0.5
+        else:
+            nom_tail = 0.62 if use_tail else 0.20
+            tail_coeff = 1.0 / 3.0
+        self._tail_coeff = tail_coeff
+
+        l_min = 0.5 * (self.v_start + self.speed_mps) * nom_acc + tail_coeff * self.speed_mps * nom_tail
 
         yaw_diff = abs(((self.yaw1 - self.yaw0 + math.pi) % (2.0 * math.pi)) - math.pi)
         min_yaw_t = yaw_diff / 1.5  # rad/s
@@ -378,21 +393,23 @@ class _SmoothTrajectory:
         if self.total_len <= 1e-4:
             self.t_acc = 0.0
             self.t_cruise = 0.0
-            self.t_tail = max(0.06, min_yaw_t)
+            self.t_tail = 0.0
             self.v_peak = 0.0
-            self.duration_s = self.t_tail
+            self.v_start = 0.0
+            self.lin_duration_s = 0.0
         elif self.total_len >= l_min:
             self.t_acc = nom_acc
             self.t_tail = nom_tail
             self.v_peak = self.speed_mps
             self.t_cruise = (self.total_len - l_min) / self.v_peak
-            self.duration_s = self.t_acc + self.t_cruise + self.t_tail
+            self.lin_duration_s = self.t_acc + self.t_cruise + self.t_tail
         else:
             scale = math.sqrt(max(self.total_len / max(l_min, 1e-6), 0.04))
             self.t_acc = max(0.06, nom_acc * scale)
-            self.t_tail = max(0.24 if use_tail else 0.12, nom_tail * scale)
+            min_tail_s = 0.12 if (self.standard_trapezoid or not use_tail) else 0.24
+            self.t_tail = max(min_tail_s, nom_tail * scale)
             self.t_cruise = 0.0
-            denom = 0.5 * self.t_acc + (1.0 / 3.0) * self.t_tail
+            denom = 0.5 * self.t_acc + tail_coeff * self.t_tail
             # Adjust v_start if path is too short to decelerate from v_start cleanly.
             max_v_start = max(0.0, (self.total_len - 0.001) / max(0.5 * self.t_acc, 1e-6))
             self.v_start = min(self.v_start, max_v_start, self.speed_mps)
@@ -401,24 +418,22 @@ class _SmoothTrajectory:
                 (self.total_len - 0.5 * self.v_start * self.t_acc) / max(denom, 1e-6),
             )
             self.v_peak = min(self.v_peak, self.speed_mps)
-            # Re-verify total covered distance cleanly by adjusting t_tail if needed.
-            covered = 0.5 * (self.v_start + self.v_peak) * self.t_acc + (1.0 / 3.0) * self.v_peak * self.t_tail
+            covered = 0.5 * (self.v_start + self.v_peak) * self.t_acc + tail_coeff * self.v_peak * self.t_tail
             if covered > 1e-7:
                 ratio = self.total_len / covered
                 self.v_start *= ratio
                 self.v_peak *= ratio
-            self.duration_s = self.t_acc + self.t_tail
+            self.lin_duration_s = self.t_acc + self.t_tail
 
-        if min_yaw_t > self.duration_s:
-            extra = min_yaw_t - self.duration_s
-            self.t_tail += extra
-            self.duration_s = min_yaw_t
+        # Total trajectory duration accommodates yaw rotation WITHOUT mutating t_tail
+        # (fixes yaw-dominated backward jump bug: linear s(t) stays clamped cleanly at
+        # total_len for t in [lin_duration_s, duration_s] while yaw completes smoothly).
+        self.duration_s = max(self.lin_duration_s, min_yaw_t, 0.06)
 
         # Orthogonal / initial velocity mismatch for C1 Hermite blending.
         self._v_mismatch = self.v0 - self.v_start * self._dir0
         v_mis_norm = float(np.linalg.norm(self._v_mismatch))
         if v_mis_norm > 1e-3 and self.duration_s > 0.12:
-            # Blend window scales gently with blend_radius_m, bounded inside trajectory duration.
             desired_blend = 0.18 + min(0.10, float(blend_radius_m) * 2.5)
             self.t_blend = min(desired_blend, 0.55 * self.duration_s)
             self.is_blended = True
@@ -431,9 +446,11 @@ class _SmoothTrajectory:
         return self.pts[-1].copy()
 
     def _arc_s_and_ds(self, t: float) -> tuple[float, float]:
-        if t <= 0.0 or self.total_len <= 1e-6:
+        if self.total_len <= 1e-6 or self.lin_duration_s <= 1e-9:
+            return self.total_len, 0.0
+        if t <= 0.0:
             return 0.0, self.v_start
-        if t >= self.duration_s:
+        if t >= self.lin_duration_s:
             return self.total_len, 0.0
 
         if t <= self.t_acc and self.t_acc > 1e-9:
@@ -451,10 +468,19 @@ class _SmoothTrajectory:
             s = s_acc + self.v_peak * (t - self.t_acc)
             return float(np.clip(s, 0.0, self.total_len)), self.v_peak
 
-        # Quadratic ease-out tail: v(u) = v_peak * (u / t_tail)^2 where u = duration - t.
-        u = max(0.0, self.duration_s - t)
+        u = max(0.0, self.lin_duration_s - t)
         if self.t_tail <= 1e-9:
             return self.total_len, 0.0
+
+        if self.standard_trapezoid:
+            # Symmetric raised-cosine trapezoid decel: v(u) = 0.5 * v_peak * (1 - cos(pi * u / t_tail))
+            phase = math.pi * u / self.t_tail
+            rem_s = 0.5 * self.v_peak * (u - (self.t_tail / math.pi) * math.sin(phase))
+            s = self.total_len - rem_s
+            ds = 0.5 * self.v_peak * (1.0 - math.cos(phase))
+            return float(np.clip(s, 0.0, self.total_len)), max(0.0, ds)
+
+        # Quadratic ease-out tail: v(u) = v_peak * (u / t_tail)^2 where u = lin_duration_s - t.
         frac = u / self.t_tail
         s = self.total_len - self.v_peak * self.t_tail * (frac ** 3) / 3.0
         ds = self.v_peak * (frac ** 2)
@@ -527,6 +553,7 @@ class MuJoCoWallClockHAL:
         jpeg_quality: int = 85,
         sync_step_wait_mode: bool = False,
         enable_rendering: bool = True,
+        use_standard_trapezoid: bool = False,
     ) -> None:
         if "MUJOCO_GL" not in os.environ:
             os.environ["MUJOCO_GL"] = "egl"
@@ -538,6 +565,7 @@ class MuJoCoWallClockHAL:
         self._jpeg_quality = int(np.clip(jpeg_quality, 30, 98))
         self.sync_step_wait_mode: bool = bool(sync_step_wait_mode)
         self._enable_rendering = bool(enable_rendering)
+        self._use_standard_trapezoid: bool = bool(use_standard_trapezoid)
 
         # Locks & thread lifecycle
         self._lock = threading.RLock()
@@ -561,6 +589,7 @@ class MuJoCoWallClockHAL:
         # Controller state
         self._sim_step_count: int = 0
         self._motion_mode: MotionMode = "idle"
+        self._min_epoch_id: int = 1
         self._hold_xyz: np.ndarray = np.array(DEFAULT_HOME_XYZ, dtype=np.float64)
         self._hold_yaw: float = DEFAULT_HOME_YAW
         self._target_gripper_width: float = MAX_GRIPPER_WIDTH
@@ -605,6 +634,27 @@ class MuJoCoWallClockHAL:
     @property
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def min_epoch_id(self) -> int:
+        with self._lock:
+            return self._min_epoch_id
+
+    @property
+    def use_standard_trapezoid(self) -> bool:
+        with self._lock:
+            return self._use_standard_trapezoid
+
+    def bump_min_epoch(self, new_epoch: int) -> int:
+        """Atomically advance the HAL minimum accepted epoch_id (closes TOCTOU races)."""
+        with self._lock:
+            self._min_epoch_id = max(self._min_epoch_id, int(new_epoch))
+            return self._min_epoch_id
+
+    def reset_min_epoch(self, epoch: int = 1) -> None:
+        """Reset the HAL minimum accepted epoch_id (typically on episode reset)."""
+        with self._lock:
+            self._min_epoch_id = max(1, int(epoch))
 
     # ------------------------------------------------------------------
     # Model Construction & Reset Helpers
@@ -745,9 +795,17 @@ class MuJoCoWallClockHAL:
             if self._active_exec is not None:
                 self._finish_active_cmd_locked("aborted", "HAL stopped", launch_queued=False)
 
-    def reset(self, task_spec: Optional[TaskSpec] = None) -> RobotState:
+    def reset(
+        self,
+        task_spec: Optional[TaskSpec] = None,
+        *,
+        use_standard_trapezoid: Optional[bool] = None,
+    ) -> RobotState:
         """Reset robot and environment for a new episode (thread-safe with EGL context)."""
         target_spec = task_spec if task_spec is not None else self._task_spec
+        if use_standard_trapezoid is not None:
+            with self._lock:
+                self._use_standard_trapezoid = bool(use_standard_trapezoid)
 
         if self.is_running:
             done_evt = threading.Event()
@@ -772,6 +830,7 @@ class MuJoCoWallClockHAL:
         self._retract_traj = None
         self._held_object_name = None
         self._motion_mode = "idle"
+        self._min_epoch_id = 1
         self._hold_xyz = np.array(DEFAULT_HOME_XYZ, dtype=np.float64)
         self._hold_yaw = DEFAULT_HOME_YAW
         self._target_gripper_width = MAX_GRIPPER_WIDTH
@@ -1093,6 +1152,24 @@ class MuJoCoWallClockHAL:
         evt = self._cmd_events.get(queued.cmd_id)
         if evt is not None:
             evt.set()
+        self._prune_cmd_history_locked()
+
+    def _prune_cmd_history_locked(self) -> None:
+        """Keep command history bounded so long-running episodes never leak memory."""
+        if len(self._cmd_results) <= CMD_HISTORY_MAX_ENTRIES:
+            return
+        protected: set[str] = set()
+        if self._active_exec is not None:
+            protected.add(self._active_exec.cmd.cmd_id)
+        if self._queued_blend_cmd is not None:
+            protected.add(self._queued_blend_cmd.cmd_id)
+        keys = list(self._cmd_results.keys())
+        drop_count = len(keys) - CMD_HISTORY_KEEP_ENTRIES
+        for k in keys[:drop_count]:
+            if k in protected:
+                continue
+            self._cmd_results.pop(k, None)
+            self._cmd_events.pop(k, None)
 
     def _launch_tier1_locked(
         self,
@@ -1120,6 +1197,7 @@ class MuJoCoWallClockHAL:
             speed_mps=speed_mps,
             blend_radius_m=eff_blend_r,
             use_tail=True,
+            standard_trapezoid=self._use_standard_trapezoid,
         )
         end_xyz = traj.end_xyz
         end_pose = [
@@ -1229,10 +1307,17 @@ class MuJoCoWallClockHAL:
                     active.gripper_start_w = self._gripper_width_locked()
                     active.traj = None
                 else:
-                    # Wait briefly until actual EEF has settled close to target.
+                    # Wait briefly until actual EEF (pos & yaw) has settled safely below Tier 2 barrier speed.
                     pos_err = float(np.linalg.norm(self._eef_pos_locked() - self._hold_xyz))
+                    yaw_err = abs(
+                        ((self._eef_yaw_locked() - self._hold_yaw + math.pi) % (2.0 * math.pi))
+                        - math.pi
+                    )
                     spd = float(np.linalg.norm(self._eef_vel_locked()))
-                    if (pos_err < 0.008 and spd < 0.025) or elapsed >= active.traj.duration_s + 0.20:
+                    settle_spd = min(0.022, 0.8 * TIER2_BARRIER_MAX_SPEED_MPS)
+                    if (
+                        pos_err < 0.008 and yaw_err < 0.05 and spd <= settle_spd
+                    ) or elapsed >= active.traj.duration_s + 0.35:
                         self._finish_active_cmd_locked("completed", f"{active.cmd.name} reached target")
             return
 
@@ -1369,6 +1454,7 @@ class MuJoCoWallClockHAL:
         evt = self._cmd_events.get(active.cmd.cmd_id)
         if evt is not None:
             evt.set()
+        self._prune_cmd_history_locked()
 
         # If a Tier 1 command was staged while a barrier op (e.g., grasp/release) was finishing,
         # launch it on the exact completion tick with 0 ms idle gap!
@@ -1569,8 +1655,20 @@ class MuJoCoWallClockHAL:
                 res = CommandResult(
                     cmd_id=cmd.cmd_id,
                     epoch_id=cmd.epoch_id,
-                    status="aborted",
-                    message="HAL is in estop; call reset() or clear_estop() first",
+                    status="rejected_barrier",
+                    message="hal_in_estop",
+                    actual_eef_pose=cur_pose,
+                    monotonic_ns=ts,
+                )
+                self._store_immediate_result_locked(res)
+                return res
+
+            if int(cmd.epoch_id) < self._min_epoch_id:
+                res = CommandResult(
+                    cmd_id=cmd.cmd_id,
+                    epoch_id=cmd.epoch_id,
+                    status="rejected_stale_epoch",
+                    message=f"hal_stale_epoch:{cmd.epoch_id}<{self._min_epoch_id}",
                     actual_eef_pose=cur_pose,
                     monotonic_ns=ts,
                 )
@@ -1990,6 +2088,7 @@ class MuJoCoWallClockHAL:
         evt = threading.Event()
         evt.set()
         self._cmd_events[res.cmd_id] = evt
+        self._prune_cmd_history_locked()
 
     def wait_for_cmd(self, cmd_id: str, timeout_s: float = 10.0) -> CommandResult:
         """Block until a submitted command finishes, blends away, or is aborted."""
@@ -2027,9 +2126,16 @@ class MuJoCoWallClockHAL:
     # ------------------------------------------------------------------
     # L1 / L2 / L3 Tiered Safety Flush Responses
     # ------------------------------------------------------------------
-    def soft_hold(self, reason: str = "") -> RobotState:
-        """L1 response: smooth deceleration to zero velocity and hold current pose."""
+    def soft_hold(self, reason: str = "", *, new_epoch: Optional[int] = None) -> RobotState:
+        """L1 response: smooth deceleration to zero velocity and hold current pose.
+
+        Never downgrades an active L3 ``estop`` lock.
+        """
         with self._lock:
+            if new_epoch is not None:
+                self._min_epoch_id = max(self._min_epoch_id, int(new_epoch))
+            if self._motion_mode == "estop":
+                return self._sample_robot_state_locked(now_ns())
             self._abort_queued_blend_locked(f"L1 soft_hold: {reason}")
             if self._active_exec is not None:
                 self._finish_active_cmd_locked("aborted", f"L1 soft_hold: {reason}", launch_queued=False)
@@ -2043,10 +2149,23 @@ class MuJoCoWallClockHAL:
             self._apply_ctrl_locked(self._hold_xyz, self._hold_yaw, self._target_gripper_width)
             return self._sample_robot_state_locked(now_ns())
 
-    def compliant_retract(self, distance_m: float = 0.05, reason: str = "") -> RobotState:
-        """L2 response: cancel motion, retract smoothly upward (+z) & slightly back (-x)."""
+    def compliant_retract(
+        self,
+        distance_m: float = 0.05,
+        reason: str = "",
+        *,
+        new_epoch: Optional[int] = None,
+    ) -> RobotState:
+        """L2 response: cancel motion, retract smoothly upward (+z) & slightly back (-x).
+
+        Never downgrades an active L3 ``estop`` lock.
+        """
         dist = float(np.clip(distance_m, 0.01, 0.20))
         with self._lock:
+            if new_epoch is not None:
+                self._min_epoch_id = max(self._min_epoch_id, int(new_epoch))
+            if self._motion_mode == "estop":
+                return self._sample_robot_state_locked(now_ns())
             self._abort_queued_blend_locked(f"L2 compliant_retract: {reason}")
             if self._active_exec is not None:
                 self._finish_active_cmd_locked("aborted", f"L2 compliant_retract: {reason}", launch_queued=False)
@@ -2068,9 +2187,11 @@ class MuJoCoWallClockHAL:
             self._motion_mode = "compliant_retract"
             return self._sample_robot_state_locked(now_ns())
 
-    def hard_estop(self, reason: str = "") -> RobotState:
-        """L3 response: immediate zero-velocity brake lock."""
+    def hard_estop(self, reason: str = "", *, new_epoch: Optional[int] = None) -> RobotState:
+        """L3 response: immediate zero-velocity brake lock (non-downgradable until clear_estop/reset)."""
         with self._lock:
+            if new_epoch is not None:
+                self._min_epoch_id = max(self._min_epoch_id, int(new_epoch))
             self._abort_queued_blend_locked(f"L3 hard_estop: {reason}")
             if self._active_exec is not None:
                 self._finish_active_cmd_locked("aborted", f"L3 hard_estop: {reason}", launch_queued=False)
@@ -2095,8 +2216,21 @@ class MuJoCoWallClockHAL:
             return self._sample_robot_state_locked(now_ns())
 
     # ------------------------------------------------------------------
-    # Fault Injection Hooks (Milestone 2 & Verifier)
+    # Fault Injection Hooks (Milestone 2, v1.1 & Verifier)
     # ------------------------------------------------------------------
+    def inject_object_drop(self) -> Optional[str]:
+        """Mid-air drop fault: physically disable active grasp weld while gripper stays closed."""
+        with self._lock:
+            dropped = self._held_object_name
+            if dropped is None:
+                return None
+            eq_id = self._movable_welds.get(dropped)
+            if eq_id is not None:
+                self._data.eq_active[eq_id] = 0
+            self._held_object_name = None
+            self._latest_state = self._sample_robot_state_locked(now_ns())
+            return dropped
+
     def inject_object_teleport(
         self, label: str, delta_xyz: tuple[float, float, float]
     ) -> tuple[float, float, float]:

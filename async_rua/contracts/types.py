@@ -15,6 +15,10 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal, Optional
 
+#: Canonical maximum EEF linear speed (m/s) allowed to enter a T2_BARRIER primitive.
+#: Shared single source of truth across HAL, FlushGuard, Primitives, and Scheduler.
+TIER2_BARRIER_MAX_SPEED_MPS: float = 0.03
+
 ObjectStatus = Literal["tracked", "occluded", "stale"]
 CommandTier = Literal["T0_READONLY", "T1_BLENDABLE", "T2_BARRIER"]
 FlushLevel = Literal["L1_SOFT_HOLD", "L2_COMPLIANT_ABORT", "L3_HARD_ESTOP"]
@@ -445,7 +449,7 @@ class TaskEvalResult:
     """Quantitative metrics captured from a single sync or async benchmark episode."""
 
     task_id: str
-    mode: Literal["sync", "async_m1", "async_m2"]
+    mode: Literal["sync", "sync_fair", "async_m1", "async_m2"]
     success: bool
     wall_time_s: float
     mean_idle_gap_ms: float

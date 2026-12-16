@@ -1,35 +1,38 @@
-"""Async-RUA Hybrid Event-Driven Scheduler (Milestone 1 baseline + Milestone 2 Skydive).
+"""Async-RUA Hybrid Event-Driven Scheduler (Milestone 1 baseline + Milestone 2 Skydive + v1.1 hardening).
 
 Milestone 1 (`mode="m1_sequential"`):
 - Full end-to-end async episode loop over frozen Protocols (`RobotHAL`,
   `PerceptionSource`, `FlushController`, `ContextManager`, `InferenceClient`,
   `EventRecorder`).
 - Waits asynchronously for each dispatched motion primitive to settle before
-  triggering the next inference turn, while monitoring safety and flush events.
+  triggering the next inference turn, while monitoring safety, estop, drop
+  detection, and flush events.
 
-Milestone 2 (`mode="m2_lookahead"`):
+Milestone 2 / v1.1 (`mode="m2_lookahead"`):
 - Full Skydive concurrent motion + lookahead streaming loop (~10 ms event tick,
   immediately woken by flush events or inference completions):
-  1. Adaptive lookahead trigger (`remaining_time_ms <= EMA(T_infer) + margin`
-     with speed/tail gating) overlapping LLM inference with the deceleration
-     tail of Tier 1 motions and the completion tail of Tier 2 barriers.
+  1. Adaptive lookahead trigger (`remaining_time_ms <= EMA(T_infer) + margin`)
+     overlapping LLM inference with the deceleration tail of Tier 1 motions
+     and the completion tail of Tier 2 barriers.
   2. Zero-stop Tier 1 velocity blending (`status == "blended"` -> 0.0 ms idle
-     gap) with queued-blend tracking (`queued_blend_cmd_id`).
-  3. Tier 2 Execution Barrier staging (`staged_cmd`) until `validate_command`
-     confirms velocity settle, plus safe post-T2 barrier staging so speculative
-     post-grasp `lift` never prematurely cuts off `gripper_close` / `release`.
-  4. Low-frequency heartbeat supervision (0.5–1 Hz `keep_going`) during long
-     motions without interfering with lookahead eligibility.
-  5. Thread-safe `on_flush(event)` and `on_target_moved()` preemption that
-     immediately aborts active inferences, rewrites context (`ABORTED_BY_FLUSH`),
-     discards stale-epoch commands/stages (zero ghost execution), and replans.
-  6. Safe LLM stall resilience without deadlocking the control loop.
+     gap) with deferred corner-blend settlement (`queued_for_corner_blend`)
+     so `prev_active` is settled ONLY once HAL actually switches trajectories.
+  3. Official `BarrierGate` integration (with fallback for mock guards) for
+     staged Tier 2 execution barriers (`barrier_queued` / `barrier_released` /
+     `barrier_purged` on `"flush"` stream), plus speculative post-barrier staging.
+  4. Immediate clean halt on `L3_HARD_ESTOP` with zero wasted inference spin.
+  5. Safe non-cancel inference error handling with bounded retry/backoff and
+     fail-safe `L1_SOFT_HOLD` escalation.
+  6. Thread-safe shared state (`_state_lock`, `get_active_cmd()`), preserved
+     `"interrupt_target_moved"` trigger reason, destination target-moved
+     detection while holding, and mid-air object drop detection (`P2-2`).
 """
 
 from __future__ import annotations
 
 import asyncio
 import math
+import threading
 import time
 from dataclasses import dataclass
 from typing import Literal, Optional
@@ -59,8 +62,19 @@ from async_rua.contracts.types import (
     make_id,
     now_ns,
 )
+from async_rua.flush_guard import BarrierGate, EpochFlushGuard
 
 SchedulerMode = Literal["m1_sequential", "m2_lookahead"]
+_TRANSPORT_PRIMITIVES: frozenset[str] = frozenset({"move_to", "lift", "transport_to"})
+_STATIC_FIXTURE_KEYWORDS: tuple[str, ...] = (
+    "zone",
+    "tray",
+    "pad",
+    "divider",
+    "wall",
+    "obstacle",
+    "barrier",
+)
 
 
 @dataclass(slots=True)
@@ -77,6 +91,8 @@ class SchedulerConfig:
     timeout_s: float = 35.0
     motion_timeout_s: float = 10.0
     target_moved_flush_m: float = 0.02
+    max_consecutive_inference_errors: int = 3
+    inference_error_backoff_s: float = 0.15
     auto_register_flush: bool = True
     auto_register_perception: bool = False
 
@@ -115,10 +131,20 @@ class AsyncScheduler:
         self._stop_requested: bool = False
         self._bg_tasks: set[asyncio.Task[object]] = set()
 
+        # Thread-safe shared state accessed by HAL/watchdog/perception callbacks & asyncio loop.
+        self._state_lock = threading.Lock()
         self._flush_count: int = 0
         self._aborted_inferences: int = 0
         self._last_flush_event: Optional[FlushEvent] = None
         self._pending_trigger: Optional[TriggerReason] = None
+        self._active_cmd: Optional[ActionCommand] = None
+
+        # Wire official BarrierGate when paired with EpochFlushGuard (clean fallback for mocks).
+        self._barrier_gate: Optional[BarrierGate] = (
+            BarrierGate(self.flush_guard)
+            if isinstance(self.flush_guard, EpochFlushGuard)
+            else None
+        )
 
         if self.config.auto_register_flush:
             self.flush_guard.on_flush(self.on_flush)
@@ -129,6 +155,44 @@ class AsyncScheduler:
         """Bind an asyncio event loop so cross-thread `on_flush` calls wake it safely."""
         self._loop = loop
 
+    def get_active_cmd(self) -> Optional[ActionCommand]:
+        """Return the currently executing ActionCommand (thread-safe for safety watchdog)."""
+        with self._state_lock:
+            return self._active_cmd
+
+    def _set_active_cmd(self, cmd: Optional[ActionCommand]) -> None:
+        with self._state_lock:
+            self._active_cmd = cmd
+
+    def _is_estop_active(self, state: Optional[RobotState] = None) -> bool:
+        """Return True if L3 hard e-stop is latched on the guard or HAL."""
+        if bool(getattr(self.flush_guard, "estop_latched", False)):
+            return True
+        st = state if state is not None else self.hal.get_state()
+        return st.motion_mode == "estop"
+
+    def _track_bg_task(self, task: asyncio.Task[object]) -> None:
+        self._bg_tasks.add(task)
+
+        def _reap(done_task: asyncio.Task[object]) -> None:
+            self._bg_tasks.discard(done_task)
+            if not done_task.cancelled():
+                try:
+                    done_task.exception()
+                except Exception:
+                    pass
+
+        task.add_done_callback(_reap)
+
+    def _ensure_soft_hold(self, reason: str) -> None:
+        """Ensure HAL enters soft_hold even when paired with a MockFlushController."""
+        if not isinstance(self.flush_guard, EpochFlushGuard):
+            try:
+                if self.hal.get_state().motion_mode != "soft_hold":
+                    self.hal.soft_hold(reason=reason)
+            except Exception:
+                pass
+
     def stop(self) -> None:
         """Request graceful termination of an active episode loop."""
         self._stop_requested = True
@@ -138,15 +202,23 @@ class AsyncScheduler:
     # Flush & Perception Interrupt Hooks (thread-safe)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _classify_flush_trigger(event: FlushEvent) -> TriggerReason:
+        if event.reason.startswith("target_moved:") or event.reason.startswith("target_displacement"):
+            return "interrupt_target_moved"
+        return "interrupt_flush"
+
     def on_flush(self, event: FlushEvent) -> None:
         """FlushController callback: immediately rewrite context and abort all inferences.
 
         Thread-safe: may be called from the 200-500 Hz HAL thread, perception
         thread, or directly on the asyncio event loop thread.
         """
-        self._flush_count += 1
-        self._last_flush_event = event
-        self._pending_trigger = "interrupt_flush"
+        trigger = self._classify_flush_trigger(event)
+        with self._state_lock:
+            self._flush_count += 1
+            self._last_flush_event = event
+            self._pending_trigger = trigger
 
         # Immediately rewrite pending/aborted commands so zero ghost history remains.
         self.context_manager.record_flush(event)
@@ -177,9 +249,11 @@ class AsyncScheduler:
 
     async def on_flush_async(self, event: FlushEvent) -> int:
         """Async variant of `on_flush` that awaits `abort_all()` completion."""
-        self._flush_count += 1
-        self._last_flush_event = event
-        self._pending_trigger = "interrupt_flush"
+        trigger = self._classify_flush_trigger(event)
+        with self._state_lock:
+            self._flush_count += 1
+            self._last_flush_event = event
+            self._pending_trigger = trigger
         self.context_manager.record_flush(event)
         self._record(
             "scheduler",
@@ -204,18 +278,26 @@ class AsyncScheduler:
         # Ignore static table fixtures (zones, trays, pads, walls/dividers) whose perceived centroid
         # can jitter slightly during partial arm occlusion.
         low_label = obj.label.lower()
-        if any(kw in low_label for kw in ("zone", "tray", "pad", "divider", "wall", "obstacle", "barrier")):
+        if any(kw in low_label for kw in _STATIC_FIXTURE_KEYWORDS):
             return
-        state = self.hal.get_state()
-        eef_xyz = (float(state.eef_pose[0]), float(state.eef_pose[1]), float(state.eef_pose[2]))
 
-        # Ignore movement of the object currently held by the gripper (or actively being grasped/released).
-        if state.is_holding_object:
+        state = self.hal.get_state()
+        if self._is_estop_active(state):
+            return
+
+        xy_dist_to_eef = math.hypot(
+            float(obj.pos_xyz[0]) - float(state.eef_pose[0]),
+            float(obj.pos_xyz[1]) - float(state.eef_pose[1]),
+        )
+
+        # Only ignore the object currently held inside the gripper — DO NOT ignore a moved
+        # destination object (e.g., `blue_cube` in `stack_red_on_blue`) while holding!
+        if state.is_holding_object and xy_dist_to_eef <= 0.09:
             return
         if (
             state.in_flight_cmd is not None
             and state.in_flight_cmd.name in ("grasp", "release", "place_on")
-            and math.dist(eef_xyz, obj.pos_xyz) <= 0.15
+            and xy_dist_to_eef <= 0.09
         ):
             return
 
@@ -230,13 +312,16 @@ class AsyncScheduler:
             },
         )
         aborted_ids = [state.in_flight_cmd.cmd_id] if state.in_flight_cmd is not None else []
-        self._pending_trigger = "interrupt_target_moved"
+        with self._state_lock:
+            self._pending_trigger = "interrupt_target_moved"
+        reason = f"target_moved:{obj.label}:{displacement_m:.3f}m"
         self.flush_guard.trigger_flush(
             "L1_SOFT_HOLD",
-            f"target_moved:{obj.label}:{displacement_m:.3f}m",
+            reason,
             state,
             aborted_cmd_ids=aborted_ids,
         )
+        self._ensure_soft_hold(reason)
 
     def _dispatch_flush_on_loop(self, event: FlushEvent) -> None:
         if self._interrupt_event is not None:
@@ -245,8 +330,7 @@ class AsyncScheduler:
             self._abort_active_inferences(event.reason),
             name=f"flush_abort_e{event.new_epoch}",
         )
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        self._track_bg_task(task)  # type: ignore[arg-type]
 
     async def _abort_active_inferences(self, reason: str) -> int:
         aborted = await self.inference_client.abort_all(reason=reason)
@@ -321,17 +405,22 @@ class AsyncScheduler:
         return await self._run_m1_sequential_episode(task_spec)
 
     # ------------------------------------------------------------------
-    # Milestone 2: Full Skydive Concurrent Lookahead + Blending Loop
+    # Milestone 2 / v1.1: Full Skydive Concurrent Lookahead + Blending Loop
     # ------------------------------------------------------------------
 
     async def _run_m2_lookahead_episode(self, task_spec: TaskSpec) -> TaskEvalResult:
         self._loop = asyncio.get_running_loop()
         self._interrupt_event = asyncio.Event()
         self._stop_requested = False
-        self._flush_count = 0
-        self._aborted_inferences = 0
-        self._last_flush_event = None
-        self._pending_trigger = None
+        with self._state_lock:
+            self._flush_count = 0
+            self._aborted_inferences = 0
+            self._last_flush_event = None
+            self._pending_trigger = None
+            self._active_cmd = None
+
+        if self._barrier_gate is not None:
+            self._barrier_gate.clear(reason="episode_start")
 
         self.context_manager.reset(task_spec.instruction, self.config.primitives_doc)
 
@@ -347,12 +436,18 @@ class AsyncScheduler:
         steps = 0
         done_signaled = False
         done_pending = False
+        estop_halted = False
+        inference_failed = False
+        consecutive_infer_errors = 0
 
         # Active motion & blend tracking state.
         active_cmd: Optional[ActionCommand] = None
         active_cmd_started_t: float = 0.0
+        active_cmd_started_holding: bool = False
         queued_blend_cmd_id: Optional[str] = None
         prev_blended_cmd_id: Optional[str] = None
+        pending_blending_out_cmd: Optional[ActionCommand] = None
+        pending_blending_out_started_t: float = 0.0
         settled_cmd_ids: set[str] = set()
         lookahead_launched_for: set[str] = set()
         last_motion_end_ns: Optional[int] = None
@@ -365,7 +460,7 @@ class AsyncScheduler:
         inference_for_cmd_id: Optional[str] = None
         last_infer_launch_ns: int = now_ns()
 
-        # Staged command state (Tier 2 execution barriers OR speculative post-T2 motions).
+        # Staged command state (speculative post-T2 motions OR fallback T2 barrier when using MockFlushController).
         staged_cmd: Optional[ActionCommand] = None
         staged_wait_for_barrier_cmd_id: Optional[str] = None
         staged_requires_holding: Optional[bool] = None
@@ -384,6 +479,56 @@ class AsyncScheduler:
                 "static_prefix_hash": self.context_manager.get_static_prefix_hash(),
             },
         )
+
+        async def _abort_and_reap_inference(reason: str) -> None:
+            nonlocal inference_task, inference_epoch_id, inference_trigger
+            nonlocal inference_req_id, inference_for_cmd_id
+            if inference_task is None:
+                return
+            task = inference_task
+            ep = inference_epoch_id or self.flush_guard.epoch_id
+            inference_task = None
+            inference_epoch_id = None
+            inference_trigger = None
+            inference_req_id = None
+            inference_for_cmd_id = None
+
+            await self.inference_client.abort_all(reason=reason)
+            try:
+                resp_aborted = await asyncio.wait_for(task, timeout=0.15)
+                self._record(
+                    "inference",
+                    "finished",
+                    ep,
+                    {
+                        "request_id": resp_aborted.request_id,
+                        "aborted": resp_aborted.aborted,
+                        "abort_reason": resp_aborted.abort_reason,
+                        "latency_ms": round(resp_aborted.latency_ms, 2),
+                        "num_commands": 0,
+                    },
+                )
+            except asyncio.TimeoutError:
+                task.cancel()
+                self._track_bg_task(task)  # type: ignore[arg-type]
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._aborted_inferences += 1
+
+        def _halt_on_estop(reason: str) -> None:
+            nonlocal estop_halted, staged_cmd, staged_wait_for_barrier_cmd_id, staged_requires_holding
+            estop_halted = True
+            staged_cmd = None
+            staged_wait_for_barrier_cmd_id = None
+            staged_requires_holding = None
+            if self._barrier_gate is not None:
+                self._barrier_gate.clear(reason="estop_latched")
+            self._record(
+                "scheduler",
+                "episode_halted_estop",
+                self.flush_guard.epoch_id,
+                {"reason": reason},
+            )
 
         def _launch_inference(trig: TriggerReason, for_cmd_id: Optional[str]) -> None:
             nonlocal inference_task, inference_epoch_id, inference_trigger
@@ -404,6 +549,7 @@ class AsyncScheduler:
                 snap.eef_speed_mps = live_st.eef_speed_mps
                 if live_id != snap_id:
                     snap.eef_pose = list(live_st.eef_pose)
+
             self._record(
                 "snapshot",
                 "captured",
@@ -443,13 +589,50 @@ class AsyncScheduler:
                 name=f"m2_infer_{req_id}",
             )
 
+        def _settle_pending_blending_out() -> None:
+            nonlocal pending_blending_out_cmd, pending_blending_out_started_t
+            if pending_blending_out_cmd is None:
+                return
+            prev_cmd = pending_blending_out_cmd
+            prev_started = pending_blending_out_started_t
+            pending_blending_out_cmd = None
+            if prev_cmd.cmd_id in settled_cmd_ids:
+                return
+            hal_res = self.hal.wait_for_cmd(prev_cmd.cmd_id, timeout_s=0.05)
+            dur_ms = (
+                hal_res.duration_ms
+                if hal_res.duration_ms > 0.0
+                else max(0.0, (time.monotonic() - prev_started) * 1000.0)
+            )
+            ts_ns = hal_res.monotonic_ns if hal_res.monotonic_ns > 0 else now_ns()
+            prev_res = CommandResult(
+                cmd_id=prev_cmd.cmd_id,
+                epoch_id=prev_cmd.epoch_id,
+                status=hal_res.status if hal_res.status in ("completed", "blended", "aborted") else "completed",
+                message=hal_res.message or "blended_into_next",
+                actual_eef_pose=hal_res.actual_eef_pose,
+                duration_ms=dur_ms,
+                monotonic_ns=ts_ns,
+            )
+            settled_cmd_ids.add(prev_cmd.cmd_id)
+            if prev_cmd.epoch_id == self.flush_guard.epoch_id and prev_res.status != "aborted":
+                self.context_manager.record_command_settled(prev_res)
+            self._record("execution", "settled", prev_cmd.epoch_id, prev_res.to_dict())
+
         def _dispatch_command(cmd: ActionCommand) -> bool:
             """Dispatch a validated command to HAL; returns True if accepted/blended/completed."""
-            nonlocal active_cmd, active_cmd_started_t, queued_blend_cmd_id
-            nonlocal prev_blended_cmd_id, last_motion_end_ns, total_commands, blended_commands
+            nonlocal active_cmd, active_cmd_started_t, active_cmd_started_holding
+            nonlocal queued_blend_cmd_id, prev_blended_cmd_id
+            nonlocal pending_blending_out_cmd, pending_blending_out_started_t
+            nonlocal last_motion_end_ns, total_commands, blended_commands
+
+            pre_state = self.hal.get_state()
+            if self._is_estop_active(pre_state):
+                return False
 
             dispatch_ns = now_ns()
             prev_active = active_cmd
+            prev_started = active_cmd_started_t
             dispatch_res = self.hal.send_motion(cmd)
 
             if dispatch_res.status == "rejected_barrier":
@@ -465,46 +648,70 @@ class AsyncScheduler:
                 return False
 
             total_commands += 1
+            eff_dispatch_ns = (
+                dispatch_res.monotonic_ns
+                if (dispatch_res.monotonic_ns > 0 and (last_motion_end_ns is None or dispatch_res.monotonic_ns >= last_motion_end_ns))
+                else dispatch_ns
+            )
+
             if dispatch_res.status == "blended":
                 blended_commands += 1
                 idle_gaps_ms.append(0.0)
-                if prev_active is not None and prev_active.cmd_id not in settled_cmd_ids:
-                    dur_ms = max(0.0, (time.monotonic() - active_cmd_started_t) * 1000.0)
-                    prev_res = CommandResult(
-                        cmd_id=prev_active.cmd_id,
-                        epoch_id=prev_active.epoch_id,
-                        status="completed",
-                        message="blended_into_next",
-                        actual_eef_pose=dispatch_res.actual_eef_pose,
-                        duration_ms=dur_ms,
-                        monotonic_ns=dispatch_ns,
-                    )
-                    settled_cmd_ids.add(prev_active.cmd_id)
-                    self.context_manager.record_command_settled(prev_res)
-                    self._record("execution", "settled", prev_active.epoch_id, prev_res.to_dict())
-                self.context_manager.record_command_dispatched(cmd)
-                active_cmd = cmd
-                active_cmd_started_t = time.monotonic()
-                last_motion_end_ns = None
-
-                # Check if HAL queued this blend behind prev_active until entering blend_radius_m.
                 post_state = self.hal.get_state()
-                if (
-                    post_state.in_flight_cmd is not None
-                    and prev_active is not None
-                    and post_state.in_flight_cmd.cmd_id == prev_active.cmd_id
-                ):
+                is_deferred_blend = (
+                    dispatch_res.message in ("queued_for_corner_blend", "queued_after_barrier")
+                    or (
+                        post_state.in_flight_cmd is not None
+                        and prev_active is not None
+                        and post_state.in_flight_cmd.cmd_id == prev_active.cmd_id
+                    )
+                )
+
+                if is_deferred_blend and prev_active is not None:
+                    # HAL queued cmd until blend_radius_m: keep prev_active unsettled until switch!
+                    pending_blending_out_cmd = prev_active
+                    pending_blending_out_started_t = prev_started
                     queued_blend_cmd_id = cmd.cmd_id
                     prev_blended_cmd_id = prev_active.cmd_id
+                    self.context_manager.record_command_dispatched(cmd)
+                    active_cmd = cmd
+                    active_cmd_started_t = time.monotonic()
+                    active_cmd_started_holding = (
+                        cmd.name in _TRANSPORT_PRIMITIVES and bool(pre_state.is_holding_object)
+                    )
+                    # Watchdog sees the physically moving trajectory until corner switch.
+                    self._set_active_cmd(prev_active)
+                    last_motion_end_ns = None
                 else:
+                    if prev_active is not None and prev_active.cmd_id not in settled_cmd_ids:
+                        dur_ms = max(0.0, (time.monotonic() - prev_started) * 1000.0)
+                        prev_res = CommandResult(
+                            cmd_id=prev_active.cmd_id,
+                            epoch_id=prev_active.epoch_id,
+                            status="completed",
+                            message="blended_into_next",
+                            actual_eef_pose=dispatch_res.actual_eef_pose,
+                            duration_ms=dur_ms,
+                            monotonic_ns=eff_dispatch_ns,
+                        )
+                        settled_cmd_ids.add(prev_active.cmd_id)
+                        self.context_manager.record_command_settled(prev_res)
+                        self._record("execution", "settled", prev_active.epoch_id, prev_res.to_dict())
+                    self.context_manager.record_command_dispatched(cmd)
+                    active_cmd = cmd
+                    active_cmd_started_t = time.monotonic()
+                    active_cmd_started_holding = (
+                        cmd.name in _TRANSPORT_PRIMITIVES and bool(pre_state.is_holding_object)
+                    )
+                    self._set_active_cmd(cmd)
+                    last_motion_end_ns = None
                     queued_blend_cmd_id = None
                     prev_blended_cmd_id = None
             elif dispatch_res.status == "accepted":
                 if prev_active is not None:
-                    # Seamless direct transition while previous motion was finishing.
                     idle_gaps_ms.append(0.0)
                     if prev_active.cmd_id not in settled_cmd_ids:
-                        dur_ms = max(0.0, (time.monotonic() - active_cmd_started_t) * 1000.0)
+                        dur_ms = max(0.0, (time.monotonic() - prev_started) * 1000.0)
                         prev_res = CommandResult(
                             cmd_id=prev_active.cmd_id,
                             epoch_id=prev_active.epoch_id,
@@ -512,29 +719,37 @@ class AsyncScheduler:
                             message="direct_handoff",
                             actual_eef_pose=dispatch_res.actual_eef_pose,
                             duration_ms=dur_ms,
-                            monotonic_ns=dispatch_ns,
+                            monotonic_ns=eff_dispatch_ns,
                         )
                         settled_cmd_ids.add(prev_active.cmd_id)
                         self.context_manager.record_command_settled(prev_res)
                         self._record("execution", "settled", prev_active.epoch_id, prev_res.to_dict())
                 elif last_motion_end_ns is not None:
-                    gap_ms = max(0.0, (dispatch_ns - last_motion_end_ns) / 1e6)
+                    gap_ms = max(0.0, (eff_dispatch_ns - last_motion_end_ns) / 1e6)
                     idle_gaps_ms.append(round(gap_ms, 2))
                 self.context_manager.record_command_dispatched(cmd)
                 active_cmd = cmd
                 active_cmd_started_t = time.monotonic()
+                active_cmd_started_holding = (
+                    cmd.name in _TRANSPORT_PRIMITIVES and bool(pre_state.is_holding_object)
+                )
+                self._set_active_cmd(cmd)
                 last_motion_end_ns = None
                 queued_blend_cmd_id = None
                 prev_blended_cmd_id = None
             elif dispatch_res.status == "completed":
                 if last_motion_end_ns is not None:
-                    gap_ms = max(0.0, (dispatch_ns - last_motion_end_ns) / 1e6)
+                    gap_ms = max(0.0, (eff_dispatch_ns - last_motion_end_ns) / 1e6)
                     idle_gaps_ms.append(round(gap_ms, 2))
                 self.context_manager.record_command_dispatched(cmd)
                 self.context_manager.record_command_settled(dispatch_res)
                 settled_cmd_ids.add(cmd.cmd_id)
                 active_cmd = None
-                last_motion_end_ns = now_ns()
+                active_cmd_started_holding = False
+                self._set_active_cmd(None)
+                last_motion_end_ns = (
+                    dispatch_res.monotonic_ns if dispatch_res.monotonic_ns > 0 else now_ns()
+                )
                 queued_blend_cmd_id = None
                 prev_blended_cmd_id = None
 
@@ -565,11 +780,47 @@ class AsyncScheduler:
                     break
 
                 # ----------------------------------------------------------
-                # A. Highest priority: Safety watchdog & Flush preemption
+                # A. Highest priority: L3 E-stop halt, Safety watchdog, Drop detect & Flush
                 # ----------------------------------------------------------
                 state = self.hal.get_state()
-                self.flush_guard.check_safety(state, active_cmd=active_cmd)
+                if self._is_estop_active(state):
+                    await _abort_and_reap_inference("estop_latched")
+                    with self._state_lock:
+                        last_evt = self._last_flush_event
+                    _halt_on_estop(last_evt.reason if last_evt is not None else "estop_latched")
+                    break
+
+                self.flush_guard.check_safety(state, active_cmd=self.get_active_cmd())
+                if self._is_estop_active(state):
+                    await _abort_and_reap_inference("estop_latched")
+                    with self._state_lock:
+                        last_evt = self._last_flush_event
+                    _halt_on_estop(last_evt.reason if last_evt is not None else "estop_latched")
+                    break
+
+                # Mid-air object drop detection (P2-2).
                 cur_epoch = self.flush_guard.epoch_id
+                if (
+                    active_cmd is not None
+                    and active_cmd_started_holding
+                    and active_cmd.name not in ("release", "place_on")
+                    and active_cmd.epoch_id == cur_epoch
+                    and state.in_flight_cmd is not None
+                    and state.in_flight_cmd.cmd_id in (active_cmd.cmd_id, prev_blended_cmd_id)
+                    and not state.is_holding_object
+                ):
+                    aborted_ids = [active_cmd.cmd_id]
+                    if pending_blending_out_cmd is not None:
+                        aborted_ids.insert(0, pending_blending_out_cmd.cmd_id)
+                    active_cmd_started_holding = False
+                    self.flush_guard.trigger_flush(
+                        "L1_SOFT_HOLD",
+                        "object_dropped_mid_transport",
+                        state,
+                        aborted_cmd_ids=aborted_ids,
+                    )
+                    self._ensure_soft_hold("object_dropped_mid_transport")
+                    cur_epoch = self.flush_guard.epoch_id
 
                 if cur_epoch != last_seen_epoch:
                     last_seen_epoch = cur_epoch
@@ -578,6 +829,23 @@ class AsyncScheduler:
                     staged_requires_holding = None
                     done_pending = False
                     wait_until_t = 0.0
+                    active_cmd_started_holding = False
+
+                    if pending_blending_out_cmd is not None and pending_blending_out_cmd.epoch_id != cur_epoch:
+                        dur_ms = max(0.0, (time.monotonic() - pending_blending_out_started_t) * 1000.0)
+                        abort_prev = CommandResult(
+                            cmd_id=pending_blending_out_cmd.cmd_id,
+                            epoch_id=pending_blending_out_cmd.epoch_id,
+                            status="aborted",
+                            message="aborted_by_flush",
+                            actual_eef_pose=list(state.eef_pose),
+                            duration_ms=dur_ms,
+                            monotonic_ns=now_ns(),
+                        )
+                        if pending_blending_out_cmd.cmd_id not in settled_cmd_ids:
+                            self._record("execution", "settled", pending_blending_out_cmd.epoch_id, abort_prev.to_dict())
+                            settled_cmd_ids.add(pending_blending_out_cmd.cmd_id)
+                        pending_blending_out_cmd = None
 
                     if active_cmd is not None and active_cmd.epoch_id != cur_epoch:
                         dur_ms = max(0.0, (time.monotonic() - active_cmd_started_t) * 1000.0)
@@ -594,65 +862,54 @@ class AsyncScheduler:
                             self._record("execution", "settled", active_cmd.epoch_id, abort_res.to_dict())
                             settled_cmd_ids.add(active_cmd.cmd_id)
                         active_cmd = None
+                        self._set_active_cmd(None)
                         queued_blend_cmd_id = None
                         prev_blended_cmd_id = None
                         last_motion_end_ns = now_ns()
 
                     if inference_task is not None and inference_epoch_id != cur_epoch:
-                        flush_reason = (
-                            self._last_flush_event.reason
-                            if self._last_flush_event is not None
-                            else "epoch_changed"
-                        )
-                        await self.inference_client.abort_all(reason=flush_reason)
-                        try:
-                            resp_aborted = await asyncio.wait_for(inference_task, timeout=0.15)
-                            self._record(
-                                "inference",
-                                "finished",
-                                inference_epoch_id or cur_epoch,
-                                {
-                                    "request_id": resp_aborted.request_id,
-                                    "aborted": resp_aborted.aborted,
-                                    "abort_reason": resp_aborted.abort_reason,
-                                    "latency_ms": round(resp_aborted.latency_ms, 2),
-                                    "num_commands": 0,
-                                },
-                            )
-                        except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
-                            if not inference_task.done():
-                                inference_task.cancel()
-                        self._aborted_inferences += 1
-                        inference_task = None
-                        inference_epoch_id = None
-                        inference_trigger = None
-                        inference_req_id = None
-                        inference_for_cmd_id = None
+                        with self._state_lock:
+                            last_evt = self._last_flush_event
+                        flush_reason = last_evt.reason if last_evt is not None else "epoch_changed"
+                        await _abort_and_reap_inference(flush_reason)
 
-                    pending_trigger = self._pending_trigger or "interrupt_flush"
-                    self._pending_trigger = None
+                    # Re-check estop right after flush handling before any replanning!
                     state = self.hal.get_state()
+                    if self._is_estop_active(state):
+                        with self._state_lock:
+                            last_evt = self._last_flush_event
+                        _halt_on_estop(last_evt.reason if last_evt is not None else "estop_latched")
+                        break
+
+                    with self._state_lock:
+                        pending_trigger = self._pending_trigger or "interrupt_flush"
+                        self._pending_trigger = None
 
                 # ----------------------------------------------------------
-                # B. Motion settlement tracking (with queued-blend protection)
+                # B. Motion settlement tracking (with deferred corner-blend handling)
                 # ----------------------------------------------------------
                 inflight = state.in_flight_cmd
                 if queued_blend_cmd_id is not None:
                     if inflight is not None and inflight.cmd_id == queued_blend_cmd_id:
+                        _settle_pending_blending_out()
                         queued_blend_cmd_id = None
                         prev_blended_cmd_id = None
+                        active_cmd_started_t = time.monotonic()
+                        self._set_active_cmd(active_cmd)
                     elif inflight is not None and inflight.cmd_id == prev_blended_cmd_id:
                         pass  # Still approaching blend_radius_m on previous motion.
                     else:
+                        _settle_pending_blending_out()
                         queued_blend_cmd_id = None
                         prev_blended_cmd_id = None
+                        self._set_active_cmd(active_cmd)
 
                 if active_cmd is not None and queued_blend_cmd_id is None:
                     if inflight is None or inflight.cmd_id != active_cmd.cmd_id:
                         finish_ns = now_ns()
                         if active_cmd.cmd_id not in settled_cmd_ids:
                             dur_ms = max(0.0, (time.monotonic() - active_cmd_started_t) * 1000.0)
-                            res = self.hal.wait_for_cmd(active_cmd.cmd_id, timeout_s=0.02)
+                            res = self.hal.wait_for_cmd(active_cmd.cmd_id, timeout_s=0.05)
                             if res.duration_ms <= 0.0:
                                 res = CommandResult(
                                     cmd_id=active_cmd.cmd_id,
@@ -661,29 +918,43 @@ class AsyncScheduler:
                                     message=res.message,
                                     actual_eef_pose=res.actual_eef_pose or list(state.eef_pose),
                                     duration_ms=dur_ms,
-                                    monotonic_ns=finish_ns,
+                                    monotonic_ns=res.monotonic_ns if res.monotonic_ns > 0 else finish_ns,
                                 )
                             settled_cmd_ids.add(active_cmd.cmd_id)
                             if active_cmd.epoch_id == self.flush_guard.epoch_id and res.status != "aborted":
                                 self.context_manager.record_command_settled(res)
                             self._record("execution", "settled", active_cmd.epoch_id, res.to_dict())
+                            last_motion_end_ns = res.monotonic_ns if res.monotonic_ns > 0 else finish_ns
+                        else:
+                            last_motion_end_ns = finish_ns
                         active_cmd = None
-                        last_motion_end_ns = finish_ns
+                        active_cmd_started_holding = False
+                        self._set_active_cmd(None)
                         if done_pending:
                             break
 
                 # ----------------------------------------------------------
-                # C. Harvest completed concurrent inference_task
+                # C. Harvest completed concurrent inference_task (error-safe!)
                 # ----------------------------------------------------------
                 if inference_task is not None and inference_task.done():
                     trig_used = inference_trigger
                     for_cmd_used = inference_for_cmd_id
                     ep_used = inference_epoch_id or cur_epoch
+                    req_used = inference_req_id or "unknown"
+                    task_done = inference_task
+                    inference_task = None
+                    inference_epoch_id = None
+                    inference_trigger = None
+                    inference_req_id = None
+                    inference_for_cmd_id = None
+
+                    infer_exc: Optional[Exception] = None
+                    resp: Optional[InferenceResponse] = None
                     try:
-                        resp = inference_task.result()
+                        resp = task_done.result()
                     except asyncio.CancelledError:
                         resp = InferenceResponse(
-                            request_id=inference_req_id or "cancelled",
+                            request_id=req_used,
                             epoch_id=ep_used,
                             commands=[],
                             raw_text="",
@@ -691,93 +962,146 @@ class AsyncScheduler:
                             aborted=True,
                             abort_reason="task_cancelled",
                         )
-                    inference_task = None
-                    inference_epoch_id = None
-                    inference_trigger = None
-                    inference_req_id = None
-                    inference_for_cmd_id = None
+                    except Exception as exc:
+                        infer_exc = exc
 
-                    self._record(
-                        "inference",
-                        "finished",
-                        ep_used,
-                        {
-                            "request_id": resp.request_id,
-                            "aborted": resp.aborted,
-                            "abort_reason": resp.abort_reason,
-                            "latency_ms": round(resp.latency_ms, 2),
-                            "ttft_ms": round(resp.ttft_ms, 2),
-                            "cached_tokens": resp.cached_tokens,
-                            "prompt_tokens": resp.prompt_tokens,
-                            "num_commands": len(resp.commands),
-                        },
-                    )
-
-                    # Zero ghost execution: discard aborted or stale-epoch responses completely.
-                    cur_epoch = self.flush_guard.epoch_id
-                    if resp.aborted or resp.epoch_id != cur_epoch:
-                        self._aborted_inferences += 1
-                        pending_trigger = "interrupt_flush"
-                    elif not resp.commands:
+                    if infer_exc is not None:
+                        consecutive_infer_errors += 1
+                        self._record(
+                            "inference",
+                            "error",
+                            ep_used,
+                            {
+                                "request_id": req_used,
+                                "error_type": type(infer_exc).__name__,
+                                "error": str(infer_exc)[:240],
+                                "consecutive": consecutive_infer_errors,
+                            },
+                        )
+                        if consecutive_infer_errors >= self.config.max_consecutive_inference_errors:
+                            inference_failed = True
+                            err_reason = f"inference_error:{type(infer_exc).__name__}"
+                            cur_st = self.hal.get_state()
+                            aborted_ids = [active_cmd.cmd_id] if active_cmd is not None else []
+                            self.flush_guard.trigger_flush(
+                                "L1_SOFT_HOLD",
+                                err_reason,
+                                cur_st,
+                                aborted_cmd_ids=aborted_ids,
+                            )
+                            self._ensure_soft_hold(err_reason)
+                            break
+                        wait_until_t = time.monotonic() + self.config.inference_error_backoff_s
                         pending_trigger = "recovery"
                     else:
-                        cmd = resp.commands[0]
-                        state = self.hal.get_state()
-                        inflight = state.in_flight_cmd
+                        assert resp is not None
+                        consecutive_infer_errors = 0
+                        self._record(
+                            "inference",
+                            "finished",
+                            ep_used,
+                            {
+                                "request_id": resp.request_id,
+                                "aborted": resp.aborted,
+                                "abort_reason": resp.abort_reason,
+                                "latency_ms": round(resp.latency_ms, 2),
+                                "ttft_ms": round(resp.ttft_ms, 2),
+                                "cached_tokens": resp.cached_tokens,
+                                "prompt_tokens": resp.prompt_tokens,
+                                "num_commands": len(resp.commands),
+                            },
+                        )
 
-                        if cmd.name == "done":
-                            done_signaled = True
-                            self._record(
-                                "execution",
-                                "done_signaled",
-                                cmd.epoch_id,
-                                {"cmd_id": cmd.cmd_id, "args": cmd.args},
-                            )
-                            if active_cmd is None and inflight is None:
-                                break
-                            done_pending = True
-
-                        elif cmd.name == "keep_going":
-                            self._record("execution", "keep_going", cmd.epoch_id, {"cmd_id": cmd.cmd_id})
-                            # If a lookahead returned keep_going (e.g. early T2 barrier), allow retry later.
-                            if trig_used == "lookahead" and for_cmd_used is not None:
-                                lookahead_launched_for.discard(for_cmd_used)
-
-                        elif cmd.name == "wait":
-                            wait_s = float(
-                                cmd.args.get(
-                                    "duration_s",
-                                    float(cmd.args.get("duration_ms", 150.0)) / 1000.0,
-                                )
-                            )
-                            self._record(
-                                "execution",
-                                "wait",
-                                cmd.epoch_id,
-                                {"cmd_id": cmd.cmd_id, "duration_s": round(wait_s, 3)},
-                            )
-                            wait_until_t = time.monotonic() + min(0.5, max(0.02, wait_s))
+                        # Zero ghost execution: discard aborted or stale-epoch responses completely.
+                        cur_epoch = self.flush_guard.epoch_id
+                        if resp.aborted or resp.epoch_id != cur_epoch:
+                            self._aborted_inferences += 1
+                            with self._state_lock:
+                                pending_trigger = self._pending_trigger or "interrupt_flush"
+                        elif not resp.commands:
                             pending_trigger = "recovery"
+                        else:
+                            cmd = resp.commands[0]
+                            state = self.hal.get_state()
+                            if self._is_estop_active(state):
+                                _halt_on_estop("estop_latched")
+                                break
+                            inflight = state.in_flight_cmd
 
-                        elif cmd.tier == "T1_BLENDABLE":
-                            # Never cut off an active Tier 2 barrier (`grasp`/`release`): stage until it completes.
-                            if inflight is not None and inflight.tier == "T2_BARRIER":
-                                staged_cmd = cmd
-                                staged_wait_for_barrier_cmd_id = inflight.cmd_id
-                                staged_requires_holding = (inflight.name == "grasp")
+                            if cmd.name == "done":
+                                done_signaled = True
                                 self._record(
-                                    "scheduler",
-                                    "post_barrier_staged",
+                                    "execution",
+                                    "done_signaled",
                                     cmd.epoch_id,
-                                    {
-                                        "cmd_id": cmd.cmd_id,
-                                        "name": cmd.name,
-                                        "waiting_for": inflight.cmd_id,
-                                    },
+                                    {"cmd_id": cmd.cmd_id, "args": cmd.args},
                                 )
-                            else:
+                                if active_cmd is None and inflight is None:
+                                    break
+                                done_pending = True
+
+                            elif cmd.name == "keep_going":
+                                self._record("execution", "keep_going", cmd.epoch_id, {"cmd_id": cmd.cmd_id})
+                                if trig_used == "lookahead" and for_cmd_used is not None:
+                                    lookahead_launched_for.discard(for_cmd_used)
+
+                            elif cmd.name == "wait":
+                                wait_s = float(
+                                    cmd.args.get(
+                                        "duration_s",
+                                        float(cmd.args.get("duration_ms", 150.0)) / 1000.0,
+                                    )
+                                )
+                                self._record(
+                                    "execution",
+                                    "wait",
+                                    cmd.epoch_id,
+                                    {"cmd_id": cmd.cmd_id, "duration_s": round(wait_s, 3)},
+                                )
+                                wait_until_t = time.monotonic() + min(0.5, max(0.02, wait_s))
+                                pending_trigger = "recovery"
+
+                            elif cmd.tier == "T1_BLENDABLE":
+                                # Never cut off an active Tier 2 barrier (`grasp`/`release`): stage until it completes.
+                                if inflight is not None and inflight.tier == "T2_BARRIER":
+                                    staged_cmd = cmd
+                                    staged_wait_for_barrier_cmd_id = inflight.cmd_id
+                                    staged_requires_holding = (inflight.name == "grasp")
+                                    self._record(
+                                        "scheduler",
+                                        "post_barrier_staged",
+                                        cmd.epoch_id,
+                                        {
+                                            "cmd_id": cmd.cmd_id,
+                                            "name": cmd.name,
+                                            "waiting_for": inflight.cmd_id,
+                                        },
+                                    )
+                                else:
+                                    ok, reason = self.flush_guard.validate_command(cmd, state)
+                                    if not ok:
+                                        self._record(
+                                            "execution",
+                                            "rejected",
+                                            cur_epoch,
+                                            {"cmd_id": cmd.cmd_id, "cmd_epoch": cmd.epoch_id, "reason": reason},
+                                        )
+                                        pending_trigger = "interrupt_flush"
+                                    else:
+                                        _dispatch_command(cmd)
+
+                            elif cmd.tier == "T2_BARRIER":
                                 ok, reason = self.flush_guard.validate_command(cmd, state)
-                                if not ok:
+                                if ok and not (inflight is not None and inflight.tier == "T2_BARRIER"):
+                                    dispatched = _dispatch_command(cmd)
+                                    if not dispatched and cmd.epoch_id == self.flush_guard.epoch_id:
+                                        if self._barrier_gate is not None:
+                                            self._barrier_gate.enqueue(cmd)
+                                        else:
+                                            staged_cmd = cmd
+                                            staged_wait_for_barrier_cmd_id = None
+                                            staged_requires_holding = None
+                                elif not ok and ("stale_epoch" in reason or "estop" in reason):
                                     self._record(
                                         "execution",
                                         "rejected",
@@ -786,47 +1110,52 @@ class AsyncScheduler:
                                     )
                                     pending_trigger = "interrupt_flush"
                                 else:
-                                    _dispatch_command(cmd)
-
-                        elif cmd.tier == "T2_BARRIER":
-                            ok, reason = self.flush_guard.validate_command(cmd, state)
-                            if ok:
-                                if inflight is not None and inflight.tier == "T2_BARRIER":
-                                    staged_cmd = cmd
-                                    staged_wait_for_barrier_cmd_id = inflight.cmd_id
-                                    staged_requires_holding = None
-                                else:
-                                    dispatched = _dispatch_command(cmd)
-                                    if not dispatched and cmd.epoch_id == self.flush_guard.epoch_id:
+                                    # Robot still settling -> stage at BarrierGate (or fallback staged_cmd).
+                                    if self._barrier_gate is not None:
+                                        q_ok, q_reason = self._barrier_gate.enqueue(cmd)
+                                        if not q_ok:
+                                            pending_trigger = "interrupt_flush"
+                                        else:
+                                            self._record(
+                                                "scheduler",
+                                                "barrier_staged",
+                                                cmd.epoch_id,
+                                                {"cmd_id": cmd.cmd_id, "name": cmd.name, "reason": q_reason},
+                                            )
+                                    else:
                                         staged_cmd = cmd
-                                        staged_wait_for_barrier_cmd_id = None
+                                        staged_wait_for_barrier_cmd_id = (
+                                            inflight.cmd_id
+                                            if (inflight is not None and inflight.tier == "T2_BARRIER")
+                                            else None
+                                        )
                                         staged_requires_holding = None
-                            elif "stale_epoch" in reason or "estop" in reason:
-                                self._record(
-                                    "execution",
-                                    "rejected",
-                                    cur_epoch,
-                                    {"cmd_id": cmd.cmd_id, "cmd_epoch": cmd.epoch_id, "reason": reason},
-                                )
-                                pending_trigger = "interrupt_flush"
-                            else:
-                                # Robot still settling -> stage Tier 2 barrier and dispatch as soon as settled!
-                                staged_cmd = cmd
-                                staged_wait_for_barrier_cmd_id = None
-                                staged_requires_holding = None
-                                self._record(
-                                    "scheduler",
-                                    "barrier_staged",
-                                    cmd.epoch_id,
-                                    {"cmd_id": cmd.cmd_id, "name": cmd.name, "reason": reason},
-                                )
+                                        self._record(
+                                            "scheduler",
+                                            "barrier_staged",
+                                            cmd.epoch_id,
+                                            {"cmd_id": cmd.cmd_id, "name": cmd.name, "reason": reason},
+                                        )
 
                 # ----------------------------------------------------------
-                # D. Release staged Tier 2 barrier / post-barrier command immediately when ready
+                # D. Release BarrierGate / staged post-barrier command when ready
                 # ----------------------------------------------------------
+                if self._barrier_gate is not None and self._barrier_gate.pending_count > 0:
+                    state = self.hal.get_state()
+                    if self._is_estop_active(state):
+                        _halt_on_estop("estop_latched")
+                        break
+                    ready_barrier_cmd = self._barrier_gate.poll_ready(state)
+                    if ready_barrier_cmd is not None:
+                        if not _dispatch_command(ready_barrier_cmd) and ready_barrier_cmd.epoch_id == self.flush_guard.epoch_id:
+                            self._barrier_gate.enqueue(ready_barrier_cmd)
+
                 if staged_cmd is not None:
                     state = self.hal.get_state()
                     cur_epoch = self.flush_guard.epoch_id
+                    if self._is_estop_active(state):
+                        _halt_on_estop("estop_latched")
+                        break
                     if staged_cmd.epoch_id != cur_epoch:
                         staged_cmd = None
                         staged_wait_for_barrier_cmd_id = None
@@ -840,7 +1169,6 @@ class AsyncScheduler:
                             staged_wait_for_barrier_cmd_id = None
                             staged_requires_holding = None
                             if req_hold is True and not state.is_holding_object:
-                                # Speculative post-grasp lift cancelled because grasp did not engage.
                                 self._record(
                                     "scheduler",
                                     "speculative_discarded",
@@ -875,9 +1203,13 @@ class AsyncScheduler:
                 # ----------------------------------------------------------
                 # F. Trigger next concurrent inference (Idle / Lookahead / Heartbeat)
                 # ----------------------------------------------------------
+                barrier_pending = (
+                    self._barrier_gate is not None and self._barrier_gate.pending_count > 0
+                )
                 if (
                     inference_task is None
                     and staged_cmd is None
+                    and not barrier_pending
                     and not done_pending
                     and time.monotonic() >= wait_until_t
                 ):
@@ -886,6 +1218,9 @@ class AsyncScheduler:
                             break
                     else:
                         state = self.hal.get_state()
+                        if self._is_estop_active(state):
+                            _halt_on_estop("estop_latched")
+                            break
                         cur_epoch = self.flush_guard.epoch_id
                         raw_inflight = state.in_flight_cmd
                         inflight = (
@@ -915,7 +1250,7 @@ class AsyncScheduler:
                 # G. Event-driven wait (wakes immediately on flush OR inference completion)
                 # ----------------------------------------------------------
                 self._interrupt_event.clear()
-                if self.flush_guard.epoch_id != last_seen_epoch:
+                if self.flush_guard.epoch_id != last_seen_epoch or self._is_estop_active():
                     continue
                 if inference_task is not None and inference_task.done():
                     continue
@@ -938,16 +1273,22 @@ class AsyncScheduler:
                         except asyncio.CancelledError:
                             pass
         finally:
-            # Cleanly abort any in-flight inference task so zero tasks leak after episode end.
             if inference_task is not None and not inference_task.done():
                 await self.inference_client.abort_all(reason="episode_end")
                 try:
                     await asyncio.wait_for(inference_task, timeout=0.2)
                 except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
                     inference_task.cancel()
+                    self._track_bg_task(inference_task)  # type: ignore[arg-type]
 
-            # Settle any final active command (e.g., `release` still finishing finger settle when
-            # `check_goal()` flips True) so zero pending ghosts remain in ContextManager or timeline.
+            if self._barrier_gate is not None:
+                self._barrier_gate.clear(reason="episode_end")
+
+            if pending_blending_out_cmd is not None:
+                _settle_pending_blending_out()
+
+            # Settle any final active command (e.g., `release` finishing when `check_goal()` flips True)
+            # so zero pending ghosts remain in ContextManager or timeline.
             if (
                 active_cmd is not None
                 and active_cmd.cmd_id not in settled_cmd_ids
@@ -958,16 +1299,25 @@ class AsyncScheduler:
                 final_res = CommandResult(
                     cmd_id=active_cmd.cmd_id,
                     epoch_id=active_cmd.epoch_id,
-                    status="completed",
-                    message="settled_on_episode_end",
+                    status="aborted" if (estop_halted or inference_failed) else "completed",
+                    message="episode_halted" if (estop_halted or inference_failed) else "settled_on_episode_end",
                     actual_eef_pose=list(final_st.eef_pose),
                     duration_ms=dur_ms,
                     monotonic_ns=now_ns(),
                 )
                 settled_cmd_ids.add(active_cmd.cmd_id)
-                self.context_manager.record_command_settled(final_res)
+                if final_res.status != "aborted":
+                    self.context_manager.record_command_settled(final_res)
                 self._record("execution", "settled", active_cmd.epoch_id, final_res.to_dict())
                 active_cmd = None
+
+            self._set_active_cmd(None)
+
+            # Reap any background abort/cleanup tasks cleanly before returning.
+            if self._bg_tasks:
+                pending_bg = [t for t in list(self._bg_tasks) if not t.done()]
+                if pending_bg:
+                    await asyncio.gather(*pending_bg, return_exceptions=True)
 
         return self._finalize_eval_result(
             task_spec=task_spec,
@@ -979,6 +1329,8 @@ class AsyncScheduler:
             steps=steps,
             done_signaled=done_signaled,
             result_mode="async_m2",
+            estop_halted=estop_halted,
+            inference_failed=inference_failed,
         )
 
     # ------------------------------------------------------------------
@@ -990,10 +1342,12 @@ class AsyncScheduler:
         self._loop = asyncio.get_running_loop()
         self._interrupt_event = asyncio.Event()
         self._stop_requested = False
-        self._flush_count = 0
-        self._aborted_inferences = 0
-        self._last_flush_event = None
-        self._pending_trigger = None
+        with self._state_lock:
+            self._flush_count = 0
+            self._aborted_inferences = 0
+            self._last_flush_event = None
+            self._pending_trigger = None
+            self._active_cmd = None
 
         self.context_manager.reset(task_spec.instruction, self.config.primitives_doc)
 
@@ -1008,6 +1362,9 @@ class AsyncScheduler:
         last_motion_end_ns: Optional[int] = None
         trigger_reason: TriggerReason = "initial"
         done_signaled = False
+        estop_halted = False
+        inference_failed = False
+        consecutive_infer_errors = 0
         steps = 0
 
         self._record(
@@ -1021,194 +1378,301 @@ class AsyncScheduler:
             },
         )
 
-        while not self._stop_requested and steps < self.config.max_steps:
-            if time.monotonic() >= episode_deadline:
-                self._record(
-                    "scheduler",
-                    "episode_timeout",
-                    self.flush_guard.epoch_id,
-                    {"elapsed_s": round(time.monotonic() - episode_start_t, 3)},
-                )
-                break
-
-            goal_ok, _ = self.hal.check_goal()
-            if goal_ok:
-                break
-
-            steps += 1
-            if self._pending_trigger is not None:
-                trigger_reason = self._pending_trigger
-                self._pending_trigger = None
-            self._interrupt_event.clear()
-
-            # 1. Capture atomic time-aligned snapshot on current epoch.
-            epoch_id = self.flush_guard.epoch_id
-            snapshot = self.perception.get_snapshot(epoch_id=epoch_id)
-            self._record(
-                "snapshot",
-                "captured",
-                epoch_id,
-                {
-                    "trigger": trigger_reason,
-                    "max_skew_ms": snapshot.max_skew_ms,
-                    "num_objects": len(snapshot.scene_objects),
-                },
-            )
-
-            # 2. Build 3-section KV-cache-friendly messages & track prefix reuse.
-            messages = self.context_manager.build_messages(snapshot, trigger_reason=trigger_reason)
-            if isinstance(self.context_manager, ThreeSectionContextManager):
-                hit_rate = self.context_manager.estimate_prefix_cache_hit_rate(messages)
-                if steps > 1:
-                    prefix_hit_rates.append(hit_rate)
-
-            # 3. Preemptable async inference.
-            req_id = make_id("req")
-            self._record(
-                "inference",
-                "started",
-                epoch_id,
-                {"request_id": req_id, "trigger": trigger_reason},
-            )
-            resp = await self.inference_client.generate(
-                messages,
-                epoch_id=epoch_id,
-                request_id=req_id,
-                snapshot=snapshot,
-                task_instruction=task_spec.instruction,
-            )
-            self._record(
-                "inference",
-                "finished",
-                epoch_id,
-                {
-                    "request_id": req_id,
-                    "aborted": resp.aborted,
-                    "abort_reason": resp.abort_reason,
-                    "latency_ms": round(resp.latency_ms, 2),
-                    "ttft_ms": round(resp.ttft_ms, 2),
-                    "cached_tokens": resp.cached_tokens,
-                    "prompt_tokens": resp.prompt_tokens,
-                    "num_commands": len(resp.commands),
-                },
-            )
-
-            if resp.aborted:
-                self._aborted_inferences += 1
-                trigger_reason = "interrupt_flush"
-                continue
-
-            if not resp.commands:
-                await asyncio.sleep(self.config.poll_interval_ms / 1000.0)
-                trigger_reason = "recovery"
-                continue
-
-            # 4. Validate and execute emitted primitive(s).
-            for cmd in resp.commands:
-                if cmd.name == "done":
-                    done_signaled = True
+        try:
+            while not self._stop_requested and steps < self.config.max_steps:
+                if time.monotonic() >= episode_deadline:
                     self._record(
-                        "execution",
-                        "done_signaled",
-                        cmd.epoch_id,
-                        {"cmd_id": cmd.cmd_id, "args": cmd.args},
-                    )
-                    break
-
-                if cmd.name == "keep_going":
-                    self._record(
-                        "execution",
-                        "keep_going",
-                        cmd.epoch_id,
-                        {"cmd_id": cmd.cmd_id},
-                    )
-                    trigger_reason = "motion_complete"
-                    continue
-
-                if cmd.name == "wait":
-                    wait_s = float(
-                        cmd.args.get(
-                            "duration_s",
-                            float(cmd.args.get("duration_ms", 150.0)) / 1000.0,
-                        )
-                    )
-                    self._record(
-                        "execution",
-                        "wait",
-                        cmd.epoch_id,
-                        {"cmd_id": cmd.cmd_id, "duration_s": round(wait_s, 3)},
-                    )
-                    await self._interruptible_sleep(min(0.5, max(0.02, wait_s)))
-                    trigger_reason = "recovery"
-                    continue
-
-                state = self.hal.get_state()
-                ok, reason = self.flush_guard.validate_command(cmd, state)
-                if not ok:
-                    self._record(
-                        "execution",
-                        "rejected",
+                        "scheduler",
+                        "episode_timeout",
                         self.flush_guard.epoch_id,
-                        {
-                            "cmd_id": cmd.cmd_id,
-                            "cmd_epoch": cmd.epoch_id,
-                            "reason": reason,
-                        },
+                        {"elapsed_s": round(time.monotonic() - episode_start_t, 3)},
                     )
-                    trigger_reason = "interrupt_flush"
                     break
 
-                # Measure robot idle gap between previous motion settle and this dispatch.
-                dispatch_ns = now_ns()
-                if last_motion_end_ns is not None:
-                    gap_ms = max(0.0, (dispatch_ns - last_motion_end_ns) / 1e6)
-                    idle_gaps_ms.append(round(gap_ms, 2))
+                cur_state = self.hal.get_state()
+                if self._is_estop_active(cur_state):
+                    estop_halted = True
+                    with self._state_lock:
+                        last_evt = self._last_flush_event
+                    self._record(
+                        "scheduler",
+                        "episode_halted_estop",
+                        self.flush_guard.epoch_id,
+                        {"reason": last_evt.reason if last_evt is not None else "estop_latched"},
+                    )
+                    break
 
-                self.context_manager.record_command_dispatched(cmd)
-                dispatch_res = self.hal.send_motion(cmd)
-                total_commands += 1
-                if dispatch_res.status == "blended":
-                    blended_commands += 1
+                goal_ok, _ = self.hal.check_goal()
+                if goal_ok:
+                    break
 
+                steps += 1
+                with self._state_lock:
+                    if self._pending_trigger is not None:
+                        trigger_reason = self._pending_trigger
+                        self._pending_trigger = None
+                self._interrupt_event.clear()
+
+                # 1. Capture atomic time-aligned snapshot on current epoch.
+                epoch_id = self.flush_guard.epoch_id
+                snapshot = self.perception.get_snapshot(epoch_id=epoch_id)
                 self._record(
-                    "execution",
-                    "dispatched",
-                    cmd.epoch_id,
+                    "snapshot",
+                    "captured",
+                    epoch_id,
                     {
-                        "cmd_id": cmd.cmd_id,
-                        "name": cmd.name,
-                        "tier": cmd.tier,
-                        "status": dispatch_res.status,
+                        "trigger": trigger_reason,
+                        "max_skew_ms": snapshot.max_skew_ms,
+                        "num_objects": len(snapshot.scene_objects),
                     },
                 )
 
-                # Milestone 1 baseline: wait asynchronously for motion settle.
-                settle_res, was_flushed = await self._wait_for_motion_settle(
-                    cmd=cmd,
-                    dispatch_result=dispatch_res,
-                    timeout_s=min(
-                        self.config.motion_timeout_s,
-                        max(0.5, episode_deadline - time.monotonic()),
-                    ),
+                # 2. Build 3-section KV-cache-friendly messages & track prefix reuse.
+                messages = self.context_manager.build_messages(snapshot, trigger_reason=trigger_reason)
+                if isinstance(self.context_manager, ThreeSectionContextManager):
+                    hit_rate = self.context_manager.estimate_prefix_cache_hit_rate(messages)
+                    if steps > 1:
+                        prefix_hit_rates.append(hit_rate)
+
+                # 3. Preemptable async inference (with safe non-cancel exception handling).
+                req_id = make_id("req")
+                self._record(
+                    "inference",
+                    "started",
+                    epoch_id,
+                    {"request_id": req_id, "trigger": trigger_reason},
+                )
+                try:
+                    resp = await self.inference_client.generate(
+                        messages,
+                        epoch_id=epoch_id,
+                        request_id=req_id,
+                        snapshot=snapshot,
+                        task_instruction=task_spec.instruction,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    consecutive_infer_errors += 1
+                    self._record(
+                        "inference",
+                        "error",
+                        epoch_id,
+                        {
+                            "request_id": req_id,
+                            "error_type": type(exc).__name__,
+                            "error": str(exc)[:240],
+                            "consecutive": consecutive_infer_errors,
+                        },
+                    )
+                    if consecutive_infer_errors >= self.config.max_consecutive_inference_errors:
+                        inference_failed = True
+                        err_reason = f"inference_error:{type(exc).__name__}"
+                        self.flush_guard.trigger_flush(
+                            "L1_SOFT_HOLD",
+                            err_reason,
+                            self.hal.get_state(),
+                        )
+                        self._ensure_soft_hold(err_reason)
+                        break
+                    await self._interruptible_sleep(self.config.inference_error_backoff_s)
+                    trigger_reason = "recovery"
+                    continue
+
+                consecutive_infer_errors = 0
+                self._record(
+                    "inference",
+                    "finished",
+                    epoch_id,
+                    {
+                        "request_id": req_id,
+                        "aborted": resp.aborted,
+                        "abort_reason": resp.abort_reason,
+                        "latency_ms": round(resp.latency_ms, 2),
+                        "ttft_ms": round(resp.ttft_ms, 2),
+                        "cached_tokens": resp.cached_tokens,
+                        "prompt_tokens": resp.prompt_tokens,
+                        "num_commands": len(resp.commands),
+                    },
                 )
 
-                if was_flushed or settle_res.status == "aborted":
-                    trigger_reason = "interrupt_flush"
-                    last_motion_end_ns = now_ns()
+                if self._is_estop_active():
+                    estop_halted = True
+                    with self._state_lock:
+                        last_evt = self._last_flush_event
+                    self._record(
+                        "scheduler",
+                        "episode_halted_estop",
+                        self.flush_guard.epoch_id,
+                        {"reason": last_evt.reason if last_evt is not None else "estop_latched"},
+                    )
                     break
 
-                self.context_manager.record_command_settled(settle_res)
-                last_motion_end_ns = now_ns()
-                trigger_reason = "motion_complete"
-                self._record(
-                    "execution",
-                    "settled",
-                    cmd.epoch_id,
-                    settle_res.to_dict(),
-                )
+                if resp.aborted:
+                    self._aborted_inferences += 1
+                    with self._state_lock:
+                        trigger_reason = self._pending_trigger or "interrupt_flush"
+                        self._pending_trigger = None
+                    continue
 
-            if done_signaled:
-                break
+                if not resp.commands:
+                    await asyncio.sleep(self.config.poll_interval_ms / 1000.0)
+                    trigger_reason = "recovery"
+                    continue
+
+                # 4. Validate and execute emitted primitive(s).
+                for cmd in resp.commands:
+                    if self._is_estop_active():
+                        estop_halted = True
+                        with self._state_lock:
+                            last_evt = self._last_flush_event
+                        self._record(
+                            "scheduler",
+                            "episode_halted_estop",
+                            self.flush_guard.epoch_id,
+                            {"reason": last_evt.reason if last_evt is not None else "estop_latched"},
+                        )
+                        break
+
+                    if cmd.name == "done":
+                        done_signaled = True
+                        self._record(
+                            "execution",
+                            "done_signaled",
+                            cmd.epoch_id,
+                            {"cmd_id": cmd.cmd_id, "args": cmd.args},
+                        )
+                        break
+
+                    if cmd.name == "keep_going":
+                        self._record(
+                            "execution",
+                            "keep_going",
+                            cmd.epoch_id,
+                            {"cmd_id": cmd.cmd_id},
+                        )
+                        trigger_reason = "motion_complete"
+                        continue
+
+                    if cmd.name == "wait":
+                        wait_s = float(
+                            cmd.args.get(
+                                "duration_s",
+                                float(cmd.args.get("duration_ms", 150.0)) / 1000.0,
+                            )
+                        )
+                        self._record(
+                            "execution",
+                            "wait",
+                            cmd.epoch_id,
+                            {"cmd_id": cmd.cmd_id, "duration_s": round(wait_s, 3)},
+                        )
+                        await self._interruptible_sleep(min(0.5, max(0.02, wait_s)))
+                        trigger_reason = "recovery"
+                        continue
+
+                    state = self.hal.get_state()
+                    ok, reason = self.flush_guard.validate_command(cmd, state)
+                    if not ok:
+                        self._record(
+                            "execution",
+                            "rejected",
+                            self.flush_guard.epoch_id,
+                            {
+                                "cmd_id": cmd.cmd_id,
+                                "cmd_epoch": cmd.epoch_id,
+                                "reason": reason,
+                            },
+                        )
+                        trigger_reason = "interrupt_flush"
+                        break
+
+                    # Measure robot idle gap between previous motion settle and this dispatch.
+                    dispatch_ns = now_ns()
+                    started_holding = (
+                        cmd.name in _TRANSPORT_PRIMITIVES and bool(state.is_holding_object)
+                    )
+                    self.context_manager.record_command_dispatched(cmd)
+                    self._set_active_cmd(cmd)
+                    dispatch_res = self.hal.send_motion(cmd)
+                    eff_dispatch_ns = (
+                        dispatch_res.monotonic_ns
+                        if (dispatch_res.monotonic_ns > 0 and (last_motion_end_ns is None or dispatch_res.monotonic_ns >= last_motion_end_ns))
+                        else dispatch_ns
+                    )
+                    if last_motion_end_ns is not None:
+                        gap_ms = max(0.0, (eff_dispatch_ns - last_motion_end_ns) / 1e6)
+                        idle_gaps_ms.append(round(gap_ms, 2))
+                    total_commands += 1
+                    if dispatch_res.status == "blended":
+                        blended_commands += 1
+
+                    self._record(
+                        "execution",
+                        "dispatched",
+                        cmd.epoch_id,
+                        {
+                            "cmd_id": cmd.cmd_id,
+                            "name": cmd.name,
+                            "tier": cmd.tier,
+                            "status": dispatch_res.status,
+                        },
+                    )
+
+                    # Milestone 1 baseline: wait asynchronously for motion settle.
+                    settle_res, was_flushed = await self._wait_for_motion_settle(
+                        cmd=cmd,
+                        dispatch_result=dispatch_res,
+                        timeout_s=min(
+                            self.config.motion_timeout_s,
+                            max(0.5, episode_deadline - time.monotonic()),
+                        ),
+                        started_holding=started_holding,
+                    )
+                    self._set_active_cmd(None)
+
+                    if self._is_estop_active():
+                        estop_halted = True
+                        with self._state_lock:
+                            last_evt = self._last_flush_event
+                        self._record(
+                            "scheduler",
+                            "episode_halted_estop",
+                            self.flush_guard.epoch_id,
+                            {"reason": last_evt.reason if last_evt is not None else "estop_latched"},
+                        )
+                        break
+
+                    if was_flushed or settle_res.status == "aborted":
+                        with self._state_lock:
+                            trigger_reason = self._pending_trigger or "interrupt_flush"
+                            self._pending_trigger = None
+                        last_motion_end_ns = (
+                            settle_res.monotonic_ns if settle_res.monotonic_ns > 0 else now_ns()
+                        )
+                        self._record("execution", "settled", cmd.epoch_id, settle_res.to_dict())
+                        break
+
+                    self.context_manager.record_command_settled(settle_res)
+                    last_motion_end_ns = (
+                        settle_res.monotonic_ns if settle_res.monotonic_ns > 0 else now_ns()
+                    )
+                    trigger_reason = "motion_complete"
+                    self._record(
+                        "execution",
+                        "settled",
+                        cmd.epoch_id,
+                        settle_res.to_dict(),
+                    )
+
+                if done_signaled or estop_halted:
+                    break
+        finally:
+            self._set_active_cmd(None)
+            if self._bg_tasks:
+                pending_bg = [t for t in list(self._bg_tasks) if not t.done()]
+                if pending_bg:
+                    await asyncio.gather(*pending_bg, return_exceptions=True)
 
         return self._finalize_eval_result(
             task_spec=task_spec,
@@ -1220,6 +1684,8 @@ class AsyncScheduler:
             steps=steps,
             done_signaled=done_signaled,
             result_mode="async_m1",
+            estop_halted=estop_halted,
+            inference_failed=inference_failed,
         )
 
     def _finalize_eval_result(
@@ -1233,7 +1699,9 @@ class AsyncScheduler:
         blended_commands: int,
         steps: int,
         done_signaled: bool,
-        result_mode: Literal["sync", "async_m1", "async_m2"],
+        result_mode: Literal["sync", "sync_fair", "async_m1", "async_m2"],
+        estop_halted: bool = False,
+        inference_failed: bool = False,
     ) -> TaskEvalResult:
         wall_time_s = round(time.monotonic() - episode_start_t, 4)
         goal_ok, goal_details = self.hal.check_goal()
@@ -1248,23 +1716,27 @@ class AsyncScheduler:
                 else 0.0
             )
         )
+        with self._state_lock:
+            flush_count = self._flush_count
 
         eval_result = TaskEvalResult(
             task_id=task_spec.task_id,
             mode=result_mode,
-            success=bool(goal_ok),
+            success=bool(goal_ok) and not estop_halted,
             wall_time_s=wall_time_s,
             mean_idle_gap_ms=mean_gap,
             max_idle_gap_ms=max_gap,
             idle_gaps_ms=idle_gaps_ms,
             total_commands=total_commands,
             blended_commands=blended_commands,
-            flush_count=self._flush_count,
+            flush_count=flush_count,
             aborted_inferences=self._aborted_inferences,
             prefix_cache_hit_rate=mean_hit_rate,
             details={
                 "steps": steps,
                 "done_signaled": done_signaled,
+                "estop_latched": bool(estop_halted),
+                "inference_failed": bool(inference_failed),
                 "goal_details": goal_details,
                 "ema_infer_ms": self.inference_client.get_ema_latency_ms(),
             },
@@ -1282,6 +1754,8 @@ class AsyncScheduler:
                 "flush_count": eval_result.flush_count,
                 "aborted_inferences": eval_result.aborted_inferences,
                 "prefix_cache_hit_rate": eval_result.prefix_cache_hit_rate,
+                "estop_latched": bool(estop_halted),
+                "inference_failed": bool(inference_failed),
             },
         )
         return eval_result
@@ -1292,6 +1766,7 @@ class AsyncScheduler:
         cmd: ActionCommand,
         dispatch_result: CommandResult,
         timeout_s: float,
+        started_holding: bool = False,
     ) -> tuple[CommandResult, bool]:
         """Wait asynchronously until motion finishes or is aborted by a flush."""
         if dispatch_result.status in (
@@ -1310,6 +1785,19 @@ class AsyncScheduler:
         while True:
             state = self.hal.get_state()
             elapsed_ms = (time.monotonic() - start_t) * 1000.0
+
+            if self._is_estop_active(state):
+                return (
+                    CommandResult(
+                        cmd_id=cmd.cmd_id,
+                        epoch_id=cmd.epoch_id,
+                        status="aborted",
+                        message="estop_latched_during_motion",
+                        actual_eef_pose=list(state.eef_pose),
+                        duration_ms=elapsed_ms,
+                    ),
+                    True,
+                )
 
             if self.flush_guard.epoch_id != cmd.epoch_id:
                 return (
@@ -1339,6 +1827,32 @@ class AsyncScheduler:
                 )
 
             inflight = state.in_flight_cmd
+            if (
+                started_holding
+                and cmd.name not in ("release", "place_on")
+                and inflight is not None
+                and inflight.cmd_id == cmd.cmd_id
+                and not state.is_holding_object
+            ):
+                self.flush_guard.trigger_flush(
+                    "L1_SOFT_HOLD",
+                    "object_dropped_mid_transport",
+                    state,
+                    aborted_cmd_ids=[cmd.cmd_id],
+                )
+                self._ensure_soft_hold("object_dropped_mid_transport")
+                return (
+                    CommandResult(
+                        cmd_id=cmd.cmd_id,
+                        epoch_id=cmd.epoch_id,
+                        status="aborted",
+                        message="object_dropped_mid_transport",
+                        actual_eef_pose=list(state.eef_pose),
+                        duration_ms=elapsed_ms,
+                    ),
+                    True,
+                )
+
             if inflight is None or inflight.cmd_id != cmd.cmd_id:
                 res = await asyncio.to_thread(self.hal.wait_for_cmd, cmd.cmd_id, 0.2)
                 if res.duration_ms <= 0.0:
@@ -1349,7 +1863,7 @@ class AsyncScheduler:
                         message=res.message,
                         actual_eef_pose=res.actual_eef_pose or list(state.eef_pose),
                         duration_ms=elapsed_ms,
-                        monotonic_ns=res.monotonic_ns,
+                        monotonic_ns=res.monotonic_ns if res.monotonic_ns > 0 else now_ns(),
                     )
                 return res, (res.status == "aborted" or self.flush_guard.epoch_id != cmd.epoch_id)
 

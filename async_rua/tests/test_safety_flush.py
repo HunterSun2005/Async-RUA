@@ -16,8 +16,10 @@ from async_rua.contracts import (
     FlushEvent,
     InFlightStatus,
     RecordEvent,
+    RobotHAL,
     RobotState,
     SceneObject,
+    TIER2_BARRIER_MAX_SPEED_MPS,
     make_id,
     now_ns,
 )
@@ -26,6 +28,7 @@ from async_rua.flush_guard import (
     BarrierGate,
     BarrierQueue,
     EpochFlushGuard,
+    GuardedRobotHAL,
 )
 from async_rua.recorder import (
     CORE_STREAMS,
@@ -100,11 +103,15 @@ class _ManualClock:
 
 def test_protocol_conformance(tmp_path: Path) -> None:
     guard = EpochFlushGuard()
+    guarded_hal = GuardedRobotHAL(MockRobotHAL(), guard)
     recorder = TimelineRecorder(tmp_path / "conformance.jsonl")
     try:
         assert isinstance(guard, FlushController)
+        assert isinstance(guarded_hal, RobotHAL)
         assert isinstance(recorder, EventRecorder)
         assert guard.epoch_id == 1
+        assert TIER2_BARRIER_MAX_SPEED_MPS == pytest.approx(0.03)
+        assert guard._barrier_max_speed_mps == pytest.approx(TIER2_BARRIER_MAX_SPEED_MPS)
         assert BarrierQueue is BarrierGate
     finally:
         recorder.close()
@@ -1017,21 +1024,21 @@ def test_replayer_four_timelines_overlap_metrics_and_blended_idle_gaps(
         rec.record("inference", "started", 1, {"request_id": "req_1", "trigger": "lookahead"}, monotonic_ns=t0 + 220 * ms)
         rec.record("inference", "finished", 1, {"request_id": "req_1", "aborted": False, "latency_ms": 220.0}, monotonic_ns=t0 + 440 * ms)
 
-        # cmd_1 settles as blended at 500 ms, cmd_2 dispatches as blended at 503 ms (+3 ms thread jitter -> MUST be 0.0 ms gap!).
+        # cmd_2 dispatches as a genuine overlapping blend at 498 ms while cmd_1 finishes at 500 ms -> 0.0 ms gap!
+        rec.record("execution", "dispatched", 1, {"cmd_id": "cmd_2", "name": "approach", "tier": "T1_BLENDABLE", "status": "blended"}, monotonic_ns=t0 + 498 * ms)
         rec.record("execution", "settled", 1, {"cmd_id": "cmd_1", "status": "blended", "duration_ms": 340.0}, monotonic_ns=t0 + 500 * ms)
-        rec.record("execution", "dispatched", 1, {"cmd_id": "cmd_2", "name": "approach", "tier": "T1_BLENDABLE", "status": "blended"}, monotonic_ns=t0 + 503 * ms)
 
         # Control-only keep_going event should be ignored by idle gap & span metrics.
         rec.record("execution", "keep_going", 1, {"cmd_id": "cmd_noop_1"}, monotonic_ns=t0 + 550 * ms)
 
-        # Lookahead inference req_2 runs [580..760 ms] -> OVERLAPS cmd_2 [503..800 ms] (180 ms)!
+        # Lookahead inference req_2 runs [580..760 ms] -> OVERLAPS cmd_2 [498..800 ms] (180 ms)!
         rec.record("inference", "started", 1, {"request_id": "req_2", "trigger": "lookahead"}, monotonic_ns=t0 + 580 * ms)
         rec.record("inference", "finished", 1, {"request_id": "req_2", "aborted": False, "latency_ms": 180.0}, monotonic_ns=t0 + 760 * ms)
 
-        # cmd_2 finishes at 800 ms, cmd_3 fires with explicit event_type="blended" at 802 ms -> 0.0 ms gap!
-        rec.record("execution", "settled", 1, {"cmd_id": "cmd_2", "status": "completed", "duration_ms": 297.0}, monotonic_ns=t0 + 800 * ms)
-        rec.record("execution", "blended", 1, {"cmd_id": "cmd_3", "name": "descend", "status": "blended"}, monotonic_ns=t0 + 802 * ms)
-        rec.record("execution", "settled", 1, {"cmd_id": "cmd_3", "status": "completed", "duration_ms": 198.0}, monotonic_ns=t0 + 1000 * ms)
+        # cmd_3 blends in at 799 ms while cmd_2 finishes at 800 ms -> genuine 0.0 ms gap!
+        rec.record("execution", "blended", 1, {"cmd_id": "cmd_3", "name": "descend", "status": "blended"}, monotonic_ns=t0 + 799 * ms)
+        rec.record("execution", "settled", 1, {"cmd_id": "cmd_2", "status": "completed", "duration_ms": 302.0}, monotonic_ns=t0 + 800 * ms)
+        rec.record("execution", "settled", 1, {"cmd_id": "cmd_3", "status": "completed", "duration_ms": 201.0}, monotonic_ns=t0 + 1000 * ms)
 
         # Flush event + 120 ms non-blended recovery gap before cmd_4.
         rec.record("flush", "flush_triggered", 2, {"old_epoch": 1, "new_epoch": 2, "level": "L1_SOFT_HOLD", "reason": "target_moved"}, monotonic_ns=t0 + 1050 * ms)
@@ -1094,4 +1101,288 @@ def test_replayer_four_timelines_overlap_metrics_and_blended_idle_gaps(
     assert sync_report["inference_overlapped_with_execution_count"] == 0
     assert sync_report["total_overlap_ms"] == 0.0
     assert sync_report["idle_gaps_ms"] == [210.0]
+
+
+# ======================================================================
+# Phase v1.1: Non-Downgradable L3 Race, TOCTOU GuardedHAL, Honest Gaps, Bounded RAM
+# ======================================================================
+
+
+def test_racing_l2_cannot_overwrite_l3_estop() -> None:
+    import time
+
+    # --- Scenario A: L2 enters Phase 1 first, pauses before Phase 2b HAL call while L3 wins ---
+    class _EpochAwareSpyHAL(_SpyRobotHAL):
+        def __init__(self) -> None:
+            super().__init__()
+            self.call_order: list[tuple[str, int | None]] = []
+            self.bumped_epochs: list[int] = []
+            self.retract_delay_s: float = 0.0
+            self.retract_entered = threading.Event()
+            self.allow_retract_finish = threading.Event()
+            self.allow_retract_finish.set()
+
+        def bump_min_epoch(self, new_epoch: int) -> None:
+            self.bumped_epochs.append(new_epoch)
+
+        def compliant_retract(
+            self,
+            distance_m: float = 0.05,
+            reason: str = "",
+            *,
+            new_epoch: int | None = None,
+        ) -> RobotState:
+            self.retract_entered.set()
+            if self.retract_delay_s > 0:
+                time.sleep(self.retract_delay_s)
+            self.allow_retract_finish.wait(timeout=2.0)
+            self.call_order.append(("compliant_retract", new_epoch))
+            return super().compliant_retract(distance_m=distance_m, reason=reason)
+
+        def hard_estop(
+            self, reason: str = "", *, new_epoch: int | None = None
+        ) -> RobotState:
+            self.call_order.append(("hard_estop", new_epoch))
+            return super().hard_estop(reason=reason)
+
+    # Gate hook deterministically pauses L2 in Phase 2a right before Phase 2b HAL execution.
+    l2_paused_before_hal = threading.Event()
+    release_l2 = threading.Event()
+
+    class _PausingBarrierGate(BarrierGate):
+        def purge_stale(self, min_epoch: int, reason: str = "flush") -> list[str]:
+            if "L2_COMPLIANT_ABORT" in reason:
+                l2_paused_before_hal.set()
+                release_l2.wait(timeout=2.0)
+            return super().purge_stale(min_epoch, reason=reason)
+
+    hal_a = _EpochAwareSpyHAL()
+    guard_a = EpochFlushGuard(hal=hal_a, initial_epoch=1)
+    _PausingBarrierGate(guard_a)
+
+    l2_state = _make_state(wrench_6d=[0.0, 0.0, 11.0, 0.0, 0.0, 0.0], motion_mode="moving")
+    l3_state = _make_state(wrench_6d=[0.0, 0.0, 30.0, 0.0, 0.0, 0.0], motion_mode="moving")
+    l2_result: list[FlushEvent] = []
+    l3_result: list[FlushEvent] = []
+
+    t_l2 = threading.Thread(
+        target=lambda: l2_result.append(
+            guard_a.trigger_flush("L2_COMPLIANT_ABORT", "slow_l2_contact", l2_state)
+        )
+    )
+    t_l2.start()
+    assert l2_paused_before_hal.wait(timeout=2.0)
+
+    # Now L3 escalates immediately while L2 is stalled before HAL execution.
+    t_l3 = threading.Thread(
+        target=lambda: l3_result.append(
+            guard_a.trigger_flush("L3_HARD_ESTOP", "immediate_l3_overload", l3_state)
+        )
+    )
+    t_l3.start()
+    t_l3.join(timeout=2.0)
+    assert len(l3_result) == 1
+    assert guard_a.estop_latched is True
+    assert hal_a.motion_mode == "estop"
+
+    # Unblock the slow L2 thread: it MUST skip compliant_retract and NOT overwrite last_flush_event!
+    release_l2.set()
+    t_l2.join(timeout=2.0)
+    assert len(l2_result) == 1
+    assert guard_a.estop_latched is True
+    assert hal_a.motion_mode == "estop"
+    assert len(hal_a.retract_calls) == 0
+    assert len(hal_a.estop_calls) == 1
+    assert hal_a.call_order == [("hard_estop", 3)]
+    assert guard_a.last_flush_event is not None
+    assert guard_a.last_flush_event.level == "L3_HARD_ESTOP"
+    assert guard_a.last_flush_event.new_epoch == 3
+    assert 2 in hal_a.bumped_epochs and 3 in hal_a.bumped_epochs
+
+    # --- Scenario B: L2 is already executing inside a slow HAL retract when L3 escalates ---
+    hal_b = _EpochAwareSpyHAL()
+    hal_b.allow_retract_finish.clear()
+    guard_b = EpochFlushGuard(hal=hal_b, initial_epoch=1)
+
+    t_l2_b = threading.Thread(
+        target=lambda: guard_b.trigger_flush("L2_COMPLIANT_ABORT", "in_hal_l2", l2_state)
+    )
+    t_l2_b.start()
+    assert hal_b.retract_entered.wait(timeout=2.0)
+
+    t_l3_b = threading.Thread(
+        target=lambda: guard_b.trigger_flush("L3_HARD_ESTOP", "escalated_l3", l3_state)
+    )
+    t_l3_b.start()
+
+    # Wait briefly for L3 Phase 1 to latch estop before letting slow retract finish.
+    deadline = time.monotonic() + 2.0
+    while not guard_b.estop_latched and time.monotonic() < deadline:
+        time.sleep(0.002)
+    assert guard_b.estop_latched is True
+    assert 3 in hal_b.bumped_epochs
+
+    hal_b.allow_retract_finish.set()
+    t_l2_b.join(timeout=2.0)
+    t_l3_b.join(timeout=2.0)
+
+    # hard_estop MUST run strictly AFTER compliant_retract; final mode and last_flush_event are L3!
+    assert [name for name, _ in hal_b.call_order] == ["compliant_retract", "hard_estop"]
+    assert hal_b.motion_mode == "estop"
+    assert guard_b.estop_latched is True
+    assert guard_b.last_flush_event is not None
+    assert guard_b.last_flush_event.level == "L3_HARD_ESTOP"
+    assert guard_b.last_flush_event.new_epoch == 3
+
+
+def test_toctou_guarded_hal_zero_stale_dispatches() -> None:
+    raw_hal = MockRobotHAL()
+    guard = EpochFlushGuard(initial_epoch=1)
+    guarded_hal = GuardedRobotHAL(raw_hal, guard)
+    guard.attach_hal(guarded_hal)
+
+    iterations = 200
+    state = _make_state(motion_mode="moving")
+    start_barrier = threading.Barrier(3)
+    stop_flag = threading.Event()
+
+    stale_accepted: list[tuple[int, int, str]] = []
+    accepted_count = 0
+    rejected_count = 0
+    stats_lock = threading.Lock()
+
+    def _flusher() -> None:
+        start_barrier.wait()
+        for i in range(iterations):
+            guard.trigger_flush("L1_SOFT_HOLD", f"race_flush_{i}", state)
+        stop_flag.set()
+
+    def _dispatcher(worker_id: int) -> None:
+        nonlocal accepted_count, rejected_count
+        start_barrier.wait()
+        seq = 0
+        while not stop_flag.is_set() or seq < iterations:
+            # Sample epoch before dispatch (creating a classic TOCTOU window) and also
+            # deliberately send explicitly stale epoch-1 commands every 4th iteration.
+            sampled_epoch = guard.epoch_id
+            cmd_epoch = 1 if (seq % 4 == 0 and sampled_epoch > 1) else sampled_epoch
+            cmd = ActionCommand(
+                cmd_id=f"cmd_w{worker_id}_{seq}",
+                epoch_id=cmd_epoch,
+                tier="T1_BLENDABLE",
+                name="move_to",
+                args={"target_xyz": [0.40, 0.0, 0.25]},
+            )
+            # Capture epoch strictly before send_motion; if epoch was already > cmd_epoch,
+            # this command is provably stale and MUST NEVER be accepted.
+            pre_epoch = guard.epoch_id
+            res = guarded_hal.send_motion(cmd)
+            with stats_lock:
+                if res.status in ("accepted", "blended", "completed"):
+                    accepted_count += 1
+                    if cmd_epoch < pre_epoch:
+                        stale_accepted.append((cmd_epoch, pre_epoch, res.status))
+                else:
+                    rejected_count += 1
+            seq += 1
+            if seq >= iterations * 2 and stop_flag.is_set():
+                break
+
+    threads = [
+        threading.Thread(target=_flusher),
+        threading.Thread(target=_dispatcher, args=(1,)),
+        threading.Thread(target=_dispatcher, args=(2,)),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+        assert not t.is_alive()
+
+    assert guard.epoch_id == 1 + iterations
+    assert guarded_hal.min_epoch_id == guard.epoch_id
+    assert stale_accepted == [], f"Stale commands accepted during TOCTOU race: {stale_accepted}"
+    assert rejected_count > 0
+    assert guarded_hal.rejected_stale_count > 0
+
+    # Verify explicitly stale command after all flushes is rejected with rejected_stale_epoch.
+    stale_cmd = ActionCommand(
+        cmd_id="cmd_post_stale",
+        epoch_id=guard.epoch_id - 1,
+        tier="T1_BLENDABLE",
+        name="move_to",
+    )
+    res_stale = guarded_hal.send_motion(stale_cmd)
+    assert res_stale.status == "rejected_stale_epoch"
+
+    # Verify L3 e-stop causes GuardedRobotHAL to abort even current-epoch commands.
+    guard.trigger_flush("L3_HARD_ESTOP", "hard_stop_check", state)
+    fresh_during_estop = ActionCommand(
+        cmd_id="cmd_during_estop",
+        epoch_id=guard.epoch_id,
+        tier="T1_BLENDABLE",
+        name="move_to",
+    )
+    res_estop = guarded_hal.send_motion(fresh_during_estop)
+    assert res_estop.status == "aborted"
+    assert "estop" in res_estop.message
+
+
+def test_timeline_replayer_honest_gap_measurement_on_blends(tmp_path: Path) -> None:
+    jsonl_path = tmp_path / "honest_blends.jsonl"
+    t0 = 20_000_000_000
+    ms = 1_000_000
+
+    with TimelineRecorder(jsonl_path) as rec:
+        # cmd_1: [0..500 ms]
+        rec.record("execution", "dispatched", 1, {"cmd_id": "cmd_1", "status": "accepted"}, monotonic_ns=t0 + 0 * ms)
+        # cmd_2: genuinely overlaps cmd_1 [490..800 ms] -> real overlap yields 0.0 ms!
+        rec.record("execution", "dispatched", 1, {"cmd_id": "cmd_2", "status": "blended"}, monotonic_ns=t0 + 490 * ms)
+        rec.record("execution", "settled", 1, {"cmd_id": "cmd_1", "status": "blended", "duration_ms": 500.0}, monotonic_ns=t0 + 500 * ms)
+        rec.record("execution", "settled", 1, {"cmd_id": "cmd_2", "status": "completed", "duration_ms": 310.0}, monotonic_ns=t0 + 800 * ms)
+        # cmd_3: exact zero-gap timestamp handoff [800..1000 ms] -> 0.0 ms!
+        rec.record("execution", "blended", 1, {"cmd_id": "cmd_3", "status": "blended"}, monotonic_ns=t0 + 800 * ms)
+        rec.record("execution", "settled", 1, {"cmd_id": "cmd_3", "status": "completed", "duration_ms": 200.0}, monotonic_ns=t0 + 1000 * ms)
+        # cmd_4: FAKE "blended" tag (both event_type="blended" and status="blended")
+        #        after a REAL 50 ms idle gap [1050..1250 ms] -> MUST honestly report 50.0 ms!
+        rec.record("execution", "blended", 1, {"cmd_id": "cmd_4", "status": "blended"}, monotonic_ns=t0 + 1050 * ms)
+        rec.record("execution", "settled", 1, {"cmd_id": "cmd_4", "status": "completed", "duration_ms": 200.0}, monotonic_ns=t0 + 1250 * ms)
+
+    replayer = TimelineReplayer.from_jsonl(jsonl_path)
+    gaps = replayer.compute_idle_gaps_ms()
+    assert gaps == [0.0, 0.0, 50.0]
+
+
+def test_timeline_recorder_bounded_memory_streams_all_events_to_disk(
+    tmp_path: Path,
+) -> None:
+    jsonl_path = tmp_path / "bounded.jsonl"
+    mcap_path = tmp_path / "bounded.mcap.json"
+    t0 = 30_000_000_000
+    ms = 1_000_000
+
+    with TimelineRecorder(
+        jsonl_path,
+        max_memory_events=20,
+        flush_every=10,
+        mcap_export_path=mcap_path,
+    ) as rec:
+        for i in range(75):
+            rec.record("perception", "tick", 1, {"seq": i}, monotonic_ns=t0 + i * ms)
+
+        assert rec.event_count == 75
+        assert rec.max_memory_events == 20
+        in_mem = rec.get_events()
+        assert len(in_mem) == 20
+        # Bounded deque keeps the 20 most recent events (seq 55..74).
+        assert [e.payload["seq"] for e in in_mem] == list(range(55, 75))
+
+    # Full disk JSONL and MCAP envelope contain ALL 75 events without loss!
+    jsonl_replayer = TimelineReplayer.from_jsonl(jsonl_path)
+    mcap_replayer = TimelineReplayer.from_mcap_json(mcap_path)
+    assert len(jsonl_replayer.events) == 75
+    assert len(mcap_replayer.events) == 75
+    assert [e.payload["seq"] for e in jsonl_replayer.events] == list(range(75))
+    assert [e.payload["seq"] for e in mcap_replayer.events] == list(range(75))
+
 

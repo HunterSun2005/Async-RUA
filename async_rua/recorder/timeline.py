@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections import deque
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence, TextIO, Union
@@ -267,10 +268,13 @@ class TimelineRecorder:
         metadata: Optional[dict[str, Any]] = None,
         flush_every: int = 32,
         keep_in_memory: bool = True,
+        max_memory_events: Optional[int] = 100_000,
         mcap_export_path: Optional[Union[str, Path]] = None,
     ) -> None:
         if flush_every < 1:
             raise ValueError("flush_every must be >= 1")
+        if max_memory_events is not None and max_memory_events < 1:
+            raise ValueError("max_memory_events must be >= 1 or None")
 
         self._lock = threading.RLock()
         self._output_path: Optional[Path] = Path(output_path) if output_path is not None else None
@@ -281,8 +285,11 @@ class TimelineRecorder:
         self._metadata: dict[str, Any] = _sanitize_for_json(dict(metadata or {}))
         self._flush_every: int = int(flush_every)
         self._keep_in_memory: bool = bool(keep_in_memory)
+        self._max_memory_events: Optional[int] = (
+            int(max_memory_events) if max_memory_events is not None else None
+        )
 
-        self._events: list[RecordEvent] = []
+        self._events: deque[RecordEvent] = deque(maxlen=self._max_memory_events)
         self._buffer: list[str] = []
         self._event_count: int = 0
         self._last_auto_ns: int = 0
@@ -316,6 +323,10 @@ class TimelineRecorder:
     def event_count(self) -> int:
         with self._lock:
             return self._event_count
+
+    @property
+    def max_memory_events(self) -> Optional[int]:
+        return self._max_memory_events
 
     @property
     def closed(self) -> bool:
@@ -421,12 +432,13 @@ class TimelineRecorder:
         with self._lock:
             if not self._closed:
                 self._flush_locked()
-            if self._keep_in_memory:
+            memory_complete = self._keep_in_memory and len(self._events) == self._event_count
+            if memory_complete:
                 events = list(self._events)
             elif self._output_path is not None and self._output_path.exists():
                 events = TimelineReplayer.from_jsonl(self._output_path).raw_events
             else:
-                events = []
+                events = list(self._events)
             episode_id = self._episode_id
             metadata = dict(self._metadata)
             created_ns = self._created_ns
@@ -940,11 +952,12 @@ class TimelineReplayer:
         return spans
 
     def compute_idle_gaps_ms(self) -> list[float]:
-        """Compute inter-command execution idle gaps (ms) from `"execution"` stream events.
+        """Compute inter-command execution idle gaps (ms) strictly from monotonic_ns timestamps.
 
-        Supports paired start/end events per `cmd_id`, single summary events with `duration_ms`,
-        and blended/overlapping Tier 1 motion transitions (`status == "blended"` or
-        `event_type == "blended"`), which always yield `0.0` ms idle gap.
+        Supports paired start/end events per `cmd_id` and single summary events with `duration_ms`.
+        Genuine overlapping blends (`next_start_ns <= prev_end_ns`) naturally yield `0.0` ms,
+        while any real delay between consecutive commands is reported honestly regardless of
+        `"blended"` status tags.
         """
         spans = self._extract_execution_spans()
         if len(spans) < 2:
@@ -954,10 +967,7 @@ class TimelineReplayer:
         for idx in range(len(spans) - 1):
             prev_span = spans[idx]
             next_span = spans[idx + 1]
-            if next_span.started_by_blend or prev_span.ended_by_blend:
-                gap_ms = 0.0
-            else:
-                gap_ms = max(0.0, (next_span.start_ns - prev_span.end_ns) / 1e6)
+            gap_ms = max(0.0, (next_span.start_ns - prev_span.end_ns) / 1e6)
             gaps.append(round(gap_ms, 3))
         return gaps
 

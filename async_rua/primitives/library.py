@@ -11,7 +11,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from async_rua.contracts import ActionCommand, CommandTier, make_id
+from async_rua.contracts import ActionCommand, CommandTier, TIER2_BARRIER_MAX_SPEED_MPS, make_id
 
 # Conservative workspace safety bounds for validating target_xyz arguments (metres).
 SAFE_X_RANGE: tuple[float, float] = (0.15, 0.78)
@@ -589,7 +589,7 @@ def render_primitives_doc() -> str:
         "Safety tiers:",
         "- T0_READONLY: Safe to emit at any time; does not interrupt in-flight motion.",
         "- T1_BLENDABLE: Free-space motions that can smoothly velocity-blend into the next trajectory.",
-        "- T2_BARRIER: Contact/gripper operations requiring execution barrier (low EEF speed < 0.08 m/s or rest).",
+        f"- T2_BARRIER: Contact/gripper operations requiring execution barrier (low EEF speed <= {TIER2_BARRIER_MAX_SPEED_MPS:.2f} m/s or rest).",
         "",
         "## Available Primitives",
     ]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 
@@ -9,7 +10,7 @@ import cv2
 import numpy as np
 import pytest
 
-from async_rua.contracts import RGBDFrame, RobotHAL
+from async_rua.contracts import RGBDFrame, RobotHAL, TIER2_BARRIER_MAX_SPEED_MPS
 from async_rua.primitives import (
     PRIMITIVE_REGISTRY,
     infer_command_tier,
@@ -26,6 +27,7 @@ from async_rua.sim_wallclock import (
     get_benchmark_tasks,
     get_task_by_id,
 )
+from async_rua.sim_wallclock.mujoco_hal import _SmoothTrajectory
 
 
 def _backproject_red_centroid(frame: RGBDFrame) -> tuple[int, np.ndarray]:
@@ -127,6 +129,7 @@ def test_primitives_registry_validation_and_deterministic_doc() -> None:
     doc1 = render_primitives_doc()
     doc2 = render_primitives_doc()
     assert doc1 == doc2
+    assert f"{TIER2_BARRIER_MAX_SPEED_MPS:.2f} m/s" in doc1
     for name in expected:
         assert name in doc1
 
@@ -411,14 +414,15 @@ def test_flush_clears_queued_blend_no_ghost_execution() -> None:
 
 def test_tier2_barrier_rejection_compliant_insert_and_staged_post_grasp_lift() -> None:
     with MuJoCoWallClockHAL(task_id="pick_red_cube_to_blue_zone") as hal:
-        # 1. Hard Tier 2 barrier rejects grasp/release while EEF speed > 0.05 m/s
+        # 1. Hard Tier 2 barrier rejects grasp/release while EEF speed > TIER2_BARRIER_MAX_SPEED_MPS (0.03 m/s)
         move_cmd = make_command("move_to", 1, {"target_xyz": [0.58, 0.20, 0.16]})
         hal.send_motion(move_cmd)
         time.sleep(0.30)
-        assert hal.get_state().eef_speed_mps > 0.05
+        assert hal.get_state().eef_speed_mps > TIER2_BARRIER_MAX_SPEED_MPS
         rej = hal.send_motion(make_command("grasp", 1, {"width_m": 0.0}))
         assert rej.status == "rejected_barrier"
         hal.wait_for_cmd(move_cmd.cmd_id, timeout_s=5.0)
+        assert hal.get_state().eef_speed_mps <= TIER2_BARRIER_MAX_SPEED_MPS
 
         # 2. Compliant insert halts cleanly when contact force >= force_limit_n
         ins_cmd = make_command(
@@ -595,7 +599,8 @@ def test_safety_stops_soft_hold_compliant_retract_hard_estop() -> None:
         assert hal.wait_for_cmd(cmd2.cmd_id, timeout_s=1.0).status == "aborted"
 
         blocked = hal.send_motion(make_command("move_to", 2, {"target_xyz": [0.45, 0.0, 0.20]}))
-        assert blocked.status == "aborted"
+        assert blocked.status == "rejected_barrier"
+        assert blocked.message == "hal_in_estop"
         hal.clear_estop()
         assert hal.get_state().motion_mode == "idle"
 
@@ -627,3 +632,212 @@ def test_fault_injection_teleport_and_camera_occlusion() -> None:
         frames_rec = hal.get_rgbd_frames()
         assert float(frames_rec["agentview"].rgb.mean()) > 10.0
         assert float(frames_rec["agentview"].depth.max()) > 0.2
+
+
+# ------------------------------------------------------------------
+# 7. Phase v1.1: Atomic Epoch Gate, Non-Downgradable Estop, Yaw Fix,
+#    Mid-Air Object Drop, Memory Pruning & Fair-Sync Trapezoid Profile
+# ------------------------------------------------------------------
+def test_atomic_hal_min_epoch_rejects_stale_and_preserves_hold() -> None:
+    with MuJoCoWallClockHAL(task_id="pick_red_cube_to_blue_zone", enable_rendering=False) as hal:
+        assert hal.min_epoch_id == 1
+
+        # Move on epoch 1, then atomically L1 soft_hold + bump min_epoch to 5
+        cmd1 = make_command("move_to", 1, {"target_xyz": [0.56, 0.20, 0.16]})
+        assert hal.send_motion(cmd1).status == "accepted"
+        time.sleep(0.15)
+        st_hold = hal.soft_hold("target_moved", new_epoch=5)
+        assert st_hold.motion_mode == "soft_hold"
+        assert hal.min_epoch_id == 5
+
+        # Late/TOCTOU stale-epoch command (epoch 4 < 5) must be rejected WITHOUT clearing soft_hold!
+        stale = hal.send_motion(make_command("move_to", 4, {"target_xyz": [0.45, 0.0, 0.20]}))
+        assert stale.status == "rejected_stale_epoch"
+        assert stale.message == "hal_stale_epoch:4<5"
+        assert hal.get_state().motion_mode == "soft_hold"
+        assert hal.get_state().in_flight_cmd is None
+
+        # Even Tier 0 keep_going on stale epoch is rejected and preserves soft_hold
+        stale_t0 = hal.send_motion(make_command("keep_going", 3))
+        assert stale_t0.status == "rejected_stale_epoch"
+        assert hal.get_state().motion_mode == "soft_hold"
+
+        # Explicit bump_min_epoch is monotonic
+        assert hal.bump_min_epoch(3) == 5
+        assert hal.bump_min_epoch(6) == 6
+
+        # Current epoch (6) is accepted cleanly and clears soft_hold
+        fresh = make_command("move_to", 6, {"target_xyz": [0.42, 0.0, 0.22]})
+        r_fresh = hal.send_motion(fresh)
+        assert r_fresh.status == "accepted"
+        assert hal.wait_for_cmd(fresh.cmd_id, timeout_s=4.0).status == "completed"
+
+        # Reset restores min_epoch_id back to 1
+        hal.reset()
+        assert hal.min_epoch_id == 1
+
+        # Verify command history pruning bounds memory when > 512 commands complete
+        for i in range(530):
+            hal.send_motion(make_command("keep_going", 1))
+        assert len(hal._cmd_results) <= 512
+        assert len(hal._cmd_events) <= 512
+
+
+def test_l3_estop_cannot_be_downgraded_by_l1_or_l2() -> None:
+    with MuJoCoWallClockHAL(task_id="pick_red_cube_to_blue_zone", enable_rendering=False) as hal:
+        cmd = make_command("move_to", 1, {"target_xyz": [0.55, 0.18, 0.14]})
+        hal.send_motion(cmd)
+        time.sleep(0.20)
+
+        st_estop = hal.hard_estop("critical_collision", new_epoch=4)
+        assert st_estop.motion_mode == "estop"
+        assert hal.min_epoch_id == 4
+        locked_xyz = np.array(st_estop.eef_pose[:3])
+
+        # Attempting L1 soft_hold or L2 compliant_retract MUST NOT downgrade estop or move robot!
+        st_l1 = hal.soft_hold("stale_l1", new_epoch=5)
+        assert st_l1.motion_mode == "estop"
+        assert hal.min_epoch_id == 5
+
+        st_l2 = hal.compliant_retract(distance_m=0.06, reason="stale_l2", new_epoch=6)
+        assert st_l2.motion_mode == "estop"
+        assert hal.min_epoch_id == 6
+
+        time.sleep(0.25)
+        st_now = hal.get_state()
+        assert st_now.motion_mode == "estop"
+        assert np.linalg.norm(np.array(st_now.eef_pose[:3]) - locked_xyz) < 0.004
+
+        # Commands even on fresh epoch >= 6 are rejected while estop is active
+        rej = hal.send_motion(make_command("move_to", 6, {"target_xyz": [0.40, 0.0, 0.25]}))
+        assert rej.status == "rejected_barrier"
+        assert rej.message == "hal_in_estop"
+
+        # Only clear_estop() or reset() can leave estop
+        st_cleared = hal.clear_estop()
+        assert st_cleared.motion_mode == "idle"
+        ok_cmd = make_command("move_to", 6, {"target_xyz": [0.40, 0.0, 0.25]})
+        assert hal.send_motion(ok_cmd).status == "accepted"
+        assert hal.wait_for_cmd(ok_cmd.cmd_id, timeout_s=4.0).status == "completed"
+
+
+def test_yaw_dominated_trajectory_strictly_monotonic_no_jump() -> None:
+    p0 = np.array([0.45, 0.0, 0.20], dtype=np.float64)
+
+    # Case 1: Pure 90-degree yaw turn (zero XYZ displacement)
+    traj_pure = _SmoothTrajectory([p0, p0.copy()], yaw0=0.0, yaw1=math.pi / 2.0)
+    assert traj_pure.duration_s >= (math.pi / 2.0) / 1.5 - 1e-6
+    ts = np.linspace(0.0, traj_pure.duration_s, 300)
+    yaws = []
+    for t in ts:
+        s, ds = traj_pure._arc_s_and_ds(float(t))
+        pos, vel, yaw = traj_pure.evaluate(float(t))
+        assert s == pytest.approx(0.0, abs=1e-9)
+        assert ds == pytest.approx(0.0, abs=1e-9)
+        assert np.linalg.norm(pos - p0) < 1e-9
+        assert np.linalg.norm(vel) < 1e-9
+        yaws.append(yaw)
+    assert all(yaws[i] <= yaws[i + 1] + 1e-9 for i in range(len(yaws) - 1))
+    assert yaws[-1] == pytest.approx(math.pi / 2.0, abs=1e-6)
+
+    # Case 2: Tiny 1 cm XYZ move + 90-degree yaw turn (yaw-dominated duration > linear duration)
+    p1 = p0 + np.array([0.01, 0.0, 0.0], dtype=np.float64)
+    for std_trap in (False, True):
+        traj_mix = _SmoothTrajectory(
+            [p0, p1], yaw0=0.0, yaw1=math.pi / 2.0, standard_trapezoid=std_trap
+        )
+        assert traj_mix.duration_s > traj_mix.lin_duration_s
+        ts_m = np.linspace(0.0, traj_mix.duration_s, 400)
+        s_vals: list[float] = []
+        ds_vals: list[float] = []
+        for t in ts_m:
+            s, ds = traj_mix._arc_s_and_ds(float(t))
+            assert 0.0 <= s <= traj_mix.total_len + 1e-12
+            assert ds >= -1e-12
+            s_vals.append(s)
+            ds_vals.append(ds)
+        # Strictly monotonically non-decreasing with zero backward jump and continuous s(t)
+        for i in range(len(s_vals) - 1):
+            assert s_vals[i] <= s_vals[i + 1] + 1e-12, f"backward jump at idx {i}: {s_vals[i]} -> {s_vals[i + 1]}"
+            assert (s_vals[i + 1] - s_vals[i]) < 0.002, f"discontinuity at idx {i}"
+        assert s_vals[0] == pytest.approx(0.0, abs=1e-9)
+        assert s_vals[-1] == pytest.approx(0.01, abs=1e-9)
+        assert ds_vals[-1] == pytest.approx(0.0, abs=1e-9)
+
+    # Execute 1 cm + 90 deg yaw turn on live HAL and confirm smooth arrival
+    with MuJoCoWallClockHAL(task_id="pick_red_cube_to_blue_zone", enable_rendering=False) as hal:
+        p_init = np.array(hal.get_state().eef_pose[:3])
+        target = (p_init + np.array([0.01, 0.0, 0.0])).tolist()
+        cmd = make_command("move_to", 1, {"target_xyz": target, "yaw_rad": math.pi / 2.0})
+        res = hal.execute_sync(cmd, timeout_s=4.0)
+        assert res.status == "completed"
+        st = hal.get_state()
+        assert np.linalg.norm(np.array(st.eef_pose[:3]) - np.array(target)) < 0.008
+        assert abs(st.joint_pos[3] - math.pi / 2.0) < 0.08
+
+
+def test_inject_object_drop_releases_held_body_under_gravity() -> None:
+    with MuJoCoWallClockHAL(task_id="pick_red_cube_to_blue_zone", enable_rendering=False) as hal:
+        # Calling inject_object_drop when empty returns None safely
+        assert hal.inject_object_drop() is None
+
+        # Grasp red_cube and lift it into mid-air (z ~ 0.16 m)
+        for cmd in [
+            make_command("approach_object", 1, {"target_xyz": [0.44, -0.13, 0.024], "z_offset_m": 0.09}),
+            make_command("grasp", 1, {"target_xyz": [0.44, -0.13, 0.026], "object_label": "red_cube"}),
+            make_command("lift", 1, {"delta_z": 0.14}),
+        ]:
+            assert hal.execute_sync(cmd, timeout_s=6.0).status == "completed"
+
+        st_held = hal.get_state()
+        assert st_held.is_holding_object
+        grip_before = st_held.gripper_width
+        with hal._lock:
+            bid = hal._object_body_ids["red_cube"]
+            z_midair = float(hal._data.xpos[bid][2])
+        assert z_midair > 0.12
+
+        # Trigger mid-air object drop fault: weld disables while fingers stay closed
+        dropped = hal.inject_object_drop()
+        assert dropped == "red_cube"
+        st_drop = hal.get_state()
+        assert not st_drop.is_holding_object
+        assert st_drop.gripper_width <= grip_before + 0.005  # fingers remained closed
+
+        # Wait for real MuJoCo gravity to drop red_cube back onto the tabletop
+        time.sleep(0.50)
+        with hal._lock:
+            z_after = float(hal._data.xpos[bid][2])
+        assert 0.015 <= z_after <= 0.035, f"expected red_cube to fall onto table (z~0.024), got {z_after:.4f}"
+        assert hal.inject_object_drop() is None
+
+
+def test_standard_trapezoid_profile_completes_faster_than_lookahead_tail() -> None:
+    target = [0.56, 0.18, 0.16]  # ~29 cm from home
+    with MuJoCoWallClockHAL(
+        task_id="pick_red_cube_to_blue_zone",
+        enable_rendering=False,
+        use_standard_trapezoid=False,
+    ) as hal:
+        assert not hal.use_standard_trapezoid
+        t0_tail = time.monotonic()
+        r_tail = hal.execute_sync(make_command("move_to", 1, {"target_xyz": target}), timeout_s=6.0)
+        dt_tail = time.monotonic() - t0_tail
+        assert r_tail.status == "completed"
+        assert r_tail.actual_eef_pose is not None
+        assert np.linalg.norm(np.array(r_tail.actual_eef_pose[:3]) - np.array(target)) < 0.010
+
+        # Toggle standard_trapezoid via reset() for fair-sync benchmarking
+        hal.reset(use_standard_trapezoid=True)
+        assert hal.use_standard_trapezoid
+        t0_trap = time.monotonic()
+        r_trap = hal.execute_sync(make_command("move_to", 1, {"target_xyz": target}), timeout_s=6.0)
+        dt_trap = time.monotonic() - t0_trap
+        assert r_trap.status == "completed"
+        assert r_trap.actual_eef_pose is not None
+        assert np.linalg.norm(np.array(r_trap.actual_eef_pose[:3]) - np.array(target)) < 0.010
+
+        # Standard trapezoid (0.25s decel vs 0.62s lookahead tail) should finish >= 0.18s faster!
+        assert dt_trap < dt_tail - 0.18, (
+            f"expected standard_trapezoid ({dt_trap:.3f}s) measurably faster than lookahead tail ({dt_tail:.3f}s)"
+        )

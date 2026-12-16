@@ -91,6 +91,7 @@ class PerceptionDaemon:
         sam3_url: Optional[str] = None,
         expected_labels: Optional[Sequence[str]] = None,
         recorder: Optional[EventRecorder] = None,
+        epoch_provider: Optional[Callable[[], int]] = None,
         table_z: Optional[float] = None,
         stale_timeout_ms: Optional[int] = None,
         target_moved_threshold_m: Optional[float] = None,
@@ -135,6 +136,9 @@ class PerceptionDaemon:
         self._hal = hal
         self.config = cfg
         self._recorder = recorder
+        self._epoch_provider: Callable[[], int] = (
+            epoch_provider if epoch_provider is not None else (lambda: 0)
+        )
         self._expected_labels: Optional[list[str]] = (
             list(expected_labels) if expected_labels is not None else None
         )
@@ -161,9 +165,11 @@ class PerceptionDaemon:
 
         self._rng = np.random.default_rng(cfg.seed)
         self._lock = threading.RLock()
+        self._tick_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._capture_thread: Optional[threading.Thread] = None
+        self._segmenter_closed: bool = False
 
         # Ring buffers for strict monotonic_ns multi-modal alignment
         self._frame_buffers: dict[str, deque[tuple[int, RGBDFrame]]] = {}
@@ -233,26 +239,56 @@ class PerceptionDaemon:
             self._thread.start()
 
     def stop(self) -> None:
-        """Stop capture and perception threads cleanly without leaving stale threads."""
+        """Stop capture and perception threads cleanly; safe and idempotent on repeat calls."""
         self._stop_event.set()
         self.frame_buffer.close()
-        cap = self._capture_thread
-        t = self._thread
-        if cap is not None and cap.is_alive():
+        with self._lock:
+            cap = self._capture_thread
+            t = self._thread
+        cur = threading.current_thread()
+        if cap is not None and cap is not cur and cap.is_alive():
             cap.join(timeout=3.0)
-        if t is not None and t.is_alive():
+        if t is not None and t is not cur and t.is_alive():
             t.join(timeout=3.0)
-        self._capture_thread = None
-        self._thread = None
+        with self._lock:
+            if self._capture_thread is cap:
+                self._capture_thread = None
+            if self._thread is t:
+                self._thread = None
 
     def close(self) -> None:
-        """Stop daemon and release segmenter resources if owned."""
+        """Idempotently stop daemon threads and close segmenter resources if present."""
         self.stop()
-        if self._owns_segmenter and hasattr(self._segmenter, "close"):
+        should_close_seg = False
+        with self._lock:
+            if not self._segmenter_closed:
+                self._segmenter_closed = True
+                should_close_seg = True
+        if should_close_seg and hasattr(self._segmenter, "close"):
             try:
                 self._segmenter.close()  # type: ignore[attr-defined]
             except Exception:
                 pass
+
+    def __enter__(self) -> "PerceptionDaemon":
+        self.start()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    def set_epoch_provider(self, provider: Callable[[], int]) -> None:
+        """Register live epoch_id provider used for 'perception' recorder events."""
+        with self._lock:
+            self._epoch_provider = provider
+
+    def _current_epoch_id(self) -> int:
+        with self._lock:
+            provider = self._epoch_provider
+        try:
+            return int(provider())
+        except Exception:
+            return 0
 
     def reset(self, expected_labels: Optional[Sequence[str]] = None) -> None:
         """Reset tracked objects, ring buffers, and occlusion timers for a new episode."""
@@ -579,156 +615,165 @@ class PerceptionDaemon:
             if self._stop_event.wait(delay_ms / 1000.0):
                 return
 
-        tick_now_ns = now_ns()
-        active_frames: dict[str, RGBDFrame] = {}
-        segmentable_frames: dict[str, RGBDFrame] = {}
-        dropped_count = 0
-        occluded_count = 0
-        newly_blacked_out: list[tuple[str, float, float, int]] = []
+        # Serialize all access to self._rng, self._segmenter, and self.registry so
+        # concurrent get_snapshot() / measure_once() / _run_loop() calls never race.
+        with self._tick_lock:
+            tick_now_ns = now_ns()
+            active_frames: dict[str, RGBDFrame] = {}
+            segmentable_frames: dict[str, RGBDFrame] = {}
+            dropped_count = 0
+            occluded_count = 0
+            newly_blacked_out: list[tuple[str, float, float, int]] = []
 
-        for cam_name, frame in raw_frames.items():
-            if drop_prob > 0.0 and float(self._rng.random()) < drop_prob:
-                dropped_count += 1
-                continue
-            if self._is_camera_occluded(cam_name, tick_now_ns):
-                frame = self._make_occluded_frame(frame)
-            blackout, mean_brightness, invalid_depth_ratio = inspect_frame_blackout(frame)
-            if blackout:
-                occluded_count += 1
-                active_frames[cam_name] = frame
-                with self._lock:
-                    if cam_name not in self._active_blackout_cams:
-                        self._active_blackout_cams.add(cam_name)
-                        self._stats["occlusion_events"] += 1
-                        newly_blacked_out.append(
-                            (cam_name, mean_brightness, invalid_depth_ratio, int(frame.monotonic_ns))
-                        )
-                continue
-            with self._lock:
-                self._active_blackout_cams.discard(cam_name)
-            noisy_frame = self._apply_depth_noise(frame, noise_std_m)
-            active_frames[cam_name] = noisy_frame
-            segmentable_frames[cam_name] = noisy_frame
-
-        if self._recorder is not None:
-            for cam_name, brightness, invalid_ratio, cam_ts_ns in newly_blacked_out:
-                try:
-                    self._recorder.record(
-                        "perception",
-                        "occlusion_detected",
-                        0,
-                        {
-                            "frame_monotonic_ns": int(cam_ts_ns),
-                            "camera": cam_name,
-                            "mean_brightness": round(brightness, 2),
-                            "invalid_depth_ratio": round(invalid_ratio, 3),
-                        },
-                    )
-                except Exception:
-                    pass
-
-        # Determine capture timestamp for this perception cycle
-        if active_frames:
-            ts_values = sorted(int(f.monotonic_ns) for f in active_frames.values())
-            capture_ts_ns = ts_values[len(ts_values) // 2]
-        else:
-            capture_ts_ns = int(robot_state.monotonic_ns)
-
-        # Segment and back-project each visible (non-blacked-out) camera view
-        view_detections: list[ViewDetection3D] = []
-        for cam_name, frame in segmentable_frames.items():
-            dets_2d = self._segmenter.segment(frame, expected_labels=expected_labels)
-            cam_origin = np.asarray(frame.calibration.extrinsic_c2w, dtype=np.float64)[:3, 3]
-            for det in dets_2d:
-                pts = back_project_mask(det.mask, frame.depth, frame.calibration)
-                if len(pts) == 0:
+            for cam_name, frame in raw_frames.items():
+                if drop_prob > 0.0 and float(self._rng.random()) < drop_prob:
+                    dropped_count += 1
                     continue
-                ring_z = estimate_surrounding_ring_z(det.mask, frame.depth, frame.calibration)
-                view_detections.append(
-                    ViewDetection3D(
-                        cam_name=cam_name,
-                        label=det.label,
-                        score=det.score,
-                        color_rgb=det.color_rgb,
-                        points_world=pts,
-                        camera_origin=cam_origin,
-                        ring_z=ring_z,
-                        area_px=det.area,
+                if self._is_camera_occluded(cam_name, tick_now_ns):
+                    frame = self._make_occluded_frame(frame)
+                blackout, mean_brightness, invalid_depth_ratio = inspect_frame_blackout(frame)
+                if blackout:
+                    occluded_count += 1
+                    active_frames[cam_name] = frame
+                    with self._lock:
+                        if cam_name not in self._active_blackout_cams:
+                            self._active_blackout_cams.add(cam_name)
+                            self._stats["occlusion_events"] += 1
+                            newly_blacked_out.append(
+                                (cam_name, mean_brightness, invalid_depth_ratio, int(frame.monotonic_ns))
+                            )
+                    continue
+                with self._lock:
+                    self._active_blackout_cams.discard(cam_name)
+                noisy_frame = self._apply_depth_noise(frame, noise_std_m)
+                active_frames[cam_name] = noisy_frame
+                segmentable_frames[cam_name] = noisy_frame
+
+            epoch_id = self._current_epoch_id()
+
+            if self._recorder is not None:
+                for cam_name, brightness, invalid_ratio, cam_ts_ns in newly_blacked_out:
+                    try:
+                        self._recorder.record(
+                            "perception",
+                            "occlusion_detected",
+                            epoch_id,
+                            {
+                                "frame_monotonic_ns": int(cam_ts_ns),
+                                "camera": cam_name,
+                                "mean_brightness": round(brightness, 2),
+                                "invalid_depth_ratio": round(invalid_ratio, 3),
+                            },
+                        )
+                    except Exception:
+                        pass
+
+            # Determine capture timestamp for this perception cycle
+            if active_frames:
+                ts_values = sorted(int(f.monotonic_ns) for f in active_frames.values())
+                capture_ts_ns = ts_values[len(ts_values) // 2]
+            else:
+                capture_ts_ns = int(robot_state.monotonic_ns)
+
+            # Segment and back-project each visible (non-blacked-out) camera view
+            view_detections: list[ViewDetection3D] = []
+            for cam_name, frame in segmentable_frames.items():
+                dets_2d = self._segmenter.segment(frame, expected_labels=expected_labels)
+                cam_origin = np.asarray(frame.calibration.extrinsic_c2w, dtype=np.float64)[:3, 3]
+                for det in dets_2d:
+                    pts = back_project_mask(det.mask, frame.depth, frame.calibration)
+                    if len(pts) == 0:
+                        continue
+                    ring_z = estimate_surrounding_ring_z(det.mask, frame.depth, frame.calibration)
+                    view_detections.append(
+                        ViewDetection3D(
+                            cam_name=cam_name,
+                            label=det.label,
+                            score=det.score,
+                            color_rgb=det.color_rgb,
+                            points_world=pts,
+                            camera_origin=cam_origin,
+                            ring_z=ring_z,
+                            area_px=det.area,
+                        )
                     )
-                )
 
-        existing_objects = self.registry.get_objects()
-        fused_obs: list[FusedObservation3D] = fuse_multiview_detections(
-            view_detections,
-            table_z=table_z,
-            robot_state=robot_state,
-            existing_objects=existing_objects,
-        )
+            existing_objects = self.registry.get_objects()
+            fused_obs: list[FusedObservation3D] = fuse_multiview_detections(
+                view_detections,
+                table_z=table_z,
+                robot_state=robot_state,
+                existing_objects=existing_objects,
+            )
 
-        # Update persistent ObjectRegistry (handles anti-occlusion Re-ID & displacement detection)
-        moved_events = self.registry.update(
-            fused_obs,
-            capture_ts_ns,
-            robot_state=robot_state,
-        )
-        scene_objects = self.registry.get_objects(now_ts_ns=capture_ts_ns)
+            # Update persistent ObjectRegistry (handles anti-occlusion Re-ID & displacement detection)
+            moved_events = self.registry.update(
+                fused_obs,
+                capture_ts_ns,
+                robot_state=robot_state,
+            )
+            scene_objects = self.registry.get_objects(now_ts_ns=capture_ts_ns)
 
-        elapsed_ms = (time.monotonic() - t0) * 1000.0
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
 
-        # Commit ring buffers atomically under lock
-        with self._lock:
-            self._state_buffer.append((int(robot_state.monotonic_ns), robot_state))
-            for cam_name, frame in active_frames.items():
-                buf = self._frame_buffers.get(cam_name)
-                if buf is None:
-                    buf = deque(maxlen=self.config.ring_buffer_size)
-                    self._frame_buffers[cam_name] = buf
-                buf.append((int(frame.monotonic_ns), frame))
-            self._perception_buffer.append((int(capture_ts_ns), copy.deepcopy(scene_objects)))
-            self._latest_objects = scene_objects
-            self._latest_perception_ns = int(capture_ts_ns)
-            self._stats["ticks"] += 1
-            self._stats["dropped_frames"] += dropped_count
-            self._stats["occluded_frames"] += occluded_count
-            self._stats["target_moved_events"] += len(moved_events)
-            self._stats["last_tick_ms"] = elapsed_ms
-            callbacks_snapshot = list(self._callbacks)
+            # Commit ring buffers atomically under lock
+            with self._lock:
+                self._state_buffer.append((int(robot_state.monotonic_ns), robot_state))
+                for cam_name, frame in active_frames.items():
+                    buf = self._frame_buffers.get(cam_name)
+                    if buf is None:
+                        buf = deque(maxlen=self.config.ring_buffer_size)
+                        self._frame_buffers[cam_name] = buf
+                    buf.append((int(frame.monotonic_ns), frame))
+                self._perception_buffer.append((int(capture_ts_ns), copy.deepcopy(scene_objects)))
+                self._latest_objects = scene_objects
+                self._latest_perception_ns = int(capture_ts_ns)
+                self._stats["ticks"] += 1
+                self._stats["dropped_frames"] += dropped_count
+                self._stats["occluded_frames"] += occluded_count
+                self._stats["target_moved_events"] += len(moved_events)
+                self._stats["last_tick_ms"] = elapsed_ms
+                callbacks_snapshot = list(self._callbacks)
 
-        if self._recorder is not None:
-            try:
-                self._recorder.record(
-                    "perception",
-                    "scene_update",
-                    0,
-                    {
-                        "capture_monotonic_ns": int(capture_ts_ns),
-                        "num_objects": len(scene_objects),
-                        "tracked": sum(1 for o in scene_objects if o.status == "tracked"),
-                        "occluded": sum(1 for o in scene_objects if o.status == "occluded"),
-                        "tick_ms": round(elapsed_ms, 2),
-                    },
-                )
-            except Exception:
-                pass
+            epoch_id = self._current_epoch_id()
 
-        # Fire target_moved callbacks OUTSIDE lock to avoid any deadlock if callbacks call get_snapshot()
-        for obj, disp_m in moved_events:
             if self._recorder is not None:
                 try:
                     self._recorder.record(
                         "perception",
-                        "target_moved",
-                        0,
+                        "scene_update",
+                        epoch_id,
                         {
                             "capture_monotonic_ns": int(capture_ts_ns),
-                            "obj_id": obj.obj_id,
-                            "label": obj.label,
-                            "displacement_m": round(float(disp_m), 4),
-                            "pos_xyz": [round(v, 4) for v in obj.pos_xyz],
+                            "num_objects": len(scene_objects),
+                            "tracked": sum(1 for o in scene_objects if o.status == "tracked"),
+                            "occluded": sum(1 for o in scene_objects if o.status == "occluded"),
+                            "tick_ms": round(elapsed_ms, 2),
                         },
                     )
                 except Exception:
                     pass
+
+            for obj, disp_m in moved_events:
+                if self._recorder is not None:
+                    try:
+                        self._recorder.record(
+                            "perception",
+                            "target_moved",
+                            epoch_id,
+                            {
+                                "capture_monotonic_ns": int(capture_ts_ns),
+                                "obj_id": obj.obj_id,
+                                "label": obj.label,
+                                "displacement_m": round(float(disp_m), 4),
+                                "pos_xyz": [round(v, 4) for v in obj.pos_xyz],
+                            },
+                        )
+                    except Exception:
+                        pass
+
+        # Fire target_moved callbacks OUTSIDE locks to avoid any deadlock if callbacks call get_snapshot()
+        for obj, disp_m in moved_events:
             for cb in callbacks_snapshot:
                 try:
                     cb(obj, disp_m)
