@@ -25,9 +25,13 @@ Key invariants:
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import importlib
+import itertools
 import logging
 import math
+import re
 import sys
 import tempfile
 import threading
@@ -60,11 +64,14 @@ from async_rua.contracts.types import (
     now_ns,
 )
 from async_rua.flush_guard.epoch_guard import DEFAULT_WORKSPACE_BOUNDS
+from async_rua.perception_daemon import geometry_3d as _geometry_3d
 from async_rua.perception_daemon.geometry_3d import (
+    MIN_PIXELS,
     FusedObservation3D,
     LOW_Q,
     ROUND_RATIO,
     ViewDetection3D,
+    back_project_depth_image,
     back_project_mask,
     estimate_3d_box_and_centroid,
     estimate_surrounding_ring_z,
@@ -415,6 +422,330 @@ def _move_to_registry_min_speed() -> float:
     return MIN_SPEED_MPS
 
 
+# ---------------------------------------------------------------------------
+# v1.5 End-of-cell lookahead: RPC classification & static cell analysis
+# ---------------------------------------------------------------------------
+
+#: Robot RPCs that move the arm/gripper or consume control steps (aliases included).
+MUTATING_RPCS: frozenset[str] = frozenset(
+    {"goto", "move", "move_to", "arc", "gripper", "grip", "home", "wait"}
+)
+#: Cheap read-only RPCs that may run after the lookahead fired without invalidating it
+#: (their results can only restate what the lookahead preview already told the model).
+LOOKAHEAD_HARMLESS_RPCS: frozenset[str] = frozenset(
+    {"state", "pose", "task", "things", "camera", "to_pixel"}
+)
+#: Default lookahead window: fire when the final motion has at most this much time left.
+DEFAULT_LOOKAHEAD_WINDOW_MS: float = 1200.0
+#: EEF speed below which a T1 motion counts as "landing" (m/s).
+DEFAULT_LOOKAHEAD_SPEED_MPS: float = 0.08
+#: Minimum progress of a T2 barrier (gripper) primitive before lookahead may fire.
+DEFAULT_LOOKAHEAD_T2_PROGRESS: float = 0.45
+
+_LOOKAHEAD_SEQ = itertools.count(1)
+
+
+def estimate_static_mutating_rpc_count(code: str) -> Optional[int]:
+    """Count top-level straight-line ``robot.<mutating>(...)`` calls in ``code``.
+
+    Returns ``None`` when the count cannot be known statically (syntax error, robot
+    motions inside loops / conditionals / try blocks / function bodies / comprehensions,
+    or motions issued through user-defined helpers), in which case lookahead falls back to
+    firing on every motion and relies on post-lookahead RPC invalidation.
+    """
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError):
+        return None
+
+    count = 0
+    compound = (
+        ast.For,
+        ast.AsyncFor,
+        ast.While,
+        ast.If,
+        ast.Try,
+        ast.With,
+        ast.AsyncWith,
+        ast.FunctionDef,
+        ast.AsyncFunctionDef,
+        ast.Lambda,
+        ast.ClassDef,
+        ast.ListComp,
+        ast.SetComp,
+        ast.DictComp,
+        ast.GeneratorExp,
+        ast.IfExp,
+    )
+    try_star = getattr(ast, "TryStar", None)
+    if try_star is not None:
+        compound = compound + (try_star,)
+    match_node = getattr(ast, "Match", None)
+    if match_node is not None:
+        compound = compound + (match_node,)
+
+    def _visit(node: ast.AST, nested: bool) -> bool:
+        nonlocal count
+        for child in ast.iter_child_nodes(node):
+            child_nested = nested or isinstance(child, compound)
+            if isinstance(child, ast.Call):
+                fn = child.func
+                if (
+                    isinstance(fn, ast.Attribute)
+                    and isinstance(fn.value, ast.Name)
+                    and fn.value.id == "robot"
+                    and fn.attr in MUTATING_RPCS
+                ):
+                    if child_nested:
+                        return False
+                    count += 1
+                elif isinstance(fn, ast.Name) and fn.id not in _SAFE_BUILTIN_CALLS:
+                    # User-defined helper (possibly from an earlier cell) may move the robot.
+                    return False
+            if not _visit(child, child_nested):
+                return False
+        return True
+
+    if not _visit(tree, False):
+        return None
+    return count
+
+
+_SAFE_BUILTIN_CALLS: frozenset[str] = frozenset(
+    {
+        "print", "len", "range", "min", "max", "abs", "round", "float", "int", "str",
+        "list", "tuple", "dict", "set", "sorted", "sum", "any", "all", "zip", "enumerate",
+        "isinstance", "bool", "repr", "format", "map", "filter", "reversed", "hasattr",
+        "getattr", "type",
+    }
+)
+
+
+# ---------------------------------------------------------------------------
+# v1.5 Held-object masking & spatial disambiguation (graceful runtime imports)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_perception_helper(name: str) -> Optional[Callable[..., Any]]:
+    """Find an optional `v15-perception` helper at call time (works before/after it merges)."""
+    fn = getattr(_geometry_3d, name, None)
+    if callable(fn):
+        return fn
+    for mod_name in ("async_rua.perception_daemon", "async_rua.perception_daemon.object_registry"):
+        try:
+            mod = importlib.import_module(mod_name)
+        except Exception:
+            continue
+        fn = getattr(mod, name, None)
+        if callable(fn):
+            return fn
+    return None
+
+
+def local_held_object_mask(
+    frame: RGBDFrame,
+    state: RobotState,
+    *,
+    radius_m: float = 0.075,
+    below_m: float = 0.14,
+    above_m: float = 0.04,
+    floor_z: float = 0.035,
+) -> Optional[np.ndarray]:
+    """Fallback held-object mask: pixels whose depth hits a TCP-centred vertical capsule.
+
+    The capsule spans ``[max(eef_z - below_m, floor_z), eef_z + above_m]`` within
+    ``radius_m`` of the TCP axis, so an object hanging from the fingers is masked while the
+    tabletop / plate surfaces underneath (below ``floor_z``) never are.
+    """
+    if frame is None or frame.depth is None or len(state.eef_pose) < 3:
+        return None
+    try:
+        world, valid = back_project_depth_image(np.asarray(frame.depth), frame.calibration)
+    except Exception:
+        return None
+    ex, ey, ez = (float(state.eef_pose[0]), float(state.eef_pose[1]), float(state.eef_pose[2]))
+    dx = world[..., 0] - np.float32(ex)
+    dy = world[..., 1] - np.float32(ey)
+    wz = world[..., 2]
+    z_lo = max(ez - float(below_m), float(floor_z))
+    z_hi = ez + float(above_m)
+    if z_hi <= z_lo:
+        return None
+    held = valid & ((dx * dx + dy * dy) <= np.float32(radius_m * radius_m)) & (wz >= z_lo) & (wz <= z_hi)
+    if not bool(np.any(held)):
+        return held
+    held = cv2.dilate(held.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool) & valid
+    return held
+
+
+_REL_STOP = r"(?= and | on | in | to | from | onto | into |,|\.|$)"
+_REL_BETWEEN_RE = re.compile(r"\bbetween (?:the )?(.+?) and (?:the )?(.+?)" + _REL_STOP)
+_REL_NEXT_RE = re.compile(r"\b(?:next to|beside|near|nearest to|close to|by) (?:the )?(.+?)" + _REL_STOP)
+_REL_ON_RE = re.compile(r"^(?:sitting |placed |resting )?(?:on top of|on|atop) (?:the )?(.+?)" + _REL_STOP)
+_REL_SPLIT_RE = re.compile(
+    r"\s+(?=(?:between|next to|beside|near|nearest to|close to|on top of|atop|on the)\b)"
+)
+_INSTR_CUT_RE = re.compile(
+    r"\s+and\s+(?:then\s+)?(?:place|put|pick|move|push|open|close|turn|stack|lift|drop|set|insert)\b|,|;|\."
+)
+_DIRECTION_WORDS: dict[str, str] = {
+    "left": "left",
+    "leftmost": "left",
+    "right": "right",
+    "rightmost": "right",
+    "front": "front",
+    "back": "back",
+    "rear": "back",
+    "far": "back",
+    "center": "center",
+    "centre": "center",
+    "middle": "center",
+}
+
+
+def split_relational_query(query: str) -> tuple[str, Optional[str]]:
+    """Split ``"black bowl between the plate and the ramekin"`` into head & relation clause."""
+    norm = _normalize_text(query)
+    parts = _REL_SPLIT_RE.split(norm, maxsplit=1)
+    if len(parts) == 2 and parts[0].strip():
+        return parts[0].strip(), parts[1].strip()
+    return norm, None
+
+
+def _instruction_context_for(head: str, instruction: str) -> Optional[str]:
+    """Return the descriptive clause right after (or the adjective right before) ``head``."""
+    instr = _normalize_text(instruction)
+    head_tokens = [t for t in head.split() if t not in _STOP_WORDS]
+    if not instr or not head_tokens:
+        return None
+    noun = head_tokens[-1]
+    best: Optional[str] = None
+    for m in re.finditer(r"\b" + re.escape(noun) + r"s?\b", instr):
+        before = instr[: m.start()].split()
+        after = instr[m.end():].strip()
+        cut = _INSTR_CUT_RE.search(" " + after)
+        clause = (" " + after)[: cut.start()].strip() if cut else after
+        prev = before[-1] if before else ""
+        prev2 = before[-2] if len(before) >= 2 else ""
+        pieces: list[str] = []
+        for w in (prev, prev2):
+            if w in _DIRECTION_WORDS:
+                pieces.append(w)
+        if clause:
+            pieces.append(clause)
+        if pieces:
+            best = " ".join(pieces)
+            break
+    return best
+
+
+def _has_spatial_cue(text: Optional[str]) -> bool:
+    if not text:
+        return False
+    if _REL_BETWEEN_RE.search(text) or _REL_NEXT_RE.search(text) or _REL_ON_RE.search(text):
+        return True
+    return any(w in _DIRECTION_WORDS for w in text.split())
+
+
+def _xy(item: Any) -> tuple[float, float]:
+    p = item.pos_xyz
+    return float(p[0]), float(p[1])
+
+
+def _ref_objects(phrase: str, all_objects: Sequence[Any], exclude_ids: set[int]) -> list[Any]:
+    tokens, _ = _parse_query_tokens(phrase)
+    norm = _normalize_text(phrase)
+    scored = []
+    for obj in all_objects:
+        if id(obj) in exclude_ids:
+            continue
+        s = _score_label_match(tokens, norm, str(getattr(obj, "label", "")))
+        if s > 0.0:
+            scored.append((s, obj))
+    if not scored:
+        return []
+    best = max(s for s, _ in scored)
+    return [o for s, o in scored if s >= best - 10.0]
+
+
+def local_rank_by_spatial_relation(
+    candidates: Sequence[Any],
+    relation_text: str,
+    all_objects: Sequence[Any],
+) -> Optional[list[Any]]:
+    """Rank ``candidates`` (anything with ``pos_xyz``) by a LIBERO spatial relation.
+
+    Supports ``between A and B``, ``next to / near / beside X``, ``on X`` and the benchmark
+    directions ``left = -y``, ``right = +y``, ``front = +x``, ``back = -x``, ``center``.
+    Returns ``None`` when the relation cannot be grounded (unknown reference objects).
+    """
+    cands = list(candidates)
+    if len(cands) <= 1 or not relation_text:
+        return None
+    rel = _normalize_text(relation_text)
+    cand_ids = {id(c) for c in cands}
+    pool = list(all_objects) if all_objects else []
+
+    m = _REL_BETWEEN_RE.search(rel)
+    if m:
+        refs_a = _ref_objects(m.group(1), pool, cand_ids)
+        refs_b = _ref_objects(m.group(2), pool, cand_ids)
+        if refs_a and refs_b:
+            def _between_cost(c: Any) -> float:
+                cx, cy = _xy(c)
+                best = math.inf
+                for a in refs_a:
+                    for b in refs_b:
+                        if a is b:
+                            continue
+                        ax, ay = _xy(a)
+                        bx, by = _xy(b)
+                        best = min(best, math.hypot(cx - 0.5 * (ax + bx), cy - 0.5 * (ay + by)))
+                return best
+            return sorted(cands, key=_between_cost)
+
+    m = _REL_NEXT_RE.search(rel)
+    if m:
+        refs = _ref_objects(m.group(1), pool, cand_ids)
+        if refs:
+            return sorted(
+                cands,
+                key=lambda c: min(math.hypot(_xy(c)[0] - _xy(r)[0], _xy(c)[1] - _xy(r)[1]) for r in refs),
+            )
+
+    m = _REL_ON_RE.search(rel)
+    if m:
+        refs = _ref_objects(m.group(1), pool, cand_ids)
+        if refs:
+            def _on_cost(c: Any) -> float:
+                cz = float(c.pos_xyz[2])
+                best = math.inf
+                for r in refs:
+                    d = math.hypot(_xy(c)[0] - _xy(r)[0], _xy(c)[1] - _xy(r)[1])
+                    if cz < float(r.pos_xyz[2]):
+                        d += 0.25
+                    best = min(best, d)
+                return best
+            return sorted(cands, key=_on_cost)
+
+    words = rel.split()
+    direction = next((_DIRECTION_WORDS[w] for w in words if w in _DIRECTION_WORDS), None)
+    if direction == "left":
+        return sorted(cands, key=lambda c: float(c.pos_xyz[1]))
+    if direction == "right":
+        return sorted(cands, key=lambda c: -float(c.pos_xyz[1]))
+    if direction == "front":
+        return sorted(cands, key=lambda c: -float(c.pos_xyz[0]))
+    if direction == "back":
+        return sorted(cands, key=lambda c: float(c.pos_xyz[0]))
+    if direction == "center":
+        ref_pool = pool or cands
+        mx = sum(_xy(o)[0] for o in ref_pool) / len(ref_pool)
+        my = sum(_xy(o)[1] for o in ref_pool) / len(ref_pool)
+        return sorted(cands, key=lambda c: math.hypot(_xy(c)[0] - mx, _xy(c)[1] - my))
+    return None
+
+
 @dataclass(slots=True)
 class SandboxCellOutcome:
     """Result & real-time telemetry returned by `AsyncKernelSession.run_cell()`."""
@@ -433,6 +764,11 @@ class SandboxCellOutcome:
     estop_latched: bool = False
     elapsed_s: float = 0.0
     calls: list[dict[str, Any]] = field(default_factory=list)
+    #: v1.5 end-of-cell lookahead telemetry for this cell.
+    lookahead_fires: int = 0
+    lookahead_valid_seq: Optional[int] = None
+    post_lookahead_rpc_called: bool = False
+    mutating_rpcs: int = 0
 
 
 class AsyncRobotDispatch:
@@ -458,6 +794,13 @@ class AsyncRobotDispatch:
         barrier_settle_timeout_s: float = 1.5,
         jpeg_quality: int = 88,
         table_z: float = 0.0,
+        on_motion_lookahead: Optional[Callable[[dict[str, Any]], None]] = None,
+        on_lookahead_invalidated: Optional[Callable[[dict[str, Any]], None]] = None,
+        lookahead_window_ms: float = DEFAULT_LOOKAHEAD_WINDOW_MS,
+        lookahead_speed_mps: float = DEFAULT_LOOKAHEAD_SPEED_MPS,
+        lookahead_t2_progress: float = DEFAULT_LOOKAHEAD_T2_PROGRESS,
+        lookahead_max_per_cell: int = 3,
+        held_object_masking: bool = True,
     ) -> None:
         self.hal = hal
         self.perception = perception
@@ -474,6 +817,16 @@ class AsyncRobotDispatch:
         self.barrier_settle_timeout_s = max(0.1, float(barrier_settle_timeout_s))
         self.jpeg_quality = int(jpeg_quality)
         self.table_z = float(table_z)
+        self.held_object_masking = bool(held_object_masking)
+
+        # v1.5 end-of-cell lookahead hooks (callbacks run on the kernel RPC thread: they
+        # must be thread-safe and non-blocking, e.g. `loop.call_soon_threadsafe(...)`).
+        self.on_motion_lookahead = on_motion_lookahead
+        self.on_lookahead_invalidated = on_lookahead_invalidated
+        self.lookahead_window_ms = max(0.0, float(lookahead_window_ms))
+        self.lookahead_speed_mps = max(0.0, float(lookahead_speed_mps))
+        self.lookahead_t2_progress = float(lookahead_t2_progress)
+        self.lookahead_max_per_cell = max(0, int(lookahead_max_per_cell))
 
         if home_xyz is not None:
             self.home_xyz = (float(home_xyz[0]), float(home_xyz[1]), float(home_xyz[2]))
@@ -514,12 +867,44 @@ class AsyncRobotDispatch:
         self._cell_estop_latched: bool = False
         self._cell_stop_reason: Optional[str] = None
 
+        # Per-cell lookahead state (reset in `begin_cell`)
+        self._cell_lookahead_enabled: bool = False
+        self._cell_expected_mutating_rpcs: Optional[int] = None
+        self._cell_mutating_rpcs: int = 0
+        self._cell_lookahead_fires: int = 0
+        self._cell_lookahead_active: Optional[dict[str, Any]] = None
+        self._lookahead_eligible_depth: int = 0
+        self._lookahead_suppress: int = 0
+        self._motion_t0: float = 0.0
+        self.post_lookahead_rpc_called: bool = False
+
     # ------------------------------------------------------------------
     # Cell lifecycle & recorder helpers
     # ------------------------------------------------------------------
 
-    def begin_cell(self, epoch_id: int) -> None:
-        """Reset per-cell buffers and pin this cell to `epoch_id`."""
+    def begin_cell(
+        self,
+        epoch_id: int,
+        *,
+        lookahead: bool = False,
+        expected_mutating_rpcs: Optional[int] = None,
+    ) -> None:
+        """Reset per-cell buffers and pin this cell to `epoch_id`.
+
+        ``lookahead=True`` arms end-of-cell lookahead for this cell; when
+        ``expected_mutating_rpcs`` is known (straight-line cell) it only fires on the last
+        statically-known motion, otherwise on any motion (invalidated by later RPCs).
+        """
+        self._cell_lookahead_enabled = bool(lookahead) and self.on_motion_lookahead is not None
+        self._cell_expected_mutating_rpcs = (
+            int(expected_mutating_rpcs) if expected_mutating_rpcs is not None else None
+        )
+        self._cell_mutating_rpcs = 0
+        self._cell_lookahead_fires = 0
+        self._cell_lookahead_active = None
+        self._lookahead_eligible_depth = 0
+        self._lookahead_suppress = 0
+        self.post_lookahead_rpc_called = False
         self._cell_epoch = int(epoch_id)
         self.pending_pictures = []
         self.pending_picture_captions = []
@@ -561,6 +946,117 @@ class AsyncRobotDispatch:
             except Exception:
                 logger.exception("Recorder failed for %s/%s", stream, event_type)
 
+    # ------------------------------------------------------------------
+    # v1.5 End-of-cell skydive lookahead
+    # ------------------------------------------------------------------
+
+    @property
+    def lookahead_active_seq(self) -> Optional[int]:
+        """Sequence number of the still-valid lookahead fired in this cell (if any)."""
+        act = self._cell_lookahead_active
+        return int(act["seq"]) if act is not None else None
+
+    def _invalidate_lookahead(self, reason: str, *, post_rpc: bool) -> None:
+        act = self._cell_lookahead_active
+        if act is None:
+            return
+        self._cell_lookahead_active = None
+        if post_rpc:
+            self.post_lookahead_rpc_called = True
+        payload = {
+            "seq": int(act["seq"]),
+            "cmd_id": act.get("cmd_id"),
+            "reason": reason,
+            "post_lookahead_rpc": bool(post_rpc),
+        }
+        self._record("scheduler", "lookahead_invalidated", payload)
+        cb = self.on_lookahead_invalidated
+        if cb is not None:
+            try:
+                cb(payload)
+            except Exception:
+                logger.exception("on_lookahead_invalidated callback failed")
+
+    def _maybe_fire_lookahead(self, cmd: ActionCommand, state: RobotState) -> None:
+        """Fire `on_motion_lookahead` once the cell's (likely) final motion is landing."""
+        if not self._cell_lookahead_enabled or self.on_motion_lookahead is None:
+            return
+        if self._lookahead_eligible_depth <= 0 or self._lookahead_suppress > 0:
+            return
+        if self._cell_lookahead_active is not None or self.post_lookahead_rpc_called:
+            return
+        if self.pending_pictures:
+            return
+        if self._cell_lookahead_fires >= self.lookahead_max_per_cell:
+            return
+        if cmd.name not in ("move_to", "grasp", "release"):
+            return
+        exp = self._cell_expected_mutating_rpcs
+        if exp is not None and self._cell_mutating_rpcs < exp:
+            return
+        if int(self.flush_guard.epoch_id) != self._cell_epoch:
+            return
+
+        infl = state.in_flight_cmd
+        tier = str(cmd.tier)
+        if infl is not None and infl.cmd_id == cmd.cmd_id:
+            remaining_ms = float(infl.remaining_time_ms)
+            planned = [float(v) for v in infl.planned_end_pose]
+            progress = float(infl.progress)
+            tier = str(infl.tier or tier)
+        else:
+            eef = np.asarray(state.eef_pose[:3], dtype=np.float64)
+            elapsed = max(0.0, time.monotonic() - self._motion_t0)
+            if cmd.name == "move_to":
+                tgt = np.asarray(cmd.args.get("target_xyz", eef), dtype=np.float64).reshape(-1)[:3]
+                dist = float(np.linalg.norm(tgt - eef))
+                spd = max(float(state.eef_speed_mps), 0.02)
+                remaining_ms = 1000.0 * dist / spd
+                planned = [float(v) for v in tgt] + [float(v) for v in state.eef_pose[3:7]]
+                total = elapsed + remaining_ms / 1000.0
+                progress = elapsed / total if total > 1e-6 else 1.0
+            else:
+                nominal_s = 0.5
+                remaining_ms = max(0.0, nominal_s - elapsed) * 1000.0
+                planned = [float(v) for v in state.eef_pose]
+                progress = min(1.0, elapsed / nominal_s)
+
+        speed = float(state.eef_speed_mps)
+        landing = speed < self.lookahead_speed_mps or (
+            tier == "T2_BARRIER" and progress >= self.lookahead_t2_progress
+        )
+        if remaining_ms > self.lookahead_window_ms or not landing:
+            return
+
+        self._cell_lookahead_fires += 1
+        hint: dict[str, Any] = {
+            "seq": next(_LOOKAHEAD_SEQ),
+            "cmd_id": cmd.cmd_id,
+            "name": cmd.name,
+            "tier": tier,
+            "epoch_id": int(self._cell_epoch),
+            "remaining_time_ms": round(float(remaining_ms), 2),
+            "planned_end_pose": [round(float(v), 4) for v in planned],
+            "eef_pose": [round(float(v), 4) for v in state.eef_pose],
+            "eef_speed_mps": round(speed, 4),
+            "progress": round(float(progress), 3),
+            "gripper_width": round(float(state.gripper_width), 4),
+            "is_holding_object": bool(state.is_holding_object),
+            "rpc_index": int(self._cell_mutating_rpcs),
+            "expected_mutating_rpcs": exp,
+            "fired_ns": now_ns(),
+        }
+        self._cell_lookahead_active = hint
+        self._record("scheduler", "lookahead_fired", dict(hint))
+        try:
+            self.on_motion_lookahead(dict(hint))
+        except Exception:
+            logger.exception("on_motion_lookahead callback failed")
+
+    def _invalidate_if_final_motion_failed(self, cmd: ActionCommand, ok: bool, reason: str) -> None:
+        act = self._cell_lookahead_active
+        if act is not None and act.get("cmd_id") == cmd.cmd_id and not ok:
+            self._invalidate_lookahead(reason, post_rpc=False)
     # ------------------------------------------------------------------
     # Safety, Epoch Flush & Episode Termination Guards
     # ------------------------------------------------------------------
@@ -712,6 +1208,7 @@ class AsyncRobotDispatch:
             state = self.hal.get_state()
             self.flush_guard.check_safety(state, active_cmd=cmd)
             self._check_interrupt_or_stop(state=state)
+            self._maybe_fire_lookahead(cmd, state)
 
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
@@ -781,6 +1278,7 @@ class AsyncRobotDispatch:
             },
         )
         t0 = time.monotonic()
+        self._motion_t0 = t0
         init_res = self.hal.send_motion(cmd)
         if cmd.name not in ("keep_going", "done"):
             self._cell_commands_dispatched += 1
@@ -839,6 +1337,11 @@ class AsyncRobotDispatch:
         handler = getattr(self, f"_rpc_{canonical}", None)
         if handler is None:
             raise CallFailed("RobotError", f"robot has no '{name}'")
+        if self._cell_lookahead_active is not None and canonical not in LOOKAHEAD_HARMLESS_RPCS:
+            # The motion that fired the lookahead was NOT the last effective step of the cell.
+            self._invalidate_lookahead(f"post_lookahead_rpc:{canonical}", post_rpc=True)
+        if canonical in MUTATING_RPCS:
+            self._cell_mutating_rpcs += 1
         try:
             out = handler(*args, **kwargs)
         except (CallFailed, Stop):
@@ -1013,10 +1516,14 @@ class AsyncRobotDispatch:
         if grip_norm is not None and grip_norm > 0.05:
             desired_w = grip_norm * self.finger_stroke_m
             if abs(cur_state.gripper_width - desired_w) > 0.008:
-                if self.dual_arm:
-                    self._rpc_gripper(arm, grip_norm)
-                else:
-                    self._rpc_gripper(grip_norm)
+                self._lookahead_suppress += 1
+                try:
+                    if self.dual_arm:
+                        self._rpc_gripper(arm, grip_norm)
+                    else:
+                        self._rpc_gripper(grip_norm)
+                finally:
+                    self._lookahead_suppress -= 1
 
         yaw_rad = _wrap_rad(math.radians(target_angles[1]))
         cmd_args: dict[str, Any] = {
@@ -1037,7 +1544,15 @@ class AsyncRobotDispatch:
             rationale="sandbox_goto",
         )
         sim_steps_before = self._hal_sim_steps()
-        res, elapsed_s = self._dispatch_and_wait(cmd)
+        # A trailing `grip=close` makes the gripper (not this move) the final motion.
+        move_is_final_candidate = grip_norm is None or grip_norm > 0.05
+        if move_is_final_candidate:
+            self._lookahead_eligible_depth += 1
+        try:
+            res, elapsed_s = self._dispatch_and_wait(cmd)
+        finally:
+            if move_is_final_candidate:
+                self._lookahead_eligible_depth -= 1
 
         if grip_norm is not None and grip_norm <= 0.05:
             if self.dual_arm:
@@ -1059,6 +1574,7 @@ class AsyncRobotDispatch:
 
         reached = res.status in ("completed", "noop") and err_m <= 0.025
         blocked = res.status == "aborted"
+        self._invalidate_if_final_motion_failed(cmd, reached, f"final_motion_not_reached:{res.status}")
         notes: list[str] = []
         if res.message and not reached:
             notes.append(res.message)
@@ -1179,7 +1695,16 @@ class AsyncRobotDispatch:
             )
 
         sim_steps_before = self._hal_sim_steps()
-        _, elapsed_s = self._dispatch_and_wait(cmd)
+        self._lookahead_eligible_depth += 1
+        try:
+            grip_cmd_res, elapsed_s = self._dispatch_and_wait(cmd)
+        finally:
+            self._lookahead_eligible_depth -= 1
+        self._invalidate_if_final_motion_failed(
+            cmd,
+            grip_cmd_res.status in ("completed", "noop"),
+            f"final_gripper_not_completed:{grip_cmd_res.status}",
+        )
         # Allow PD-damped fingers to finish settling to their commanded width (up to 0.25 s),
         # polling epoch & safety every 10 ms so `Grip.width_m` reflects the true settled gap.
         post_state = self.hal.get_state()
@@ -1201,6 +1726,8 @@ class AsyncRobotDispatch:
         actual_width = float(post_state.gripper_width)
         actual_opening = round(min(1.0, max(0.0, actual_width / max(self.finger_stroke_m, 1e-6))), 3)
         holding: bool = bool(post_state.is_holding_object) if is_closing else False
+        if is_closing and not holding:
+            self._invalidate_if_final_motion_failed(cmd, False, "final_grasp_missed")
 
         self._grip_goal = norm_opening
         self._holding = holding
@@ -1283,7 +1810,11 @@ class AsyncRobotDispatch:
         # Lift safely first if currently low, matching Fast-RUA `home()` semantics.
         safe_z = max(self.home_xyz[2], 0.22)
         if cur_z < safe_z - 0.04:
-            mv_up = self._rpc_goto([float(st.eef_pose[0]), float(st.eef_pose[1]), safe_z])
+            self._lookahead_suppress += 1
+            try:
+                mv_up = self._rpc_goto([float(st.eef_pose[0]), float(st.eef_pose[1]), safe_z])
+            finally:
+                self._lookahead_suppress -= 1
             steps_total += int(mv_up.steps)
 
         mv_home = self._rpc_goto(
@@ -1554,6 +2085,135 @@ class AsyncRobotDispatch:
         ordered.sort(key=lambda o: (-o.conf, -len(o.views), -o.num_points))
         return ordered
 
+    # ------------------------------------------------------------------
+    # v1.5 Held-object masking & spatial disambiguation helpers
+    # ------------------------------------------------------------------
+
+    def _holding_state(self) -> Optional[RobotState]:
+        """Current `RobotState` when the gripper holds an object (and masking is enabled)."""
+        if not self.held_object_masking:
+            return None
+        try:
+            st = self.hal.get_state()
+        except Exception:
+            return None
+        return st if bool(st.is_holding_object) else None
+
+    def _held_object_mask(self, frame: Optional[RGBDFrame], state: RobotState) -> Optional[np.ndarray]:
+        """Pixels of `frame` occupied by the held object (perception helper or local fallback)."""
+        if frame is None or frame.depth is None:
+            return None
+        shape = tuple(np.asarray(frame.depth).shape[:2])
+        mask: Any = None
+        fn = _resolve_perception_helper("build_held_object_mask")
+        if fn is not None:
+            try:
+                mask = fn(frame, state)
+            except Exception:
+                logger.debug("build_held_object_mask failed; using local fallback", exc_info=True)
+                mask = local_held_object_mask(frame, state, floor_z=self.table_z + 0.035)
+        else:
+            mask = local_held_object_mask(frame, state, floor_z=self.table_z + 0.035)
+        if mask is None:
+            return None
+        try:
+            arr = np.asarray(mask, dtype=bool)
+        except (TypeError, ValueError):
+            return None
+        if arr.shape != shape or not bool(np.any(arr)):
+            return None
+        return arr
+
+    @staticmethod
+    def _backproject_target(
+        pixels: np.ndarray,
+        frame: RGBDFrame,
+        held_mask: Optional[np.ndarray],
+    ) -> tuple[np.ndarray, Optional[np.ndarray]]:
+        """Back-project `pixels` excluding robot pixels and (for tabletop targets) held-object pixels.
+
+        Returns ``(points, effective_robot_mask)``. When excluding the held object would remove
+        most of the target (i.e. the target IS the held object), the held mask is ignored.
+        """
+        base = frame.robot_mask
+        pix = np.asarray(pixels, dtype=bool)
+        if held_mask is None or held_mask.shape != pix.shape or not bool(np.any(held_mask & pix)):
+            return back_project_mask(pix, frame.depth, frame.calibration, robot_mask=base), base
+        base_arr = np.asarray(base, dtype=bool) if base is not None else None
+        if base_arr is not None and base_arr.shape != pix.shape:
+            return back_project_mask(pix, frame.depth, frame.calibration, robot_mask=base), base
+        eff = held_mask if base_arr is None else (base_arr | held_mask)
+        free = pix if base_arr is None else (pix & ~base_arr)
+        total = int(np.count_nonzero(free))
+        kept = int(np.count_nonzero(free & ~held_mask))
+        if kept >= max(MIN_PIXELS, int(0.25 * total)):
+            pts = back_project_mask(pix, frame.depth, frame.calibration, robot_mask=eff)
+            if len(pts) > 0:
+                return pts, eff
+        return back_project_mask(pix, frame.depth, frame.calibration, robot_mask=base), base
+
+    @staticmethod
+    def _coerce_ranked(out: Any, cands: Sequence[Any]) -> Optional[list[Any]]:
+        """Map an external disambiguator result onto `cands` (objects, (obj, score) pairs or indices)."""
+        if not isinstance(out, (list, tuple)) or not out:
+            return None
+        by_id = {id(c): c for c in cands}
+        by_obj_id = {str(getattr(c, "obj_id", "")): c for c in cands if getattr(c, "obj_id", None)}
+        ranked: list[Any] = []
+        for item in out:
+            obj = item[0] if isinstance(item, tuple) and item else item
+            cand = None
+            if isinstance(obj, (int, np.integer)) and not isinstance(obj, bool) and 0 <= int(obj) < len(cands):
+                cand = cands[int(obj)]
+            elif id(obj) in by_id:
+                cand = by_id[id(obj)]
+            elif str(getattr(obj, "obj_id", "")) in by_obj_id:
+                cand = by_obj_id[str(getattr(obj, "obj_id", ""))]
+            if cand is not None and all(cand is not r for r in ranked):
+                ranked.append(cand)
+        if not ranked:
+            return None
+        ranked.extend(c for c in cands if all(c is not r for r in ranked))
+        return ranked
+
+    def _rank_by_spatial_context(
+        self,
+        cands: Sequence[Any],
+        *,
+        query: str,
+        head: str,
+        relation: Optional[str],
+        all_objects: Sequence[Any],
+        allow_external: bool = True,
+    ) -> Optional[list[Any]]:
+        """Rank same-label candidates by the query's relation clause or the task instruction.
+
+        ``"black bowl between the plate and the ramekin"`` (or plain ``"black bowl"`` with that
+        phrase in the task instruction) ranks the matching bowl first. Prefers
+        `disambiguate_scene_objects` from `async_rua.perception_daemon` when available.
+        """
+        if len(cands) <= 1:
+            return None
+        rel_text: Optional[str] = relation if _has_spatial_cue(relation) else None
+        if rel_text is None:
+            ctx = _instruction_context_for(head, self.task_instruction)
+            rel_text = ctx if _has_spatial_cue(ctx) else None
+        if rel_text is None:
+            return None
+
+        if allow_external and all(isinstance(c, SceneObject) for c in cands):
+            ext = _resolve_perception_helper("disambiguate_scene_objects")
+            if ext is not None:
+                full_query = f"{head} {rel_text}".strip()
+                try:
+                    out = ext(list(cands), full_query, all_objects=list(all_objects))
+                    ranked = self._coerce_ranked(out, list(cands))
+                    if ranked:
+                        return ranked
+                except Exception:
+                    logger.debug("disambiguate_scene_objects failed; using local fallback", exc_info=True)
+        return local_rank_by_spatial_relation(cands, rel_text, all_objects)
+
     def _resolve_mask_entry(
         self,
         item: Any,
@@ -1637,6 +2297,7 @@ class AsyncRobotDispatch:
         resolved = [self._resolve_mask_entry(it, frames) for it in items]
         if not resolved:
             return self._missing_thing("mask", "empty mask list", thing_id=keep_id or 0)
+        hold_state = self._holding_state()
 
         # If multiple masks share a camera (e.g. a MaskList returned by `find(cam, ...)`),
         # measure the top-ranked mask rather than merging distinct objects from one view.
@@ -1656,12 +2317,8 @@ class AsyncRobotDispatch:
             if frame is not None and frame.depth is not None and pixels is not None:
                 if pixels.ndim == 2 and pixels.shape == tuple(frame.depth.shape[:2]):
                     had_depth_frame = True
-                    pts = back_project_mask(
-                        pixels,
-                        frame.depth,
-                        frame.calibration,
-                        robot_mask=frame.robot_mask,
-                    )
+                    held = self._held_object_mask(frame, hold_state) if hold_state is not None else None
+                    pts, eff_robot_mask = self._backproject_target(pixels, frame, held)
                     if len(pts) > 0:
                         clouds.append(pts)
                         cam_origins.append(
@@ -1671,7 +2328,7 @@ class AsyncRobotDispatch:
                             pixels,
                             frame.depth,
                             frame.calibration,
-                            robot_mask=frame.robot_mask,
+                            robot_mask=eff_robot_mask,
                         )
                         if rz is not None and math.isfinite(rz):
                             ring_zs.append(float(rz))
@@ -1768,11 +2425,19 @@ class AsyncRobotDispatch:
             )
 
         sem_tokens, pos_hint = _parse_query_tokens(query)
+        head, relation = split_relational_query(query)
+        if relation is not None:
+            sem_tokens, pos_hint = _parse_query_tokens(head)
         robot_state: Optional[RobotState] = None
         try:
             robot_state = self.hal.get_state()
         except Exception:
             pass
+        hold_state = (
+            robot_state
+            if (self.held_object_masking and robot_state is not None and robot_state.is_holding_object)
+            else None
+        )
 
         def _run_prompt(
             prompt_text: str,
@@ -1802,20 +2467,16 @@ class AsyncRobotDispatch:
             raw_entries: list[tuple[str, RGBDFrame, Any, np.ndarray]] = []
             for cam_name, frame, dets in per_cam_results:
                 cam_origin = np.asarray(frame.calibration.extrinsic_c2w, dtype=np.float64)[:3, 3]
+                held = self._held_object_mask(frame, hold_state) if hold_state is not None else None
                 for det in dets:
-                    pts = back_project_mask(
-                        det.mask,
-                        frame.depth,
-                        frame.calibration,
-                        robot_mask=frame.robot_mask,
-                    )
+                    pts, eff_robot_mask = self._backproject_target(det.mask, frame, held)
                     if len(pts) == 0:
                         continue
                     ring_z = estimate_surrounding_ring_z(
                         det.mask,
                         frame.depth,
                         frame.calibration,
-                        robot_mask=frame.robot_mask,
+                        robot_mask=eff_robot_mask,
                     )
                     view_dets.append(
                         ViewDetection3D(
@@ -1853,7 +2514,7 @@ class AsyncRobotDispatch:
             )
             return fused, raw_entries
 
-        prompt_used = query.strip()
+        prompt_used = head if relation is not None else query.strip()
         fused, raw_entries = _run_prompt(prompt_used)
         if not fused and pos_hint is not None:
             sem_query = " ".join(sem_tokens).strip()
@@ -1869,6 +2530,12 @@ class AsyncRobotDispatch:
             )
 
         ordered = self._sort_fused_by_hint(fused, pos_hint, near_xyz=near_xyz)
+        if near_xyz is None and pos_hint is None and len(ordered) > 1:
+            ranked = self._rank_by_spatial_context(
+                ordered, query=query, head=head, relation=relation, all_objects=objects, allow_external=False
+            )
+            if ranked:
+                ordered = ranked
         chosen = ordered[0]
         others = ordered[1:]
 
@@ -1928,8 +2595,10 @@ class AsyncRobotDispatch:
         """Match perceived `SceneObject`s by semantic label + positional hints (`left`/`right`/`front`/`back`)."""
         if not objects:
             return []
-        raw_norm = _normalize_text(query)
-        sem_tokens, pos_hint = _parse_query_tokens(query)
+        head, relation = split_relational_query(query)
+        match_query = head if relation is not None else query
+        raw_norm = _normalize_text(match_query)
+        sem_tokens, pos_hint = _parse_query_tokens(match_query)
         if not sem_tokens and not raw_norm:
             return list(objects)
 
@@ -1972,6 +2641,17 @@ class AsyncRobotDispatch:
                 )
         else:
             top_tier.sort(key=lambda it: (-it[1], -it[0], -it[2], int(it[3].age_ms)))
+            if len(top_tier) > 1:
+                ranked = self._rank_by_spatial_context(
+                    [it[3] for it in top_tier],
+                    query=query,
+                    head=head,
+                    relation=relation,
+                    all_objects=objects,
+                )
+                if ranked:
+                    order = {id(o): i for i, o in enumerate(ranked)}
+                    top_tier.sort(key=lambda it: order.get(id(it[3]), len(order)))
 
         rest = [item for item in scored if item not in top_tier]
         rest.sort(key=lambda it: (-it[0], -it[1], -it[2]))
@@ -2870,14 +3550,23 @@ class AsyncKernelSession:
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         await asyncio.to_thread(self.close)
 
-    def run_cell_sync(self, code: str, epoch_id: int) -> SandboxCellOutcome:
-        """Execute one Python cell synchronously inside the persistent sandbox subprocess."""
+    def run_cell_sync(self, code: str, epoch_id: int, *, lookahead: bool = False) -> SandboxCellOutcome:
+        """Execute one Python cell synchronously inside the persistent sandbox subprocess.
+
+        ``lookahead=True`` arms end-of-cell lookahead in the dispatch for this cell.
+        """
         with self._sync_lock:
             if self._kernel is None:
                 self.start()
             assert self._kernel is not None
-            self.dispatch.begin_cell(epoch_id)
-            cell_res: CellResult = self._kernel.run(code)
+            expected = estimate_static_mutating_rpc_count(code) if lookahead else None
+            self.dispatch.begin_cell(epoch_id, lookahead=lookahead, expected_mutating_rpcs=expected)
+            try:
+                cell_res: CellResult = self._kernel.run(code)
+            finally:
+                valid_seq = self.dispatch.lookahead_active_seq
+                # Disarm so no stale callback can fire between cells.
+                self.dispatch._cell_lookahead_enabled = False
             return SandboxCellOutcome(
                 output=cell_res.output,
                 error=cell_res.error,
@@ -2893,9 +3582,13 @@ class AsyncKernelSession:
                 estop_latched=bool(self.dispatch._cell_estop_latched),
                 elapsed_s=float(cell_res.elapsed),
                 calls=list(cell_res.calls),
+                lookahead_fires=int(self.dispatch._cell_lookahead_fires),
+                lookahead_valid_seq=valid_seq,
+                post_lookahead_rpc_called=bool(self.dispatch.post_lookahead_rpc_called),
+                mutating_rpcs=int(self.dispatch._cell_mutating_rpcs),
             )
 
-    async def run_cell(self, code: str, epoch_id: int) -> SandboxCellOutcome:
+    async def run_cell(self, code: str, epoch_id: int, *, lookahead: bool = False) -> SandboxCellOutcome:
         """Execute one Python cell off the asyncio event loop inside the persistent sandbox."""
         async with self._run_lock:
-            return await asyncio.to_thread(self.run_cell_sync, code, epoch_id)
+            return await asyncio.to_thread(self.run_cell_sync, code, epoch_id, lookahead=lookahead)
