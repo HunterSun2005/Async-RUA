@@ -28,6 +28,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import importlib
+import inspect
 import itertools
 import logging
 import math
@@ -2108,7 +2109,14 @@ class AsyncRobotDispatch:
         fn = _resolve_perception_helper("build_held_object_mask")
         if fn is not None:
             try:
-                mask = fn(frame, state)
+                sig_params = inspect.signature(fn).parameters
+                accepts_table_z = "table_z" in sig_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+                )
+                if accepts_table_z:
+                    mask = fn(frame, state, table_z=self.table_z)
+                else:
+                    mask = fn(frame, state)
             except Exception:
                 logger.debug("build_held_object_mask failed; using local fallback", exc_info=True)
                 mask = local_held_object_mask(frame, state, floor_z=self.table_z + 0.035)

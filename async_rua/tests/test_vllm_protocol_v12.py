@@ -1184,7 +1184,9 @@ print(json.dumps({
     assert _flag_value(argv_mtp, "--quantization") == "fp8"
     assert "--enforce-eager" not in argv_mtp
 
-    # 3. SPEC_METHOD=dflash + FP8_QUANT=fp8_per_tensor + custom CUDA_VISIBLE_DEVICES=0,1.
+    # 3. SPEC_METHOD=dflash + FP8_QUANT=fp8_per_tensor + custom CUDA_VISIBLE_DEVICES=0,1:
+    #    v1.5 enables compact CUDA graphs (`[1,2,4,8,16]`) by default, and only passes
+    #    `--enforce-eager` when `ENFORCE_EAGER=1`.
     devs_df, argv_df = _run_launch(
         {
             "SPEC_METHOD": "dflash",
@@ -1200,4 +1202,22 @@ print(json.dumps({
     assert argv_df.count("--enable-prefix-caching") == 1
     assert argv_df.count("--enable-chunked-prefill") == 1
     assert _flag_value(argv_df, "--quantization") == "fp8_per_tensor"
-    assert "--enforce-eager" in argv_df
+    assert "--enforce-eager" not in argv_df
+    assert "--compilation-config" in argv_df
+    comp_cfg = json.loads(_flag_value(argv_df, "--compilation-config"))
+    assert comp_cfg["cudagraph_mode"] == "FULL_AND_PIECEWISE"
+    assert comp_cfg["cudagraph_capture_sizes"] == [1, 2, 4, 8, 16]
+
+    # 4. SPEC_METHOD=dflash with ENFORCE_EAGER=1 switches from CUDA graphs to `--enforce-eager`.
+    devs_df_eager, argv_df_eager = _run_launch(
+        {
+            "SPEC_METHOD": "dflash",
+            "DRAFT_MODEL": str(draft_dir),
+            "FP8_QUANT": "fp8_per_tensor",
+            "CUDA_VISIBLE_DEVICES": "0,1",
+            "ENFORCE_EAGER": "1",
+        }
+    )
+    assert devs_df_eager == "0,1"
+    assert "--enforce-eager" in argv_df_eager
+    assert "--compilation-config" not in argv_df_eager

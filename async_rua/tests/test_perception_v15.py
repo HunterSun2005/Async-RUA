@@ -482,3 +482,103 @@ def test_generic_label_compat_and_flat_surface_detection() -> None:
     assert mat.bbox_xyz[2] <= 0.015 and mat.pos_xyz[2] <= 0.01
     blk = fused["wooden block"]
     assert abs(blk.pos_xyz[2] - 0.025) < 0.006 and abs(blk.bbox_xyz[2] - 0.05) < 0.006
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression: placement descent must never erase destination zones/cubes
+# ---------------------------------------------------------------------------
+
+
+def test_held_object_mask_preserves_destination_zone_during_descent_mujoco_and_libero() -> None:
+    """Vertical cylinder + table_z clamp never erases tabletop zones/plates at table_z=0.0 or 0.90."""
+    for table_z in (0.0, 0.90):
+        cal = _look_at_calibration(
+            "agentview",
+            eye=(0.95, 0.0, table_z + 0.55),
+            target=(0.50, 0.0, table_z),
+            width=200,
+            height=160,
+            fx=220.0,
+            fy=220.0,
+        )
+        zone = _SceneBox("blue_zone", (0.50, 0.0, table_z + 0.003), (0.14, 0.14, 0.006), (30, 60, 220))
+        held_cube = _SceneBox("red_cube", (0.50, 0.0, table_z + 0.055), (0.048, 0.048, 0.048), (220, 35, 35))
+        frame, masks = _render_scene_with_masks([zone, held_cube], cal, table_z=table_z)
+        state = RobotState(
+            monotonic_ns=frame.monotonic_ns,
+            eef_pose=[0.50, 0.0, table_z + 0.055, 1.0, 0.0, 0.0, 0.0],
+            eef_vel=[0.0] * 6,
+            eef_speed_mps=0.0,
+            gripper_width=0.045,
+            wrench_6d=[0.0] * 6,
+            is_holding_object=True,
+        )
+        held_raw = build_held_object_mask(frame, state, table_z=table_z, dilate_px=0)
+        assert held_raw is not None
+        # Zero pixels of the destination zone on the table are masked
+        assert int((held_raw & masks["blue_zone"]).sum()) == 0
+        # The descending held cube itself IS masked
+        assert (held_raw & masks["red_cube"]).sum() >= 0.95 * masks["red_cube"].sum()
+
+
+def test_daemon_stacking_descent_does_not_erase_destination_cube() -> None:
+    """When the held cube is segmented in 2D, intersecting with its dilated mask preserves the target cube."""
+    cal = _look_at_calibration(
+        "agentview",
+        eye=(0.95, 0.0, 0.55),
+        target=(0.50, 0.0, 0.03),
+        width=200,
+        height=160,
+        fx=220.0,
+        fy=220.0,
+    )
+    blue_cube = _SceneBox("blue_cube", (0.50, 0.0, 0.024), (0.048, 0.048, 0.048), (30, 60, 220))
+    red_cube = _SceneBox("red_cube", (0.50, 0.0, 0.085), (0.048, 0.048, 0.048), (220, 35, 35))
+    frame, masks = _render_scene_with_masks([blue_cube, red_cube], cal, table_z=0.0)
+    state = RobotState(
+        monotonic_ns=frame.monotonic_ns,
+        eef_pose=[0.50, 0.0, 0.085, 1.0, 0.0, 0.0, 0.0],
+        eef_vel=[0.0] * 6,
+        eef_speed_mps=0.0,
+        gripper_width=0.045,
+        wrench_6d=[0.0] * 6,
+        is_holding_object=True,
+    )
+
+    class _StackSegmenter:
+        thread_safe = True
+
+        def segment(self, fr: RGBDFrame, *, expected_labels=None, robot_mask=None) -> list[Detection2D]:
+            return [
+                Detection2D("blue_cube", masks["blue_cube"].copy(), 0.9, (0.12, 0.24, 0.86), area=int(masks["blue_cube"].sum())),
+                Detection2D("red_cube", masks["red_cube"].copy(), 0.9, (0.86, 0.14, 0.14), area=int(masks["red_cube"].sum())),
+            ]
+
+    class _StackHAL(MockRobotHAL):
+        def get_rgbd_frames(self) -> dict[str, RGBDFrame]:
+            return {"agentview": replace(frame, monotonic_ns=now_ns())}
+
+        def get_state(self) -> RobotState:
+            return replace(state, monotonic_ns=now_ns())
+
+    def _run(masking: bool) -> dict[str, SceneObject]:
+        daemon = PerceptionDaemon(
+            _StackHAL(),
+            config=PerceptionConfig(held_object_masking=masking),
+            segmenter=_StackSegmenter(),
+            table_z=0.0,
+        )
+        try:
+            objs, _ = daemon.measure_once()
+            objs, _ = daemon.measure_once()
+        finally:
+            daemon.close()
+        return {o.label: o for o in objs}
+
+    with_mask = _run(True)
+    no_mask = _run(False)
+    assert "blue_cube" in with_mask and "red_cube" in with_mask
+    # Held masking must not shift or erase the destination blue_cube relative to unmasked view
+    for axis in range(3):
+        assert abs(with_mask["blue_cube"].pos_xyz[axis] - no_mask["blue_cube"].pos_xyz[axis]) < 0.008
+    assert with_mask["red_cube"].pos_xyz[2] > 0.06

@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Literal, Optional, Sequence
 
+import cv2
 import numpy as np
 
 from async_rua.contracts.interfaces import EventRecorder, RobotHAL
@@ -42,6 +43,7 @@ from .geometry_3d import (
     build_held_object_mask,
     estimate_surrounding_ring_z,
     fuse_multiview_detections,
+    is_flat_scene_object,
     labels_compatible,
 )
 from .fast_tracker import FastMaskTracker3D
@@ -294,6 +296,7 @@ class PerceptionDaemon:
         self._keyframe_generation: int = 0
         self._last_keyframe_submit_mono: float = 0.0
         self._last_holding: Optional[bool] = None
+        self._latched_held_label: Optional[str] = None
 
     # ------------------------------------------------------------------
     # Lifecycle (PerceptionSource protocol)
@@ -526,6 +529,7 @@ class PerceptionDaemon:
             self._occlude_until_ns.clear()
             self._active_blackout_cams.clear()
             self._last_holding = None
+            self._latched_held_label = None
         self._invalidate_pending_keyframe()
         if self._fast_tracker is not None:
             self._fast_tracker.reset()
@@ -989,7 +993,7 @@ class PerceptionDaemon:
             tracker_ms_accum = 0.0
 
             # Held-object occlusion masks (pixels of what the gripper holds)
-            held_label = self._held_object_label(robot_state) if robot_state.is_holding_object else None
+            held_label = self._held_object_label(robot_state, table_z=table_z)
             held_masks: dict[str, Optional[np.ndarray]] = {}
             if self.config.held_object_masking and robot_state.is_holding_object:
                 for cam_name, frame in segmentable_frames.items():
@@ -999,6 +1003,7 @@ class PerceptionDaemon:
                             robot_state,
                             held_radius_m=self.config.held_radius_m,
                             depth_margin_m=self.config.held_depth_margin_m,
+                            table_z=table_z,
                         )
                     except Exception as exc:  # pragma: no cover - defensive
                         logger.debug("held mask failed for %s: %s", cam_name, exc)
@@ -1013,9 +1018,19 @@ class PerceptionDaemon:
                 if held is not None and rm is not None:
                     held_sel = held & ~np.asarray(rm, dtype=bool)
                 held_idx = self._select_held_detection(dets_2d, held_sel, held_label)
+                if held_idx is not None and self._latched_held_label is None:
+                    self._latched_held_label = dets_2d[held_idx].label
+                held_excl = held
+                if held_excl is not None and held_idx is not None:
+                    det_mask = np.asarray(dets_2d[held_idx].mask, dtype=bool)
+                    if det_mask.shape == held_excl.shape and np.any(det_mask):
+                        det_dilated = cv2.dilate(
+                            det_mask.astype(np.uint8), np.ones((3, 3), np.uint8)
+                        ).astype(bool)
+                        held_excl = held_excl & det_dilated
                 eff_mask = rm
-                if held is not None and np.any(held):
-                    eff_mask = held if rm is None else (np.asarray(rm, dtype=bool) | held)
+                if held_excl is not None and np.any(held_excl):
+                    eff_mask = held_excl if rm is None else (np.asarray(rm, dtype=bool) | held_excl)
                 cam_origin = np.asarray(frame.calibration.extrinsic_c2w, dtype=np.float64)[:3, 3]
                 cam_dets: list[ViewDetection3D] = []
                 for i, det in enumerate(dets_2d):
@@ -1318,18 +1333,29 @@ class PerceptionDaemon:
         with self._lock:
             self._stats["slow_keyframe_ticks"] += 1
 
-    def _held_object_label(self, robot_state: RobotState) -> Optional[str]:
-        """Label of the tracked object nearest the grasp point while holding (within 15 cm)."""
+    def _held_object_label(
+        self, robot_state: RobotState, *, table_z: float = 0.0
+    ) -> Optional[str]:
+        """Label of the held object, latched across a carry so long moves don't misidentify pads."""
+        if not bool(robot_state.is_holding_object):
+            self._latched_held_label = None
+            return None
+        if self._latched_held_label is not None:
+            return self._latched_held_label
         if robot_state.eef_pose is None or len(robot_state.eef_pose) < 3:
             return None
         eef = np.asarray(robot_state.eef_pose[:3], dtype=np.float64)
         best_label: Optional[str] = None
         best_d = 0.15
         for obj in self.registry.get_objects():
+            if is_flat_scene_object(obj, table_z=table_z):
+                continue
             d = float(np.linalg.norm(np.asarray(obj.pos_xyz, dtype=np.float64) - eef))
             if d < best_d:
                 best_d = d
                 best_label = obj.label
+        if best_label is not None:
+            self._latched_held_label = best_label
         return best_label
 
     @staticmethod

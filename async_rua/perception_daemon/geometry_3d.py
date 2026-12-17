@@ -362,19 +362,22 @@ def build_held_object_mask(
     *,
     held_radius_m: float = 0.085,
     depth_margin_m: float = 0.09,
-    grasp_zone_z: tuple[float, float] = (-0.02, 0.05),
+    grasp_zone_z: tuple[float, float] = (-0.065, 0.055),
+    table_z: Optional[float] = None,
+    table_clearance_m: float = 0.022,
     dilate_px: int = 3,
 ) -> Optional[np.ndarray]:
     """Pixels of ``frame`` showing what the gripper currently holds (``(H, W)`` bool).
 
     Returns ``None`` when ``robot_state`` is missing or the gripper is not holding anything.
-    The held object is modelled as a capsule of radius ``held_radius_m`` swept along the grasp
-    zone ``eef_z + grasp_zone_z[0] .. eef_z + grasp_zone_z[1]`` around the grasp point
-    ``robot_state.eef_pose[:3]``.  Its 3D bounding box is projected into ``frame.calibration``
-    to get the image footprint; inside it, a pixel belongs to the held object when its valid
-    depth is consistent with the grasp point's camera distance (``|depth - d_tcp| <=
-    depth_margin_m``) AND its back-projected world point lies inside the capsule, so surfaces
-    lying beneath the held object (a plate under a carried bowl) are never included.
+    The held object is modelled as a vertical cylinder of radius ``held_radius_m`` bounded in
+    world Z to ``[z_lo, z_hi]`` around the grasp point ``robot_state.eef_pose[:3]`` (with no
+    bottom spherical endcap). When ``table_z`` is provided, ``z_lo`` is clamped above
+    ``table_z + table_clearance_m`` so tabletop zones and plates are never masked during
+    placement descent. Its 3D bounding box is projected into ``frame.calibration`` to get the
+    image footprint; inside it, a pixel belongs to the held object when its valid depth is
+    consistent with the grasp point's camera distance (``|depth - d_tcp| <= depth_margin_m``)
+    AND its back-projected world point lies inside the cylinder.
     The mask is dilated by ``dilate_px`` pixels to swallow silhouette edges.
     """
     if robot_state is None or not bool(robot_state.is_holding_object):
@@ -387,16 +390,20 @@ def build_held_object_mask(
     cal = frame.calibration
     tcp = np.asarray(robot_state.eef_pose[:3], dtype=np.float64)
     r = float(max(1e-3, held_radius_m))
-    z_seg_lo = float(tcp[2] + min(grasp_zone_z))
-    z_seg_hi = float(tcp[2] + max(grasp_zone_z))
+    z_lo = float(tcp[2] + min(grasp_zone_z))
+    z_hi = float(tcp[2] + max(grasp_zone_z))
+    if table_z is not None:
+        z_lo = max(z_lo, float(table_z) + float(table_clearance_m))
+    if z_hi <= z_lo:
+        return out
 
-    # Projected footprint of the capsule's 3D bounding box
+    # Projected footprint of the vertical cylinder's 3D bounding box
     corners = np.array(
         [
             [tcp[0] + sx * r, tcp[1] + sy * r, z]
             for sx in (-1.0, 1.0)
             for sy in (-1.0, 1.0)
-            for z in (z_seg_lo - r, z_seg_hi + r)
+            for z in (z_lo, z_hi)
         ],
         dtype=np.float64,
     )
@@ -406,7 +413,7 @@ def build_held_object_mask(
         return out
     uv_f = uv[in_front]
     if not np.all(in_front):
-        # Part of the capsule is behind the camera: fall back to the full image extent
+        # Part of the cylinder is behind the camera: fall back to the full image extent
         u0, v0, u1, v1 = 0, 0, w, h
     else:
         u0 = int(math.floor(float(np.min(uv_f[:, 0])))) - 1
@@ -428,11 +435,9 @@ def build_held_object_mask(
     if len(us) == 0:
         return out
     pts = back_project_pixels(us + u0, vs + v0, d_roi[vs, us].astype(np.float64), cal)
-    z_axis = np.clip(pts[:, 2], z_seg_lo, z_seg_hi)
-    dist = np.sqrt(
-        (pts[:, 0] - tcp[0]) ** 2 + (pts[:, 1] - tcp[1]) ** 2 + (pts[:, 2] - z_axis) ** 2
-    )
-    inside = dist <= r
+    dx = pts[:, 0] - tcp[0]
+    dy = pts[:, 1] - tcp[1]
+    inside = ((dx * dx + dy * dy) <= r * r) & (pts[:, 2] >= z_lo) & (pts[:, 2] <= z_hi)
     if not np.any(inside):
         return out
     out[vs[inside] + v0, us[inside] + u0] = True
