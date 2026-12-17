@@ -1246,3 +1246,509 @@ def test_verifier_regressions_stale_epoch_race_http_error_and_truncation_cap() -
     asyncio.run(_run())
 
 
+# ---------------------------------------------------------------------------
+# 8. Live LIBERO Bugfix Regressions (#55): On-Demand SAM3 find/measure,
+#    True Pixel Back-Projection, Near-Vertical Yaw, & Force Limit Passthrough
+# ---------------------------------------------------------------------------
+
+
+def _make_pinhole_calibration(
+    name: str,
+    eye: tuple[float, float, float],
+    target: tuple[float, float, float],
+    *,
+    width: int = 160,
+    height: int = 120,
+    fx: float = 180.0,
+    fy: float = 180.0,
+):
+    from async_rua.contracts import CameraCalibration
+
+    eye_v = np.asarray(eye, dtype=np.float64)
+    tgt_v = np.asarray(target, dtype=np.float64)
+    forward = tgt_v - eye_v
+    forward /= np.linalg.norm(forward)
+    cam_z = -forward
+    up_world = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    if abs(float(np.dot(cam_z, up_world))) > 0.99:
+        up_world = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    cam_x = np.cross(up_world, cam_z)
+    cam_x /= np.linalg.norm(cam_x)
+    cam_y = np.cross(cam_z, cam_x)
+    cam_y /= np.linalg.norm(cam_y)
+
+    c2w = np.eye(4, dtype=np.float64)
+    c2w[:3, 0] = cam_x
+    c2w[:3, 1] = cam_y
+    c2w[:3, 2] = cam_z
+    c2w[:3, 3] = eye_v
+    return CameraCalibration(
+        name=name,
+        width=width,
+        height=height,
+        fx=fx,
+        fy=fy,
+        cx=(width - 1) / 2.0,
+        cy=(height - 1) / 2.0,
+        extrinsic_c2w=c2w.tolist(),
+    )
+
+
+def _render_analytic_rgbd(
+    boxes: list[tuple[str, tuple[float, float, float], tuple[float, float, float], tuple[int, int, int], bool]],
+    cal: Any,
+    *,
+    table_z: float = -0.010,
+) -> tuple[Any, dict[str, np.ndarray]]:
+    from async_rua.contracts import RGBDFrame
+
+    h, w = cal.height, cal.width
+    ext = np.asarray(cal.extrinsic_c2w, dtype=np.float64)
+    rot, origin = ext[:3, :3], ext[:3, 3]
+
+    us, vs = np.meshgrid(np.arange(w, dtype=np.float64), np.arange(h, dtype=np.float64))
+    local_dir = np.stack(
+        [(us - cal.cx) / cal.fx, -(vs - cal.cy) / cal.fy, -np.ones_like(us)],
+        axis=-1,
+    )
+    world_dir = local_dir @ rot.T
+
+    rgb = np.full((h, w, 3), 195, dtype=np.uint8)
+    depth = np.full((h, w), np.inf, dtype=np.float64)
+    owner = np.full((h, w), -1, dtype=np.int32)
+
+    dz = world_dir[:, :, 2]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t_table = (table_z - origin[2]) / dz
+    hit_table = np.isfinite(t_table) & (t_table > 0.05) & (t_table < 6.0)
+    depth[hit_table] = t_table[hit_table]
+
+    inv_dir = np.where(
+        np.abs(world_dir) > 1e-12,
+        1.0 / np.where(np.abs(world_dir) > 1e-12, world_dir, 1.0),
+        np.inf,
+    )
+    for idx, (_name, center, size, color, _is_robot) in enumerate(boxes):
+        c = np.asarray(center, dtype=np.float64)
+        half = 0.5 * np.asarray(size, dtype=np.float64)
+        t0 = (c - half - origin) * inv_dir
+        t1 = (c + half - origin) * inv_dir
+        t_enter = np.max(np.minimum(t0, t1), axis=-1)
+        t_exit = np.min(np.maximum(t0, t1), axis=-1)
+        hit = (t_exit >= np.maximum(t_enter, 0.03)) & (t_enter < depth)
+        if not np.any(hit):
+            continue
+        depth[hit] = t_enter[hit]
+        rgb[hit] = np.asarray(color, dtype=np.uint8)
+        owner[hit] = idx
+
+    robot_mask = np.zeros((h, w), dtype=bool)
+    masks: dict[str, np.ndarray] = {}
+    for idx, (name, _c, _s, _col, is_robot) in enumerate(boxes):
+        m = owner == idx
+        masks[name] = m
+        if is_robot:
+            robot_mask |= m
+
+    frame = RGBDFrame(
+        cam_name=cal.name,
+        monotonic_ns=now_ns(),
+        rgb=rgb,
+        depth=np.where(np.isfinite(depth), depth, 0.0).astype(np.float32),
+        rgb_jpeg=b"",
+        calibration=cal,
+        robot_mask=robot_mask,
+    )
+    return frame, masks
+
+
+def test_live_fix_on_demand_sam3_find_and_true_pixel_backprojection_measure() -> None:
+    """Verify #55 Bug #2: on-demand SAM3 find/measure + true mask.pixels 3D back-projection."""
+    import base64
+    import http.server
+    import io
+    from PIL import Image
+    from async_rua.perception_daemon import Sam3Segmenter, sam3_image_id
+
+    def _png_b64(mask: np.ndarray) -> str:
+        buf = io.BytesIO()
+        Image.fromarray(mask.astype(np.uint8) * 255, mode="L").save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    def _bbox_list(mask: np.ndarray) -> list[int]:
+        ys, xs = np.nonzero(mask)
+        if len(xs) == 0:
+            return [0, 0, 0, 0]
+        return [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
+
+    # LIBERO-style tabletop at z = -0.010 m with black bowl, plate, ramekin, and a robot arm link.
+    table_z = -0.010
+    bowl_gt = (0.59, 0.16, 0.015)  # height 0.050 -> bottom -0.010, top 0.040
+    plate_gt = (0.72, 0.16, 0.002)  # height 0.024 -> bottom -0.010, top 0.014
+    ramekin_gt = (0.46, 0.15, 0.012)  # height 0.044 -> bottom -0.010, top 0.034
+    scene_boxes = [
+        ("black bowl", bowl_gt, (0.09, 0.09, 0.050), (30, 30, 35), False),
+        ("plate", plate_gt, (0.14, 0.14, 0.024), (235, 235, 235), False),
+        ("ramekin", ramekin_gt, (0.075, 0.075, 0.044), (210, 195, 175), False),
+        ("robot_link", (0.40, -0.14, 0.14), (0.06, 0.06, 0.10), (120, 120, 125), True),
+    ]
+
+    agent_cal = _make_pinhole_calibration(
+        "agentview",
+        eye=(0.98, -0.35, 0.56),
+        target=(0.58, 0.12, 0.01),
+        width=200,
+        height=150,
+        fx=200.0,
+        fy=200.0,
+    )
+    wrist_cal = _make_pinhole_calibration(
+        "wrist",
+        eye=(0.59, 0.16, 0.52),
+        target=(0.59, 0.16, 0.01),
+        width=160,
+        height=120,
+        fx=180.0,
+        fy=180.0,
+    )
+
+    agent_frame, agent_masks = _render_analytic_rgbd(scene_boxes, agent_cal, table_z=table_z)
+    wrist_frame, wrist_masks = _render_analytic_rgbd(scene_boxes, wrist_cal, table_z=table_z)
+    for name in ("black bowl", "plate", "ramekin"):
+        assert int(np.count_nonzero(agent_masks[name])) >= 40, f"{name} too small in agentview"
+    assert int(np.count_nonzero(wrist_masks["black bowl"])) >= 40
+
+    img_masks_by_id = {
+        sam3_image_id(agent_frame.rgb): agent_masks,
+        sam3_image_id(wrist_frame.rgb): wrist_masks,
+    }
+
+    recorded_requests: list[dict[str, Any]] = []
+    uploaded_images: dict[str, np.ndarray] = {}
+    srv_lock = threading.Lock()
+
+    class _Sam3Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                self._send_json(200, {"ok": True})
+            else:
+                self._send_json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if self.path == "/image":
+                raw = base64.b64decode(body["rgb_b64"])
+                h, w = int(body["shape"][0]), int(body["shape"][1])
+                rgb = np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3)).copy()
+                img_id = sam3_image_id(rgb)
+                with srv_lock:
+                    uploaded_images[img_id] = rgb
+                self._send_json(200, {"image_id": img_id})
+                return
+
+            if self.path == "/segment":
+                img_id = body.get("image_id", "")
+                with srv_lock:
+                    recorded_requests.append(dict(body))
+                    has_img = img_id in uploaded_images
+                if not has_img:
+                    self._send_json(404, {"error": "unknown image"})
+                    return
+                cam_masks = img_masks_by_id.get(img_id, {})
+                out_masks: list[dict[str, Any]] = []
+                if "text" in body:
+                    query = str(body["text"]).strip().lower()
+                    if query in cam_masks and np.any(cam_masks[query]):
+                        m = cam_masks[query]
+                        out_masks.append(
+                            {
+                                "png_b64": _png_b64(m),
+                                "score": 0.92,
+                                "box": _bbox_list(m),
+                                "area": int(np.count_nonzero(m)),
+                            }
+                        )
+                        # Also inject a low-score robot-arm false positive to verify ON_ROBOT filtering!
+                        if "robot_link" in cam_masks and np.any(cam_masks["robot_link"]):
+                            rm_fp = cam_masks["robot_link"]
+                            out_masks.append(
+                                {
+                                    "png_b64": _png_b64(rm_fp),
+                                    "score": 0.35,
+                                    "box": _bbox_list(rm_fp),
+                                    "area": int(np.count_nonzero(rm_fp)),
+                                }
+                            )
+                elif "points" in body:
+                    pts = body["points"]
+                    lbls = body.get("labels", [1] * len(pts))
+                    pos = [p for p, lv in zip(pts, lbls) if lv == 1]
+                    neg = [p for p, lv in zip(pts, lbls) if lv == 0]
+                    for obj_name, m in cam_masks.items():
+                        if obj_name == "robot_link" or not np.any(m):
+                            continue
+                        h_m, w_m = m.shape
+                        hit_pos = any(
+                            m[min(max(int(round(p[1])), 0), h_m - 1), min(max(int(round(p[0])), 0), w_m - 1)]
+                            for p in pos
+                        )
+                        hit_neg = any(
+                            m[min(max(int(round(p[1])), 0), h_m - 1), min(max(int(round(p[0])), 0), w_m - 1)]
+                            for p in neg
+                        )
+                        if hit_pos and not hit_neg:
+                            out_masks.append(
+                                {
+                                    "png_b64": _png_b64(m),
+                                    "score": 0.94,
+                                    "box": _bbox_list(m),
+                                    "area": int(np.count_nonzero(m)),
+                                }
+                            )
+                elif "box" in body:
+                    bx0, by0, bx1, by1 = (float(v) for v in body["box"])
+                    for obj_name, m in cam_masks.items():
+                        if obj_name == "robot_link" or not np.any(m):
+                            continue
+                        ys, xs = np.nonzero(m)
+                        cx, cy = float(xs.mean()), float(ys.mean())
+                        if bx0 <= cx <= bx1 and by0 <= cy <= by1:
+                            out_masks.append(
+                                {
+                                    "png_b64": _png_b64(m),
+                                    "score": 0.91,
+                                    "box": _bbox_list(m),
+                                    "area": int(np.count_nonzero(m)),
+                                }
+                            )
+                self._send_json(200, {"masks": out_masks})
+                return
+
+            self._send_json(404, {"error": "not found"})
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Sam3Handler)
+    httpd.daemon_threads = True
+    port = int(httpd.server_address[1])
+    srv_url = f"http://127.0.0.1:{port}"
+    srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    srv_thread.start()
+
+    class _RgbdHal(MockRobotHAL):
+        def get_rgbd_frames(self):
+            return {"agentview": agent_frame, "wrist": wrist_frame}
+
+    try:
+        hal = _RgbdHal()
+        # PerceptionDaemon caches ONLY "plate" (NOT "black bowl", NOT "ramekin") — reproducing #55!
+        daemon = PerceptionDaemon(
+            hal,
+            segmenter_backend="sam3",
+            sam3_url=srv_url,
+            expected_labels=["plate"],
+            table_z=table_z,
+        )
+        try:
+            cached_objs, _ = daemon.measure_once()
+            assert [o.label for o in cached_objs] == ["plate"]
+            # Clear recorded requests after warm-up tick so assertions focus on on-demand RPCs.
+            with srv_lock:
+                recorded_requests.clear()
+
+            # Direct unit check of Sam3Segmenter.segment_prompt validation & robot_mask filtering
+            sam_seg = daemon._segmenter
+            assert isinstance(sam_seg, Sam3Segmenter)
+            dets_bowl = sam_seg.segment_prompt(agent_frame, text="black bowl")
+            assert len(dets_bowl) == 1  # robot_link false positive (score 0.35) filtered by ON_ROBOT!
+            assert dets_bowl[0].label == "black bowl"
+            assert int(np.count_nonzero(dets_bowl[0].mask & agent_frame.robot_mask)) == 0
+            with pytest.raises(ValueError, match="not both"):
+                sam_seg.segment_prompt(agent_frame, text="black bowl", points=[(10.0, 10.0)])
+
+            # Compute exact click pixels on agentview for bowl, plate, and ramekin
+            def _centroid(mask: np.ndarray) -> tuple[float, float]:
+                ys, xs = np.nonzero(mask)
+                return (round(float(xs.mean()), 1), round(float(ys.mean()), 1))
+
+            px_bowl = _centroid(agent_masks["black bowl"])
+            px_plate = _centroid(agent_masks["plate"])
+            px_ramekin = _centroid(agent_masks["ramekin"])
+            box_plate = _bbox_list(agent_masks["plate"])
+
+            guard = EpochFlushGuard(hal=hal, initial_epoch=1, default_l2_force_limit_n=14.0)
+            dispatch = AsyncRobotDispatch(
+                hal=hal,
+                perception=daemon,
+                flush_guard=guard,
+                table_z=table_z,
+            )
+
+            with srv_lock:
+                recorded_requests.clear()
+
+            # Test through the REAL confined sandbox subprocess (verifying pickle round-trip too!)
+            with AsyncKernelSession(dispatch) as session:
+                out = session.run_cell_sync(
+                    f"""
+# 1. Two clicks -> two real distinct masks -> two distinct accurate 3D Things (NEVER collapsing to cached plate!)
+ms_bowl = robot.find("agentview", at={px_bowl})
+ms_plate = robot.find("agentview", at={px_plate})
+assert len(ms_bowl) == 1 and len(ms_plate) == 1
+m1, m2 = ms_bowl[0], ms_plate[0]
+assert m1.cam == "agentview" and m2.cam == "agentview"
+assert m1.pixels.dtype == bool and m2.pixels.dtype == bool
+assert m1.pixels.shape == {agent_frame.rgb.shape[:2]}
+assert int(np.count_nonzero(m1.pixels & m2.pixels)) == 0, "Bowl and plate masks overlapped!"
+assert m1.area == int(np.count_nonzero(m1.pixels)) and m1.area >= 40
+assert m2.area == int(np.count_nonzero(m2.pixels)) and m2.area >= 40
+assert m1.bbox == m1.box and m2.bbox == m2.box
+
+t1 = robot.measure(m1)
+t2 = robot.measure(m2)
+assert t1.found and t2.found
+err_bowl = float(np.linalg.norm(np.array(t1.center) - np.array({bowl_gt})))
+err_plate = float(np.linalg.norm(np.array(t2.center) - np.array({plate_gt})))
+assert err_bowl < 0.020, f"Bowl 3D error too high: {{t1.center}} vs {bowl_gt} (err={{err_bowl:.4f}})"
+assert err_plate < 0.020, f"Plate 3D error too high: {{t2.center}} vs {plate_gt} (err={{err_plate:.4f}})"
+assert abs(t1.center[0] - t2.center[0]) > 0.09, f"Bowl & plate collapsed to same X: {{t1.center}} vs {{t2.center}}"
+assert t1.pos == t1.center and t1.bottom == t1.on_z and len(t1.bbox) == 3 and len(t1.size) == 3
+assert t1.on_z < 0.0, f"Negative LIBERO on_z was clamped upward: {{t1.on_z}}"
+
+# 2. On-demand text find() works even when "black bowl" is NOT in PerceptionDaemon cache!
+ms_text = robot.find("agentview", "black bowl")
+assert len(ms_text) == 1 and ms_text[0].label == "black bowl"
+assert int(np.count_nonzero(ms_text[0].pixels & m1.pixels)) == m1.area
+
+# 3. On-demand text measure("black bowl") fuses multi-view (agentview + wrist) via SAM3!
+t_text = robot.measure("black bowl")
+assert t_text.found and t_text.label == "black bowl"
+assert set(t_text.views) == {{"agentview", "wrist"}}, f"Expected 2-view fusion, got {{t_text.views}}"
+err_text = float(np.linalg.norm(np.array(t_text.center) - np.array({bowl_gt})))
+assert err_text < 0.015, f"Multi-view text measure error: {{t_text.center}} vs {bowl_gt} (err={{err_text:.4f}})"
+
+# 4. Pixel tuple measure(('agentview', px_ramekin)) prompts SAM3 and back-projects real pixels!
+t_ram = robot.measure(("agentview", {px_ramekin}))
+assert t_ram.found
+err_ram = float(np.linalg.norm(np.array(t_ram.center) - np.array({ramekin_gt})))
+assert err_ram < 0.020, f"Ramekin pixel measure error: {{t_ram.center}} vs {ramekin_gt}"
+
+# 5. Box prompt + multi-point positive/negative prompt + cached mask_id + multi-view Mask list!
+ms_box = robot.find("agentview", box=({box_plate[0]}, {box_plate[1]}, {box_plate[2]}, {box_plate[3]}))
+assert len(ms_box) == 1 and int(np.count_nonzero(ms_box[0].pixels & m2.pixels)) == m2.area
+ms_pts = robot.find("agentview", points=[{px_bowl}, {px_plate}], labels=[1, 0])
+assert len(ms_pts) == 1 and int(np.count_nonzero(ms_pts[0].pixels & m1.pixels)) == m1.area
+t_by_id = robot.measure(m1.id)
+assert t_by_id.found and np.allclose(t_by_id.center, t1.center, atol=1e-4)
+m_wrist_bowl = robot.find("wrist", "black bowl")[0]
+t_mv_masks = robot.measure([m1, m_wrist_bowl])
+assert t_mv_masks.found and set(t_mv_masks.views) == {{"agentview", "wrist"}}
+assert float(np.linalg.norm(np.array(t_mv_masks.center) - np.array({bowl_gt}))) < 0.015
+
+print("SAM3_ON_DEMAND_OK", t1.center, t2.center, t_text.views)
+""",
+                    epoch_id=1,
+                )
+                assert out.error is None, out.error
+                assert "SAM3_ON_DEMAND_OK" in out.output
+
+            # Verify SAM3 HTTP server actually received on-demand point, text, and box requests!
+            with srv_lock:
+                point_reqs = [r for r in recorded_requests if "points" in r]
+                text_reqs = [r for r in recorded_requests if r.get("text") == "black bowl"]
+                box_reqs = [r for r in recorded_requests if "box" in r]
+            assert len(point_reqs) >= 4, f"Expected on-demand point requests, saw {recorded_requests}"
+            assert len(text_reqs) >= 3, f"Expected on-demand text requests (find + 2-cam measure), saw {text_reqs}"
+            assert len(box_reqs) >= 1, f"Expected on-demand box request, saw {recorded_requests}"
+
+            # Also verify measure("black bowl") triggers on-demand SAM3 even when cache tracks
+            # a non-exact label like "akita black bowl" (directly matching #55).
+            with srv_lock:
+                recorded_requests.clear()
+            akita_perc = MockPerceptionSource(
+                objects=[_make_scene_obj("akita black bowl", (0.75, 0.0, 0.05), obj_id="akita_1")]
+            )
+            akita_perc._segmenter = daemon._segmenter  # type: ignore[attr-defined]
+            dispatch_akita = AsyncRobotDispatch(
+                hal=hal,
+                perception=akita_perc,
+                flush_guard=guard,
+                table_z=table_z,
+            )
+            t_akita = dispatch_akita._rpc_measure("black bowl")
+            assert t_akita.found
+            assert float(np.linalg.norm(np.array(t_akita.center) - np.array(bowl_gt))) < 0.015
+            with srv_lock:
+                assert any(r.get("text") == "black bowl" for r in recorded_requests)
+        finally:
+            daemon.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        srv_thread.join(timeout=2.0)
+
+
+def test_live_fix_near_vertical_yaw_fold_and_force_limit_passthrough() -> None:
+    """Verify #55 Bug #4 (near-vertical yaw FOLD_DEG=10°) and P2 force-limit passthrough."""
+    import math
+    from async_rua.scheduler.kernel_bridge import _quat_xyzw_to_yaw_deg
+    from rua_harness.benches.pose import rotation_of
+    from rua_harness.geometry import exp_so3
+
+    # 1. LIBERO top-down tool orientation tilted 1.5° off vertical (pitch = 88.5°, yaw = 0°)
+    #    at EVERY azimuth (including the exact #55 -155° azimuth!) must report |yaw| < 3.0°!
+    base_down = rotation_of(90.0, 0.0, 0.0)
+    for az_deg in range(0, 360, 15):
+        axis = np.array([math.cos(math.radians(az_deg)), math.sin(math.radians(az_deg)), 0.0])
+        tilted = exp_so3(math.radians(1.5) * axis) @ base_down
+        q_tilted = _rot_to_quat_xyzw(tilted)
+        yaw_reported = _quat_xyzw_to_yaw_deg(q_tilted)
+        assert abs(yaw_reported) < 3.0, (
+            f"Near-vertical 1.5° tilt at az={az_deg}° jumped yaw to {yaw_reported}° (expected ~0°)"
+        )
+
+    # Exact #55 Turn 9 reproduction: Rz(-155°) @ Ry(88.5°) @ Rx(-155°) has pitch=88.5° & finger yaw=0°!
+    q_bug55_repro = _rot_to_quat_xyzw(rotation_of(88.5, -155.0, -155.0))
+    assert abs(_quat_xyzw_to_yaw_deg(q_bug55_repro)) < 3.0
+
+    # Exact #55 Stage A live LIBERO start quaternion:
+    q_libero_start = [0.01732, 0.72338, -0.01112, 0.69014]
+    assert abs(_quat_xyzw_to_yaw_deg(q_libero_start)) < 3.0
+
+    # Non-zero target yaw (e.g. +60°, -90°) tilted 1.5° off vertical stays accurate within 1.0°!
+    for target_yaw in (-90.0, 60.0):
+        rot_tilt = exp_so3(math.radians(1.5) * np.array([-0.8, -0.6, 0.0])) @ rotation_of(90.0, target_yaw, 0.0)
+        got_yaw = _quat_xyzw_to_yaw_deg(_rot_to_quat_xyzw(rot_tilt))
+        assert got_yaw == pytest.approx(target_yaw, abs=1.0)
+
+    # 2. P2 force limit passthrough: guard with 14.0 N limit passes stop_on_force_n=14.0 to goto & gripper!
+    hal = MockRobotHAL()
+    perc = MockPerceptionSource()
+    guard_14 = EpochFlushGuard(hal=hal, initial_epoch=1, default_l2_force_limit_n=14.0)
+    dispatch_14 = AsyncRobotDispatch(hal=hal, perception=perc, flush_guard=guard_14)
+    dispatch_14.begin_cell(epoch_id=1)
+    dispatch_14._rpc_goto([0.45, 0.0, 0.22])
+    dispatch_14._rpc_gripper("close")
+    dispatch_14._rpc_gripper("open")
+
+    names = [c.name for c in hal.dispatched]
+    assert "move_to" in names and "grasp" in names and "release" in names
+    for cmd in hal.dispatched:
+        assert cmd.stop_on_force_n == pytest.approx(14.0), (
+            f"Command {cmd.name} used stop_on_force_n={cmd.stop_on_force_n} instead of guard's 14.0 N"
+        )
+
+
+
