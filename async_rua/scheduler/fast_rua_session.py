@@ -57,6 +57,9 @@ from async_rua.scheduler.kernel_bridge import (
     AsyncKernelSession,
     AsyncRobotDispatch,
     DEFAULT_FINGER_STROKE_M,
+    DEFAULT_LOOKAHEAD_SPEED_MPS,
+    DEFAULT_LOOKAHEAD_T2_PROGRESS,
+    DEFAULT_LOOKAHEAD_WINDOW_MS,
     DEFAULT_SANDBOX_PROXY,
     DEFAULT_STEP_S,
     SandboxCellOutcome,
@@ -86,6 +89,14 @@ TRUNCATION_NOTICE: str = (
 )
 
 _UNRENDERED_PLACEHOLDER_RE = re.compile(r"\{\{[a-zA-Z0-9_]+\}\}")
+
+#: Header of the grounded Turn-0 scene table rendered into the task card (v1.5).
+INITIAL_SCENE_TABLE_HEADER: str = (
+    "[INITIAL 3D SCENE TABLE (from persistent perception — you may act directly or call "
+    "robot.find/measure to verify)]"
+)
+#: Marker prefix of the speculative tool preview sent while the final motion is landing (v1.5).
+LOOKAHEAD_PREVIEW_MARKER: str = "[lookahead preview]"
 
 
 def default_system_prompt_path() -> Path:
@@ -151,6 +162,26 @@ def _format_scene_table(objects: Sequence[SceneObject]) -> str:
         lines.append(
             f"{obj.obj_id} | {obj.label} | [{px:.4f}, {py:.4f}, {pz:.4f}] | "
             f"[{bx:.4f}, {by:.4f}, {bz:.4f}] | {obj.conf:.2f} | {obj.age_ms}ms | {obj.status}"
+        )
+    return "\n".join(lines)
+
+
+def _format_initial_grounded_scene_table(objects: Sequence[SceneObject]) -> Optional[str]:
+    """Compact grounded 3D scene table for the Turn-0 task card (tracked objects only)."""
+    tracked = [o for o in objects if str(o.status) == "tracked"]
+    if not tracked:
+        return None
+    lines = [
+        INITIAL_SCENE_TABLE_HEADER,
+        "label | center (x, y, z) m | size (l, w, h) m | on_z m | conf",
+    ]
+    for obj in sorted(tracked, key=lambda o: (o.label, o.obj_id)):
+        px, py, pz = (float(v) for v in obj.pos_xyz[:3])
+        bx, by, bz = (float(v) for v in obj.bbox_xyz[:3])
+        on_z = pz - 0.5 * bz
+        lines.append(
+            f"{obj.label} | ({px:.3f}, {py:.3f}, {pz:.3f}) | ({max(bx, by):.3f}, {min(bx, by):.3f}, {bz:.3f}) | "
+            f"{on_z:.3f} | {float(obj.conf):.2f}"
         )
     return "\n".join(lines)
 
@@ -411,6 +442,35 @@ class FastRUASessionConfig:
     table_z: float = 0.0
     poll_interval_s: float = 0.01
     pause_perception_during_inference: Optional[bool] = None
+    #: v1.5 End-of-cell skydive lookahead: `None` auto-enables only for HALs reporting
+    #: `clock_mode == "wallclock_realtime"`; `True`/`False` force it in any mode.
+    enable_lookahead: Optional[bool] = None
+    lookahead_window_ms: float = DEFAULT_LOOKAHEAD_WINDOW_MS
+    lookahead_speed_mps: float = DEFAULT_LOOKAHEAD_SPEED_MPS
+    lookahead_t2_progress: float = DEFAULT_LOOKAHEAD_T2_PROGRESS
+    lookahead_max_per_cell: int = 3
+    #: v1.5 Render a grounded `[INITIAL 3D SCENE TABLE ...]` from tracked objects on Turn 0.
+    include_initial_scene_table: bool = True
+    #: v1.5 Exclude held-object pixels when `robot.measure()` back-projects tabletop targets.
+    held_object_masking: bool = True
+
+
+@dataclass(slots=True)
+class _SpecInference:
+    """One speculative end-of-cell lookahead inference launched while the final motion lands."""
+
+    seq: int
+    request_id: str
+    epoch_id: int
+    call_id: str
+    hint: dict[str, Any]
+    messages: list[dict[str, Any]]
+    launched_t: float
+    task: Optional[asyncio.Task[Any]] = None
+    done_t: Optional[float] = None
+    cell_end_t: Optional[float] = None
+    cancelled: bool = False
+    consumed: bool = False
 
 
 class FastRUASandboxRunner:
@@ -479,6 +539,41 @@ class FastRUASandboxRunner:
             return bool(self.config.pause_perception_during_inference)
         return getattr(self.hal, "clock_mode", None) == "eval_pause_idle"
 
+    def _should_enable_lookahead(self) -> bool:
+        """End-of-cell lookahead: explicit config wins; `None` auto-enables in `wallclock_realtime`."""
+        if self.config.enable_lookahead is not None:
+            return bool(self.config.enable_lookahead)
+        return getattr(self.hal, "clock_mode", None) == "wallclock_realtime"
+
+    @staticmethod
+    def _format_lookahead_preview(
+        hint: dict[str, Any],
+        *,
+        epoch_id: int,
+        turn: int,
+        max_turns: int,
+        objects: Sequence[SceneObject],
+        include_scene_table: bool,
+    ) -> str:
+        """Speculative `tool` result shown to the model while the cell's final motion lands."""
+        end = list(hint.get("planned_end_pose") or hint.get("eef_pose") or [])
+        end_str = (
+            f"({float(end[0]):.4f}, {float(end[1]):.4f}, {float(end[2]):.4f})" if len(end) >= 3 else "(unknown)"
+        )
+        lines = [
+            f"{LOOKAHEAD_PREVIEW_MARKER} The cell ran to its final motion without errors; that motion "
+            f"({hint.get('name', 'motion')}) is landing now: planned end pose {end_str}, "
+            f"~{float(hint.get('remaining_time_ms', 0.0)):.0f} ms left, "
+            f"gripper_width={float(hint.get('gripper_width', 0.0)):.4f}m, "
+            f"holding={bool(hint.get('is_holding_object', False))}.",
+            "Plan the next cell from this end state.",
+        ]
+        if include_scene_table:
+            lines.append("Perceived 3D scene objects (live, from RGB-D):")
+            lines.append(_format_scene_table(objects))
+        lines.append(f"— epoch {epoch_id} · reply {turn} of {max_turns}")
+        return "\n".join(lines)
+
     def _build_task_card(
         self,
         task_spec: TaskSpec,
@@ -532,7 +627,7 @@ class FastRUASandboxRunner:
                     "they stay in the conversation."
                 )
 
-        if cfg.include_scene_table_summary:
+        if cfg.include_scene_table_summary or cfg.include_initial_scene_table:
             objs: Sequence[SceneObject] = ()
             if snapshot is not None:
                 objs = snapshot.scene_objects
@@ -541,13 +636,17 @@ class FastRUASandboxRunner:
                     objs, _ = self.perception.get_scene_objects()
                 except Exception:
                     objs = ()
-            lines.extend(
-                [
-                    "",
-                    "## Initial perceived 3D scene table (RGB-D)",
-                    _format_scene_table(objs),
-                ]
-            )
+            grounded = _format_initial_grounded_scene_table(objs) if cfg.include_initial_scene_table else None
+            if grounded is not None:
+                lines.extend(["", grounded])
+            elif cfg.include_scene_table_summary:
+                lines.extend(
+                    [
+                        "",
+                        "## Initial perceived 3D scene table (RGB-D)",
+                        _format_scene_table(objs),
+                    ]
+                )
 
         lines.append(
             f"\nYou have up to {cfg.max_turns} replies and {cfg.timeout_s / 60:.1f} minutes for this episode."
@@ -660,6 +759,13 @@ class FastRUASandboxRunner:
             poll_interval_s=cfg.poll_interval_s,
             jpeg_quality=cfg.jpeg_quality,
             table_z=cfg.table_z,
+            on_motion_lookahead=lambda hint: _on_motion_lookahead(hint),
+            on_lookahead_invalidated=lambda payload: _on_lookahead_invalidated(payload),
+            lookahead_window_ms=cfg.lookahead_window_ms,
+            lookahead_speed_mps=cfg.lookahead_speed_mps,
+            lookahead_t2_progress=cfg.lookahead_t2_progress,
+            lookahead_max_per_cell=cfg.lookahead_max_per_cell,
+            held_object_masking=cfg.held_object_masking,
         )
         kernel_session = AsyncKernelSession(
             dispatch,
@@ -717,6 +823,185 @@ class FastRUASandboxRunner:
             if event.level == "L3_HARD_ESTOP":
                 estop_seen = True
             _schedule_abort(f"flush:{event.level}:{event.reason}")
+            try:
+                loop.call_soon_threadsafe(_cancel_specs_on_flush, f"flush:{event.level}")
+            except RuntimeError:
+                pass
+
+        # ------------------------------------------------------------------
+        # v1.5 End-of-cell skydive lookahead (speculative overlap of inference & final motion)
+        # ------------------------------------------------------------------
+        lookahead_enabled = self._should_enable_lookahead()
+        lookahead_triggers = 0
+        lookahead_hits = 0
+        lookahead_cancelled = 0
+        overlapped_inference_ms = 0.0
+        lookahead_cancel_reasons: dict[str, int] = {}
+        active_spec: Optional[_SpecInference] = None
+        carried_spec: Optional[_SpecInference] = None
+        spec_tasks: set[asyncio.Task[Any]] = set()
+        cell_ctx: dict[str, Any] = {"active": False, "epoch": -1, "call_id": "", "turn": 0}
+
+        def _retrieve_task_exception(task: asyncio.Task[Any]) -> None:
+            if not task.cancelled():
+                task.exception()
+
+        async def _run_spec(spec: _SpecInference) -> RawInferenceReply:
+            try:
+                return await self.vllm_client.generate_raw(
+                    spec.messages,
+                    epoch_id=spec.epoch_id,
+                    request_id=spec.request_id,
+                    tools=FAST_RUA_PYTHON_TOOLS,
+                )
+            finally:
+                spec.done_t = time.monotonic()
+
+        def _launch_spec(hint: dict[str, Any]) -> None:
+            nonlocal active_spec, lookahead_triggers
+            try:
+                if not cell_ctx.get("active") or active_spec is not None:
+                    return
+                epoch = int(cell_ctx["epoch"])
+                if int(hint.get("epoch_id", -1)) != epoch or int(self.flush_guard.epoch_id) != epoch:
+                    return
+                try:
+                    objs, _ = self.perception.get_scene_objects()
+                except Exception:
+                    objs = ()
+                preview = self._format_lookahead_preview(
+                    hint,
+                    epoch_id=epoch,
+                    turn=int(cell_ctx["turn"]),
+                    max_turns=cfg.max_turns,
+                    objects=objs,
+                    include_scene_table=cfg.include_scene_table_summary,
+                )
+                msgs = conv.wire()
+                msgs.append({"role": "tool", "tool_call_id": str(cell_ctx["call_id"]), "content": preview})
+                spec = _SpecInference(
+                    seq=int(hint.get("seq", 0)),
+                    request_id=make_id("req"),
+                    epoch_id=epoch,
+                    call_id=str(cell_ctx["call_id"]),
+                    hint=dict(hint),
+                    messages=msgs,
+                    launched_t=time.monotonic(),
+                )
+                spec.task = asyncio.create_task(_run_spec(spec), name=f"lookahead_{spec.request_id}")
+                spec.task.add_done_callback(_retrieve_task_exception)
+                spec_tasks.add(spec.task)
+                spec.task.add_done_callback(spec_tasks.discard)
+                active_spec = spec
+                lookahead_triggers += 1
+                self._record(
+                    "scheduler",
+                    "lookahead_triggered",
+                    {
+                        "request_id": spec.request_id,
+                        "seq": spec.seq,
+                        "turn": int(cell_ctx["turn"]),
+                        "epoch_id": epoch,
+                        "cmd": hint.get("name"),
+                        "remaining_time_ms": hint.get("remaining_time_ms"),
+                        "planned_end_pose": hint.get("planned_end_pose"),
+                    },
+                )
+                self._record(
+                    "inference",
+                    "inference_started",
+                    {
+                        "request_id": spec.request_id,
+                        "turn": int(cell_ctx["turn"]) + 1,
+                        "message_count": len(msgs),
+                        "epoch_id": epoch,
+                        "lookahead": True,
+                    },
+                )
+            except Exception:
+                logger.exception("Failed to launch end-of-cell lookahead inference")
+
+        def _cancel_spec(spec: Optional[_SpecInference], reason: str) -> None:
+            nonlocal lookahead_cancelled
+            if spec is None or spec.cancelled or spec.consumed:
+                return
+            spec.cancelled = True
+            lookahead_cancelled += 1
+            key = reason.split(":", 1)[0]
+            lookahead_cancel_reasons[key] = lookahead_cancel_reasons.get(key, 0) + 1
+            inflight_ms = round((time.monotonic() - spec.launched_t) * 1000.0, 2)
+            self._record(
+                "scheduler",
+                "lookahead_cancelled",
+                {"request_id": spec.request_id, "seq": spec.seq, "reason": reason, "inflight_ms": inflight_ms},
+            )
+            self._record(
+                "inference",
+                "inference_aborted",
+                {"request_id": spec.request_id, "reason": f"lookahead_cancelled:{reason}", "latency_ms": inflight_ms},
+            )
+
+            async def _abort_spec() -> None:
+                try:
+                    await self.vllm_client.abort_request(spec.request_id, reason=f"lookahead_cancelled:{reason}")
+                except Exception:
+                    logger.debug("abort_request failed for lookahead %s", spec.request_id, exc_info=True)
+                task = spec.task
+                if task is not None and not task.done():
+                    task.cancel()
+
+            at = asyncio.create_task(_abort_spec())
+            abort_tasks.add(at)
+            at.add_done_callback(abort_tasks.discard)
+
+        def _on_lookahead_invalidated_loop(payload: dict[str, Any]) -> None:
+            nonlocal active_spec
+            if active_spec is not None and active_spec.seq == int(payload.get("seq", -1)):
+                sp = active_spec
+                active_spec = None
+                _cancel_spec(sp, str(payload.get("reason") or "invalidated"))
+
+        def _cancel_specs_on_flush(reason: str) -> None:
+            nonlocal active_spec, carried_spec
+            if active_spec is not None:
+                sp = active_spec
+                active_spec = None
+                _cancel_spec(sp, reason)
+            if carried_spec is not None:
+                sp = carried_spec
+                carried_spec = None
+                _cancel_spec(sp, reason)
+
+        def _on_motion_lookahead(hint: dict[str, Any]) -> None:
+            # Runs on the kernel RPC thread: hop onto the event loop.
+            try:
+                loop.call_soon_threadsafe(_launch_spec, dict(hint))
+            except RuntimeError:
+                pass
+
+        def _on_lookahead_invalidated(payload: dict[str, Any]) -> None:
+            try:
+                loop.call_soon_threadsafe(_on_lookahead_invalidated_loop, dict(payload))
+            except RuntimeError:
+                pass
+
+        async def _await_spec_reply(sp: _SpecInference) -> RawInferenceReply:
+            task = sp.task
+            assert task is not None
+            await asyncio.wait({task})
+            if task.cancelled():
+                return RawInferenceReply(
+                    request_id=sp.request_id,
+                    epoch_id=sp.epoch_id,
+                    content="",
+                    aborted=True,
+                    abort_reason="lookahead_task_cancelled",
+                    latency_ms=(time.monotonic() - sp.launched_t) * 1000.0,
+                )
+            exc = task.exception()
+            if exc is not None:
+                raise exc
+            return task.result()
 
         self.flush_guard.on_flush(_on_flush)
 
@@ -766,33 +1051,45 @@ class FastRUASandboxRunner:
                         {"numbers": dropped, "total_dropped": conv.dropped_count},
                     )
 
-                # 3. Preemptable vLLM inference (NO 1 Hz heartbeat!)
+                # 3. Preemptable vLLM inference (NO 1 Hz heartbeat!) — or consume the
+                #    end-of-cell lookahead inference that already overlapped the final motion.
+                spec_used = carried_spec
+                carried_spec = None
                 turn_epoch = int(self.flush_guard.epoch_id)
-                req_id = make_id("req")
+                if spec_used is not None:
+                    spec_used.consumed = True
+                    turn_epoch = int(spec_used.epoch_id)
+                    req_id = spec_used.request_id
+                else:
+                    req_id = make_id("req")
                 wire_msgs = conv.wire()
                 self.last_messages = wire_msgs
 
-                self._record(
-                    "inference",
-                    "inference_started",
-                    {
-                        "request_id": req_id,
-                        "turn": turns + 1,
-                        "message_count": len(wire_msgs),
-                        "epoch_id": turn_epoch,
-                    },
-                )
+                if spec_used is None:
+                    self._record(
+                        "inference",
+                        "inference_started",
+                        {
+                            "request_id": req_id,
+                            "turn": turns + 1,
+                            "message_count": len(wire_msgs),
+                            "epoch_id": turn_epoch,
+                        },
+                    )
                 did_pause_perception = False
                 try:
                     if can_pause_perception:
                         self.perception.pause()  # type: ignore[attr-defined]
                         did_pause_perception = True
-                    reply: RawInferenceReply = await self.vllm_client.generate_raw(
-                        wire_msgs,
-                        epoch_id=turn_epoch,
-                        request_id=req_id,
-                        tools=FAST_RUA_PYTHON_TOOLS,
-                    )
+                    if spec_used is not None:
+                        reply = await _await_spec_reply(spec_used)
+                    else:
+                        reply = await self.vllm_client.generate_raw(
+                            wire_msgs,
+                            epoch_id=turn_epoch,
+                            request_id=req_id,
+                            tools=FAST_RUA_PYTHON_TOOLS,
+                        )
                 except (httpx.HTTPError, asyncio.TimeoutError, OSError) as exc:
                     gateway_error = f"{type(exc).__name__}: {exc}"
                     self._record(
@@ -817,6 +1114,41 @@ class FastRUASandboxRunner:
                             self.perception.resume()  # type: ignore[attr-defined]
                         except Exception:
                             logger.exception("Perception resume() failed after inference")
+
+                if spec_used is not None:
+                    if reply.aborted or int(self.flush_guard.epoch_id) != turn_epoch:
+                        lookahead_cancelled += 1
+                        lookahead_cancel_reasons["aborted_while_consuming"] = (
+                            lookahead_cancel_reasons.get("aborted_while_consuming", 0) + 1
+                        )
+                        self._record(
+                            "scheduler",
+                            "lookahead_cancelled",
+                            {
+                                "request_id": req_id,
+                                "seq": spec_used.seq,
+                                "reason": f"aborted_while_consuming:{reply.abort_reason}",
+                            },
+                        )
+                    else:
+                        cell_end_t = spec_used.cell_end_t or time.monotonic()
+                        done_t = spec_used.done_t or time.monotonic()
+                        overlap_ms = max(0.0, (min(done_t, cell_end_t) - spec_used.launched_t) * 1000.0)
+                        wait_after_cell_ms = max(0.0, (done_t - cell_end_t) * 1000.0)
+                        lookahead_hits += 1
+                        overlapped_inference_ms += overlap_ms
+                        self._record(
+                            "scheduler",
+                            "lookahead_hit",
+                            {
+                                "request_id": req_id,
+                                "seq": spec_used.seq,
+                                "turn": turns + 1,
+                                "overlapped_inference_ms": round(overlap_ms, 2),
+                                "wait_after_cell_ms": round(wait_after_cell_ms, 2),
+                                "latency_ms": round(reply.latency_ms, 2),
+                            },
+                        )
 
                 if reply.aborted or int(self.flush_guard.epoch_id) != turn_epoch:
                     aborted_inferences += 1
@@ -877,6 +1209,7 @@ class FastRUASandboxRunner:
                         "completion_tokens": reply.completion_tokens,
                         "latency_ms": round(reply.latency_ms, 2),
                         "ttft_ms": round(reply.ttft_ms, 2),
+                        "lookahead": spec_used is not None,
                     },
                 )
 
@@ -921,6 +1254,9 @@ class FastRUASandboxRunner:
                 cell_flushed_this_turn = False
                 cell_flush_event_this_turn: Optional[FlushEvent] = None
                 truncated_args_this_turn = False
+                last_cell_outcome: Optional[SandboxCellOutcome] = None
+                last_cell_call_id: Optional[str] = None
+                last_cell_end_t: Optional[float] = None
 
                 for call in calls:
                     call_id = str(call["id"])
@@ -963,7 +1299,20 @@ class FastRUASandboxRunner:
                             continue
 
                         cells_run += 1
-                        outcome = await kernel_session.run_cell(code, epoch_id=turn_epoch)
+                        cell_lookahead = bool(
+                            lookahead_enabled and call is calls[-1] and turns < cfg.max_turns
+                        )
+                        if cell_lookahead:
+                            cell_ctx.update(active=True, epoch=turn_epoch, call_id=call_id, turn=turns)
+                        try:
+                            outcome = await kernel_session.run_cell(
+                                code, epoch_id=turn_epoch, lookahead=cell_lookahead
+                            )
+                        finally:
+                            cell_ctx["active"] = False
+                        last_cell_outcome = outcome
+                        last_cell_call_id = call_id
+                        last_cell_end_t = time.monotonic()
                         total_commands += outcome.commands_dispatched
                         idle_gaps_ms.extend(outcome.idle_gaps_ms)
                         if outcome.pictures:
@@ -1070,12 +1419,65 @@ class FastRUASandboxRunner:
                     if truncation_count > cfg.max_truncation_retries:
                         end_reason = "truncation_limit"
                         break
+
+                # 7. End-of-cell lookahead: keep the speculative reply only if it is provably current.
+                if active_spec is not None:
+                    sp = active_spec
+                    active_spec = None
+                    miss_reason: Optional[str] = None
+                    if last_cell_outcome is None or last_cell_call_id != sp.call_id:
+                        miss_reason = "not_last_cell"
+                    elif last_cell_outcome.post_lookahead_rpc_called:
+                        miss_reason = "post_lookahead_rpc"
+                    elif last_cell_outcome.lookahead_valid_seq != sp.seq:
+                        miss_reason = "invalidated"
+                    elif last_cell_outcome.flushed or cell_flushed_this_turn:
+                        miss_reason = "flush"
+                    elif last_cell_outcome.error:
+                        miss_reason = "cell_error"
+                    elif (
+                        last_cell_outcome.stopped
+                        or last_cell_outcome.goal_reached
+                        or last_cell_outcome.estop_latched
+                        or last_cell_outcome.restarted
+                    ):
+                        miss_reason = "cell_stopped"
+                    elif turn_pictures:
+                        miss_reason = "new_pictures"
+                    elif truncated_args_this_turn or reply.finish_reason == "length":
+                        miss_reason = "truncation"
+                    elif int(self.flush_guard.epoch_id) != sp.epoch_id:
+                        miss_reason = "epoch_changed"
+                    elif turns >= cfg.max_turns:
+                        miss_reason = "turn_limit"
+                    elif sp.task is None or (
+                        sp.task.done() and (sp.task.cancelled() or sp.task.exception() is not None)
+                    ):
+                        miss_reason = "spec_failed"
+                    elif sp.task.done() and bool(getattr(sp.task.result(), "aborted", False)):
+                        miss_reason = "spec_aborted"
+                    if miss_reason is not None:
+                        _cancel_spec(sp, miss_reason)
+                    elif not sp.cancelled:
+                        sp.cell_end_t = last_cell_end_t
+                        carried_spec = sp
         finally:
+            if active_spec is not None:
+                _cancel_spec(active_spec, "episode_end")
+                active_spec = None
+            if carried_spec is not None:
+                _cancel_spec(carried_spec, "episode_end")
+                carried_spec = None
             unsub = getattr(self.flush_guard, "unsubscribe_flush", None)
             if callable(unsub):
                 unsub(_on_flush)
             if abort_tasks:
                 await asyncio.gather(*list(abort_tasks), return_exceptions=True)
+            for st in list(spec_tasks):
+                if not st.done():
+                    st.cancel()
+            if spec_tasks:
+                await asyncio.gather(*list(spec_tasks), return_exceptions=True)
             await asyncio.to_thread(kernel_session.close)
             self.last_messages = conv.wire()
             if self.recorder is not None:
@@ -1110,6 +1512,11 @@ class FastRUASandboxRunner:
                 "flush_count": flush_count,
                 "aborted_inferences": aborted_inferences,
                 "prefix_cache_hit_rate": hit_rate,
+                "lookahead_enabled": bool(lookahead_enabled),
+                "lookahead_triggers": lookahead_triggers,
+                "lookahead_hits": lookahead_hits,
+                "lookahead_cancelled": lookahead_cancelled,
+                "overlapped_inference_ms": round(overlapped_inference_ms, 2),
             },
         )
         if self.recorder is not None:
@@ -1137,6 +1544,12 @@ class FastRUASandboxRunner:
             "estop_latched": bool(estop_seen or self._is_estop_latched()),
             "perception_paused_during_inference": bool(can_pause_perception),
             "conversation_roles": [m["role"] for m in self.last_messages],
+            "lookahead_enabled": bool(lookahead_enabled),
+            "lookahead_triggers": lookahead_triggers,
+            "lookahead_hits": lookahead_hits,
+            "lookahead_cancelled": lookahead_cancelled,
+            "lookahead_cancel_reasons": dict(lookahead_cancel_reasons),
+            "overlapped_inference_ms": round(overlapped_inference_ms, 2),
         }
         get_stats_fn = getattr(self.perception, "get_stats", None)
         if callable(get_stats_fn):
