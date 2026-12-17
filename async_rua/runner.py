@@ -1,9 +1,12 @@
-"""Main orchestrator for Async-RUA v1.2 supporting one-click switching between
+"""Main orchestrator for Async-RUA v1.3 supporting one-click switching between
 original synchronous Fast-RUA (`sync`), fair apples-to-apples synchronous ablation
 (`sync_fair`), Milestone 1 (`async_m1`), and full Skydive asynchronous streaming (`async_m2`),
 with dual-mode vLLM protocols (`fast_rua_python` / `native_tools` / `native_json`),
+authentic persistent `rua_harness.kernel.host.Kernel` sandbox execution by default for
+Mode A (`--mode-a-runtime kernel_sandbox` vs backward-compatible `legacy_ast`),
 KV-cache-compliant layouts (`system_user` / `multi_turn_tool`), zero-GT natural-language
-perception queries, and selectable `mujoco` / `libero` HAL backends.
+perception queries, unified LIBERO workspace bounds (`EpochFlushGuard.for_libero()`),
+and selectable `mujoco` / `libero` HAL backends (`--libero-clock-mode`).
 """
 
 from __future__ import annotations
@@ -15,7 +18,7 @@ import json
 import os
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, Optional, Sequence
 
@@ -39,6 +42,8 @@ from async_rua.primitives import render_primitives_doc
 from async_rua.recorder import TimelineRecorder
 from async_rua.scheduler import (
     AsyncScheduler,
+    FastRUASandboxRunner,
+    FastRUASessionConfig,
     PreemptableVLLMClient,
     ProtocolMode,
     SchedulerConfig,
@@ -54,6 +59,10 @@ from async_rua.sim_wallclock import (
 RunMode = Literal["sync", "sync_fair", "async_m1", "async_m2"]
 LLMBackend = Literal["sim", "vllm"]
 HALBackend = Literal["mujoco", "libero"]
+ModeARuntime = Literal["kernel_sandbox", "legacy_ast"]
+LiberoClockMode = Literal["eval_pause_idle", "wallclock_realtime"]
+
+DEFAULT_TIMEOUT_S: float = 35.0
 
 
 @dataclass(slots=True)
@@ -63,13 +72,18 @@ class RunnerConfig:
     mode: RunMode = "async_m2"
     llm_backend: LLMBackend = "sim"
     llm_protocol_mode: ProtocolMode = "fast_rua_python"
+    mode_a_runtime: ModeARuntime = "kernel_sandbox"
     message_layout: MessageLayout = "system_user"
     hal_backend: HALBackend = "mujoco"
     libero_suite: str = "libero_spatial"
     libero_task_id: int = 0
+    libero_clock_mode: LiberoClockMode = "eval_pause_idle"
     vllm_url: str = "http://127.0.0.1:18080/v1"
     vllm_model: str = "fast-rua-qwen27b"
     vllm_api_key: str = "EMPTY"
+    vllm_max_tokens: int = 4096
+    system_prompt_path: Optional[str] = None
+    vllm_budget_s: float = 180.0
     perception_backend: SegmenterBackend = "color_depth"
     sam3_url: str = "http://127.0.0.1:18300"
     perception_rate_hz: float = 20.0
@@ -85,7 +99,7 @@ class RunnerConfig:
     include_images_in_prompt: bool = True
     record_dir: Optional[str] = None
     max_steps: int = 80
-    timeout_s: float = 35.0
+    timeout_s: float = DEFAULT_TIMEOUT_S
     seed: int = 0
 
 
@@ -108,11 +122,14 @@ class AsyncRUARunner:
                 self.config.libero_suite,
                 self.config.libero_task_id,
                 seed=self.config.seed,
+                clock_mode=self.config.libero_clock_mode,
             )
         else:
             self.hal = MuJoCoWallClockHAL()
         self._external_inference = inference_client
         self._hal_started = False
+        self._last_flush_guard: Optional[EpochFlushGuard] = None
+        self._last_sandbox_runner: Optional[FastRUASandboxRunner] = None
 
     def start(self) -> None:
         if not self._hal_started:
@@ -163,6 +180,61 @@ class AsyncRUARunner:
             return self.hal.wait_for_cmd(cmd.cmd_id, timeout_s=timeout_s)
         return res
 
+    def _is_libero_hal(self) -> bool:
+        """Return True when configured for LIBERO or attached to a LiberoRuaHarnessAdapter."""
+        return self.config.hal_backend == "libero" or isinstance(self.hal, LiberoRuaHarnessAdapter)
+
+    def _build_flush_guard(
+        self, recorder: Optional[TimelineRecorder] = None
+    ) -> EpochFlushGuard:
+        """Build an EpochFlushGuard matching the active HAL workspace bounds."""
+        if self._is_libero_hal():
+            guard = EpochFlushGuard.for_libero(hal=self.hal, recorder=recorder)
+        else:
+            guard = EpochFlushGuard(hal=self.hal, recorder=recorder)
+        self._last_flush_guard = guard
+        return guard
+
+    def _should_use_mode_a_sandbox(self, client: InferenceClient) -> bool:
+        """Return True when Mode A should run via the real persistent Kernel sandbox."""
+        return (
+            self.config.llm_backend == "vllm"
+            and self.config.llm_protocol_mode == "fast_rua_python"
+            and self.config.mode_a_runtime == "kernel_sandbox"
+            and (
+                isinstance(client, PreemptableVLLMClient)
+                or callable(getattr(client, "generate_raw", None))
+            )
+        )
+
+    def _resolve_sandbox_budget_s(self, task_spec: TaskSpec) -> float:
+        """Resolve wall-clock budget for FastRUASandboxRunner.
+
+        Honors explicit `config.timeout_s` overrides (`min(task_spec.timeout_s, config.timeout_s)`
+        when `config.timeout_s` is changed from the default 35.0 s), and otherwise uses
+        `config.vllm_budget_s` (default 180.0 s) while respecting explicit short task timeouts.
+        """
+        cfg_timeout = float(self.config.timeout_s)
+        task_timeout = float(task_spec.timeout_s) if task_spec.timeout_s else 0.0
+        if cfg_timeout != DEFAULT_TIMEOUT_S:
+            return min(task_timeout, cfg_timeout) if task_timeout > 0.0 else cfg_timeout
+        vllm_budget = float(self.config.vllm_budget_s)
+        if 0.0 < task_timeout < 25.0:
+            return task_timeout
+        return max(task_timeout, vllm_budget)
+
+    def _resolve_step_limit(self) -> int:
+        """Extract LIBERO horizon if available on the attached HAL, else default 300."""
+        sim = getattr(self.hal, "_sim", None)
+        if sim is not None:
+            facts = getattr(sim, "facts", None)
+            raw_horizon = facts.get("horizon") if isinstance(facts, dict) else None
+            if raw_horizon is None:
+                raw_horizon = getattr(sim, "horizon", None)
+            if isinstance(raw_horizon, (int, float)) and raw_horizon > 0:
+                return int(raw_horizon)
+        return 300
+
     def _default_libero_task_spec(self) -> TaskSpec:
         """Build a TaskSpec for the configured LIBERO task from simulator facts when available."""
         sim = getattr(self.hal, "_sim", None)
@@ -175,12 +247,18 @@ class AsyncRUARunner:
             facts_dict.get("instruction")
             or f"Complete LIBERO task {self.config.libero_suite} #{self.config.libero_task_id}."
         )
+        default_timeout_s = (
+            float(self.config.vllm_budget_s)
+            if self.config.llm_backend == "vllm"
+            and float(self.config.timeout_s) == DEFAULT_TIMEOUT_S
+            else float(self.config.timeout_s)
+        )
         return TaskSpec(
             task_id=task_id,
             instruction=instruction,
             objects=[],
             goal={"type": "libero_env"},
-            timeout_s=float(self.config.timeout_s),
+            timeout_s=default_timeout_s,
             seed=int(self.config.seed),
         )
 
@@ -196,6 +274,7 @@ class AsyncRUARunner:
                     base_url=self.config.vllm_url,
                     model=self.config.vllm_model,
                     api_key=self.config.vllm_api_key,
+                    max_tokens=self.config.vllm_max_tokens,
                     protocol_mode=self.config.llm_protocol_mode,
                 ),
                 True,
@@ -264,7 +343,7 @@ class AsyncRUARunner:
         mode_name: Literal["sync", "sync_fair"] = "sync_fair" if fair else "sync"
         self._reset_hal(task_spec, use_standard_trapezoid=True)
         recorder = self._make_recorder(task_spec.task_id, mode_name)
-        guard = EpochFlushGuard(hal=self.hal, recorder=recorder)
+        guard = self._build_flush_guard(recorder)
         perception = PerceptionDaemon(
             self.hal,
             config=PerceptionConfig(
@@ -484,7 +563,7 @@ class AsyncRUARunner:
         # trapezoid physics so A/B comparisons have zero trajectory-profile asymmetry.
         self._reset_hal(task_spec, use_standard_trapezoid=True)
         recorder = self._make_recorder(task_spec.task_id, mode)
-        guard = EpochFlushGuard(hal=self.hal, recorder=recorder)
+        guard = self._build_flush_guard(recorder)
         perception = PerceptionDaemon(
             self.hal,
             config=PerceptionConfig(
@@ -498,11 +577,54 @@ class AsyncRUARunner:
             recorder=recorder,
             epoch_provider=lambda: guard.epoch_id,
         )
+        client, owns_client = self._build_inference_client(force_cache_miss=False)
+
+        if self._should_use_mode_a_sandbox(client):
+            budget_s = self._resolve_sandbox_budget_s(task_spec)
+            sandbox_task_spec = replace(task_spec, timeout_s=budget_s)
+            sandbox_cfg = FastRUASessionConfig(
+                mode=mode,
+                max_turns=max(1, int(self.config.max_steps)),
+                timeout_s=budget_s,
+                include_initial_images=self.config.include_images_in_prompt,
+                system_prompt_path=self.config.system_prompt_path,
+                step_limit=self._resolve_step_limit(),
+            )
+            sandbox_runner = FastRUASandboxRunner(
+                hal=self.hal,
+                perception=perception,
+                flush_guard=guard,
+                vllm_client=client,  # type: ignore[arg-type]
+                recorder=recorder,
+                config=sandbox_cfg,
+            )
+            self._last_sandbox_runner = sandbox_runner
+
+            perception.start()
+            guard.start_watchdog(poll_hz=100.0)
+            try:
+                # Allow persistent 3D daemon to acquire its initial scene table before step 0.
+                await asyncio.sleep(0.18)
+                result = await sandbox_runner.run_episode(sandbox_task_spec)
+            finally:
+                guard.stop_watchdog()
+                perception.close()
+                if owns_client and hasattr(client, "close"):
+                    close_res = client.close()  # type: ignore[attr-defined]
+                    if asyncio.iscoroutine(close_res):
+                        await close_res
+                recorder.flush()
+                rec_path = str(recorder.output_path) if recorder.output_path else None
+                recorder.close()
+
+            result.record_path = rec_path
+            return result
+
+        self._last_sandbox_runner = None
         ctx = ThreeSectionContextManager(
             include_images=self.config.include_images_in_prompt,
             message_layout=self.config.message_layout,
         )
-        client, owns_client = self._build_inference_client(force_cache_miss=False)
 
         sched_mode = "m2_lookahead" if mode == "async_m2" else "m1_sequential"
         sched_cfg = SchedulerConfig(
@@ -567,7 +689,7 @@ class AsyncRUARunner:
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Async-RUA v1.2 Runner (sync / sync_fair / async_m1 / async_m2)"
+        description="Async-RUA v1.3 Runner (sync / sync_fair / async_m1 / async_m2)"
     )
     p.add_argument(
         "--mode",
@@ -583,10 +705,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="vLLM tool-calling protocol (Mode A fast_rua_python, Mode B native_tools, or native_json)",
     )
     p.add_argument(
+        "--mode-a-runtime",
+        choices=("kernel_sandbox", "legacy_ast"),
+        default="kernel_sandbox",
+        help="Mode A fast_rua_python execution runtime (default: real persistent Kernel sandbox)",
+    )
+    p.add_argument(
         "--message-layout",
         choices=("system_user", "multi_turn_tool"),
         default="system_user",
-        help="KV-cache-compliant chat message layout",
+        help="KV-cache-compliant chat message layout (used by legacy_ast / native_tools / sync)",
     )
     p.add_argument(
         "--hal-backend",
@@ -596,8 +724,26 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--libero-suite", default="libero_spatial", help="LIBERO benchmark suite name")
     p.add_argument("--libero-task-id", type=int, default=0, help="LIBERO task index within suite")
+    p.add_argument(
+        "--libero-clock-mode",
+        choices=("eval_pause_idle", "wallclock_realtime"),
+        default="eval_pause_idle",
+        help="LIBERO HAL clock mode (eval_pause_idle avoids burning step budget during LLM thinking)",
+    )
     p.add_argument("--vllm-url", default="http://127.0.0.1:18080/v1")
     p.add_argument("--vllm-model", default="fast-rua-qwen27b")
+    p.add_argument("--vllm-max-tokens", type=int, default=4096, help="Max completion tokens per vLLM turn")
+    p.add_argument(
+        "--vllm-budget-s",
+        type=float,
+        default=180.0,
+        help="Default wall-clock episode budget (seconds) for vLLM Mode A sandbox runs",
+    )
+    p.add_argument(
+        "--system-prompt-path",
+        default=None,
+        help="Optional override path to Fast-RUA system.md for Mode A kernel_sandbox runtime",
+    )
     p.add_argument("--perception-backend", choices=("color_depth", "sam3"), default="color_depth")
     p.add_argument("--sam3-url", default="http://127.0.0.1:18300")
     p.add_argument("--record-dir", default=None)
@@ -611,12 +757,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         mode=args.mode,
         llm_backend=args.llm_backend,
         llm_protocol_mode=args.llm_protocol_mode,
+        mode_a_runtime=args.mode_a_runtime,
         message_layout=args.message_layout,
         hal_backend=args.hal_backend,
         libero_suite=args.libero_suite,
         libero_task_id=args.libero_task_id,
+        libero_clock_mode=args.libero_clock_mode,
         vllm_url=args.vllm_url,
         vllm_model=args.vllm_model,
+        vllm_max_tokens=args.vllm_max_tokens,
+        vllm_budget_s=args.vllm_budget_s,
+        system_prompt_path=args.system_prompt_path,
         perception_backend=args.perception_backend,
         sam3_url=args.sam3_url,
         record_dir=args.record_dir,
