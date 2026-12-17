@@ -10,7 +10,7 @@ import logging
 import math
 import threading
 from collections import deque
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence, Union
 
 from async_rua.contracts.interfaces import EventRecorder, RobotHAL
 from async_rua.contracts.types import (
@@ -39,6 +39,29 @@ DEFAULT_WORKSPACE_BOUNDS: tuple[
     (-0.45, 0.45),  # y in [-0.45, 0.45] m
     (-0.02, 0.65),  # z in [-0.02, 0.65] m
 )
+
+
+WorkspaceBoundsTuple = tuple[
+    tuple[float, float], tuple[float, float], tuple[float, float]
+]
+WorkspaceBoundsInput = Union[WorkspaceBoundsTuple, Mapping[str, tuple[float, float]]]
+
+
+def _normalize_workspace_bounds(bounds: WorkspaceBoundsInput) -> WorkspaceBoundsTuple:
+    """Normalize either ``((x0, x1), (y0, y1), (z0, z1))`` or ``{'x': ..., 'y': ..., 'z': ...}``."""
+    if isinstance(bounds, Mapping):
+        raw = (bounds["x"], bounds["y"], bounds["z"])
+    else:
+        raw = tuple(bounds)  # type: ignore[arg-type]
+        if len(raw) != 3:
+            raise ValueError(f"workspace_bounds must have 3 axes (x, y, z), got {len(raw)}")
+    out: list[tuple[float, float]] = []
+    for axis_name, pair in zip(("x", "y", "z"), raw):
+        lo, hi = float(pair[0]), float(pair[1])
+        if not (math.isfinite(lo) and math.isfinite(hi)) or lo > hi:
+            raise ValueError(f"Invalid {axis_name} workspace bounds: ({lo}, {hi})")
+        out.append((lo, hi))
+    return (out[0], out[1], out[2])
 
 
 def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
@@ -77,9 +100,7 @@ class EpochFlushGuard:
         initial_epoch: int = 1,
         default_l2_force_limit_n: float = 8.0,
         l3_force_limit_n: float = 25.0,
-        workspace_bounds: tuple[
-            tuple[float, float], tuple[float, float], tuple[float, float]
-        ] = DEFAULT_WORKSPACE_BOUNDS,
+        workspace_bounds: WorkspaceBoundsInput = DEFAULT_WORKSPACE_BOUNDS,
         retract_distance_m: float = 0.05,
         l2_debounce_ms: float = 150.0,
         l1_displacement_threshold_m: float = 0.02,
@@ -106,7 +127,7 @@ class EpochFlushGuard:
 
         self._default_l2_force_limit_n: float = float(default_l2_force_limit_n)
         self._l3_force_limit_n: float = float(l3_force_limit_n)
-        self._workspace_bounds = workspace_bounds
+        self._workspace_bounds: WorkspaceBoundsTuple = _normalize_workspace_bounds(workspace_bounds)
         self._retract_distance_m: float = float(retract_distance_m)
         self._l2_debounce_ns: int = int(round(float(l2_debounce_ms) * 1_000_000.0))
         self._l1_displacement_threshold_m: float = float(l1_displacement_threshold_m)
@@ -127,6 +148,23 @@ class EpochFlushGuard:
         # Optional background safety watchdog thread state.
         self._watchdog_stop = threading.Event()
         self._watchdog_thread: Optional[threading.Thread] = None
+
+    @classmethod
+    def for_libero(
+        cls,
+        hal: Optional[RobotHAL] = None,
+        recorder: Optional[EventRecorder] = None,
+        **kwargs: Any,
+    ) -> "EpochFlushGuard":
+        """Create an `EpochFlushGuard` preconfigured with canonical LIBERO workspace bounds.
+
+        Uses `LIBERO_WORKSPACE_BOUNDS` (`x=(0.05, 0.90)`, `y=(-0.55, 0.55)`, `z=(-0.05, 0.80)`),
+        matching `rua_harness/benches/libero/control.py` (`FLOOR_Z = -0.05`).
+        """
+        from async_rua.sim_wallclock.libero_adapter import LIBERO_WORKSPACE_BOUNDS
+
+        kwargs.setdefault("workspace_bounds", LIBERO_WORKSPACE_BOUNDS)
+        return cls(hal=hal, recorder=recorder, **kwargs)
 
     # ------------------------------------------------------------------
     # Properties & attachment helpers
@@ -359,6 +397,29 @@ class EpochFlushGuard:
                 ts,
             )
             return False, reason
+
+        # 2.5 Target-point workspace box validation BEFORE dispatch (prevents illegal targets
+        #     from ever driving the arm into an L3 workspace boundary breach).
+        args = cmd.args or {}
+        target_xyz = args.get("target_xyz")
+        if target_xyz is not None:
+            ws_target_ok, ws_target_reason = self._validate_target_xyz(target_xyz, args)
+            if not ws_target_ok:
+                self._record(
+                    recorder,
+                    "workspace_target_rejected",
+                    current_epoch,
+                    {
+                        "cmd_id": cmd.cmd_id,
+                        "cmd_name": cmd.name,
+                        "cmd_tier": cmd.tier,
+                        "target_xyz": list(target_xyz) if isinstance(target_xyz, (list, tuple)) else repr(target_xyz),
+                        "ok": False,
+                        "reason": ws_target_reason,
+                    },
+                    ts,
+                )
+                return False, ws_target_reason
 
         # 3. Tier 2 Execution Barrier checks (grasp / release / place_on / compliant_insert).
         if is_barrier_command(cmd):
@@ -664,6 +725,35 @@ class EpochFlushGuard:
     # ------------------------------------------------------------------
     # Safety Watchdog & Residual Checks
     # ------------------------------------------------------------------
+
+    def _validate_target_xyz(
+        self,
+        target_xyz: Any,
+        args: Mapping[str, Any],
+    ) -> tuple[bool, str]:
+        """Validate a command's ``target_xyz`` (and optional ``z_offset_m``) against workspace bounds."""
+        if not isinstance(target_xyz, (list, tuple)) or len(target_xyz) < 3:
+            return False, f"target_out_of_workspace: invalid target_xyz={target_xyz!r}"
+        try:
+            tx, ty, tz = float(target_xyz[0]), float(target_xyz[1]), float(target_xyz[2])
+        except (TypeError, ValueError):
+            return False, f"target_out_of_workspace: non-numeric target_xyz={target_xyz!r}"
+
+        ok, ws_reason = self.check_workspace_bounds((tx, ty, tz))
+        if not ok:
+            return False, f"target_out_of_workspace: {ws_reason}"
+
+        z_off = args.get("z_offset_m", args.get("clearance_m"))
+        if z_off is not None and not isinstance(z_off, bool):
+            try:
+                z_eff = tz + float(z_off)
+            except (TypeError, ValueError):
+                return False, f"target_out_of_workspace: invalid z_offset={z_off!r}"
+            eff_ok, eff_reason = self.check_workspace_bounds((tx, ty, z_eff))
+            if not eff_ok:
+                return False, f"target_out_of_workspace: {eff_reason}"
+
+        return True, "ok"
 
     def check_workspace_bounds(self, eef_pose: Sequence[float]) -> tuple[bool, str]:
         """Check whether an EEF pose [x, y, z, ...] lies inside the configured safety box."""
@@ -1246,7 +1336,11 @@ class GuardedRobotHAL:
                     status = (
                         "rejected_stale_epoch"
                         if "stale_epoch" in reason
-                        else ("aborted" if "estop" in reason else "rejected_barrier")
+                        else (
+                            "aborted"
+                            if ("estop" in reason or "target_out_of_workspace" in reason)
+                            else "rejected_barrier"
+                        )
                     )
                     return CommandResult(
                         cmd_id=cmd.cmd_id,

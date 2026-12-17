@@ -40,7 +40,7 @@ import math
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Literal, Optional, Sequence
 
 import cv2
 import numpy as np
@@ -75,7 +75,14 @@ FINGERS_STILL_MPS: float = 0.02
 LIBERO_X_LIMITS: tuple[float, float] = (0.05, 0.90)
 LIBERO_Y_LIMITS: tuple[float, float] = (-0.55, 0.55)
 LIBERO_Z_LIMITS: tuple[float, float] = (-0.05, 0.80)
+LIBERO_WORKSPACE_BOUNDS: dict[str, tuple[float, float]] = {
+    "x": LIBERO_X_LIMITS,
+    "y": LIBERO_Y_LIMITS,
+    "z": LIBERO_Z_LIMITS,
+}
 DEFAULT_HOME_XYZ: tuple[float, float, float] = (0.35, 0.0, 0.28)
+ClockMode = Literal["wallclock_realtime", "eval_pause_idle"]
+HISTORY_DRAIN_INTERVAL_STEPS: int = 5
 
 #: Panda grip-site -> tool axes rotation (matching rua_harness.benches.arm.PANDA_SITE_TO_TOOL).
 PANDA_SITE_TO_TOOL: np.ndarray = np.array(
@@ -144,6 +151,8 @@ def _rotation_from_rotvec(v: np.ndarray) -> np.ndarray:
 def _mat_to_quat_xyzw(r: np.ndarray) -> list[float]:
     """Convert 3x3 rotation matrix to unit quaternion [qx, qy, qz, qw]."""
     m = np.asarray(r, dtype=np.float64)
+    if m.shape != (3, 3) or not np.isfinite(m).all():
+        return [0.0, 0.0, 0.0, 1.0]
     tr = float(m[0, 0] + m[1, 1] + m[2, 2])
     if tr > 0.0:
         s = math.sqrt(tr + 1.0) * 2.0
@@ -170,8 +179,8 @@ def _mat_to_quat_xyzw(r: np.ndarray) -> list[float]:
         qy = (m[1, 2] + m[2, 1]) / s
         qz = 0.25 * s
     norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
-    if norm < 1e-12:
-        return [1.0, 0.0, 0.0, 0.0]
+    if not math.isfinite(norm) or norm < 1e-12:
+        return [0.0, 0.0, 0.0, 1.0]
     return [qx / norm, qy / norm, qz / norm, qw / norm]
 
 
@@ -621,7 +630,12 @@ class LiberoRuaHarnessAdapter:
         sync_step_wait_mode: bool = False,
         use_standard_trapezoid: bool = True,
         owns_sim: bool = False,
+        clock_mode: ClockMode = "wallclock_realtime",
     ) -> None:
+        if clock_mode not in ("wallclock_realtime", "eval_pause_idle"):
+            raise ValueError(
+                f"clock_mode must be 'wallclock_realtime' or 'eval_pause_idle', got {clock_mode!r}"
+            )
         if robot is None and arm is not None:
             robot = arm
         if sim is None and robot is not None and hasattr(robot, "sim"):
@@ -641,21 +655,28 @@ class LiberoRuaHarnessAdapter:
         self.sync_step_wait_mode: bool = bool(sync_step_wait_mode)
         self._use_standard_trapezoid: bool = bool(use_standard_trapezoid)
         self._owns_sim = bool(owns_sim)
+        self._clock_mode: ClockMode = clock_mode
 
         # Concurrency & thread lifecycle
         self._lock = threading.RLock()
         self._frame_lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
         self._started_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._running: bool = False
         self._startup_error: Optional[BaseException] = None
+        self._thread_error: Optional[BaseException] = None
 
-        # Thread-affine reset handoff (so sim.reset / renderer rebuild stay on the sim thread)
+        # Thread-affine reset & FT tare handoff (so sim calls stay strictly on the sim thread)
         self._reset_req_lock = threading.Lock()
         self._pending_reset_requested: bool = False
         self._pending_reset_seed: int = 0
         self._pending_reset_done: Optional[threading.Event] = None
         self._pending_reset_error: Optional[BaseException] = None
+        self._pending_tare_requested: bool = False
+        self._pending_tare_done: Optional[threading.Event] = None
+        self._pending_tare_error: Optional[BaseException] = None
 
         # Control & safety state
         self._sim_step_count: int = 0
@@ -670,6 +691,7 @@ class LiberoRuaHarnessAdapter:
         self._retract_traj: Optional[_SmoothPoseTrajectory] = None
         self._retract_start_sim_s: float = 0.0
         self._preempt_clear_integral: bool = False
+        self._soft_hold_brake_steps: int = 0
 
         # Cached proprioception (updated strictly on sim thread while running)
         init_rot = _topdown_tool_rot(0.0)
@@ -685,6 +707,8 @@ class LiberoRuaHarnessAdapter:
         self._joint_pos: list[float] = []
         self._joint_vel: list[float] = []
         self._wrench_6d: list[float] = [0.0] * 6
+        self._raw_ft_wrench_6d: np.ndarray = np.zeros(6, dtype=np.float64)
+        self._ft_bias_6d: np.ndarray = np.zeros(6, dtype=np.float64)
         self._is_holding: bool = False
 
         # Fault injection (for tests & safety stress scenarios)
@@ -711,7 +735,8 @@ class LiberoRuaHarnessAdapter:
         task_id: Optional[int] = None,
         *,
         seed: int = 0,
-        size: int = 256,
+        image_size: int = 512,
+        size: Optional[int] = None,
         embodiment: Optional[str] = None,
         profile: Optional[str] = None,
         camera_config: Optional[str] = None,
@@ -721,13 +746,16 @@ class LiberoRuaHarnessAdapter:
         jpeg_quality: int = 85,
         render_every_n_steps: int = 1,
         control_hz: float = LIBERO_CONTROL_HZ,
+        clock_mode: ClockMode = "eval_pause_idle",
     ) -> "LiberoRuaHarnessAdapter":
         """Lazily import ``rua_harness.benches.libero`` and attach to a real LIBERO task.
 
         Accepts either ``from_libero_task("libero_spatial", 0, ...)`` or
-        ``from_libero_task("libero_spatial_t0", ...)``. Raises a clear
-        ``ImportError`` if ``rua_harness``, ``liberopro``, or ``robosuite``
-        is not installed in the active Python environment.
+        ``from_libero_task("libero_spatial_t0", ...)``. Defaults to official
+        training resolution ``image_size=512`` (matching ``protocol.IMAGE_SIZE``)
+        and ``clock_mode="eval_pause_idle"`` so LIBERO ``OFFICIAL_STEPS`` are not
+        burned during LLM thinking. Raises a clear ``ImportError`` if
+        ``rua_harness``, ``liberopro``, or ``robosuite`` is not installed.
         """
         try:
             from rua_harness.benches.libero import protocol as libero_protocol  # type: ignore[import-not-found]
@@ -747,11 +775,12 @@ class LiberoRuaHarnessAdapter:
         )
         # Validate task format early before allocating simulator resources.
         libero_protocol.parse_task(task_str)
+        resolved_size = int(size) if size is not None else int(image_size)
 
         try:
             sim = LiberoSim(
                 task=task_str,
-                size=int(size),
+                size=resolved_size,
                 embodiment=embodiment,
                 profile=profile,
                 camera_config=camera_config,
@@ -775,6 +804,7 @@ class LiberoRuaHarnessAdapter:
             control_hz=control_hz,
             render_every_n_steps=render_every_n_steps,
             owns_sim=True,
+            clock_mode=clock_mode,
         )
 
     # ------------------------------------------------------------------
@@ -782,7 +812,53 @@ class LiberoRuaHarnessAdapter:
     # ------------------------------------------------------------------
     @property
     def is_running(self) -> bool:
-        return self._thread is not None and self._thread.is_alive()
+        return self._running and self._thread is not None and self._thread.is_alive()
+
+    @property
+    def thread_error(self) -> Optional[BaseException]:
+        """Exception captured by the sim-thread watchdog if the background loop crashed."""
+        with self._lock:
+            return self._thread_error
+
+    @property
+    def clock_mode(self) -> ClockMode:
+        return self._clock_mode
+
+    @property
+    def ft_bias_6d(self) -> list[float]:
+        with self._lock:
+            return [float(v) for v in self._ft_bias_6d.tolist()]
+
+    def is_episode_over(self) -> bool:
+        """Return True if the underlying LIBERO episode has ended (cached safely on sim thread)."""
+        if self.is_running:
+            with self._lock:
+                return bool(self._sim_over)
+        with self._lock:
+            if self._sim_over:
+                return True
+        if self._sim is not None:
+            return bool(getattr(self._sim, "over", False))
+        return False
+
+    def tare_wrench(self) -> list[float]:
+        """Capture current static FT reading (in arm frame) as gravity/zero-offset tare bias."""
+        if self.is_running:
+            done_evt = threading.Event()
+            with self._reset_req_lock:
+                self._pending_tare_requested = True
+                self._pending_tare_done = done_evt
+                self._pending_tare_error = None
+            self._wake_event.set()
+            if not done_evt.wait(timeout=5.0):
+                raise RuntimeError("Timed out waiting for background thread wrench tare")
+            with self._reset_req_lock:
+                err = self._pending_tare_error
+            if err is not None:
+                raise RuntimeError(f"LIBERO wrench tare failed on sim thread: {err}") from err
+            return self.ft_bias_6d
+        self._perform_tare_on_sim_thread()
+        return self.ft_bias_6d
 
     @property
     def sim_step_count(self) -> int:
@@ -823,8 +899,12 @@ class LiberoRuaHarnessAdapter:
         if self.is_running:
             return
         self._stop_event.clear()
+        self._wake_event.clear()
         self._started_event.clear()
         self._startup_error = None
+        with self._lock:
+            self._thread_error = None
+            self._running = False
         self._thread = threading.Thread(
             target=self._wallclock_loop,
             name="libero-wallclock-20hz",
@@ -837,23 +917,29 @@ class LiberoRuaHarnessAdapter:
             err = self._startup_error
             self._thread.join(timeout=2.0)
             self._thread = None
+            self._running = False
             raise RuntimeError(f"LiberoRuaHarnessAdapter failed to initialize: {err}") from err
 
     def stop(self) -> None:
         """Stop the 20 Hz background thread cleanly and abort any in-flight commands."""
         self._stop_event.set()
+        self._wake_event.set()
         with self._reset_req_lock:
             if self._pending_reset_done is not None:
                 self._pending_reset_done.set()
+            if self._pending_tare_done is not None:
+                self._pending_tare_done.set()
         thread = self._thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=5.0)
         self._thread = None
+        self._running = False
         with self._lock:
             self._abort_queued_blend_locked("HAL stopped")
             if self._active_exec is not None:
                 self._finish_active_cmd_locked("aborted", "HAL stopped", launch_queued=False)
             self._retract_traj = None
+            self._soft_hold_brake_steps = 0
 
     def close(self) -> None:
         """Stop the background thread and close an owned ``LiberoSim`` instance."""
@@ -883,6 +969,7 @@ class LiberoRuaHarnessAdapter:
                 self._pending_reset_requested = True
                 self._pending_reset_done = done_evt
                 self._pending_reset_error = None
+            self._wake_event.set()
             if not done_evt.wait(timeout=15.0):
                 raise RuntimeError("Timed out waiting for background thread reset")
             with self._reset_req_lock:
@@ -903,6 +990,7 @@ class LiberoRuaHarnessAdapter:
             self._last_blend_handoff_gap_ms = None
             self._retract_traj = None
             self._preempt_clear_integral = False
+            self._soft_hold_brake_steps = 0
             self._motion_mode = "idle"
             self._min_epoch_id = 1
             self._sim_step_count = 0
@@ -913,6 +1001,8 @@ class LiberoRuaHarnessAdapter:
             self._target_grip_opening = 1.0
             self._injected_wrench_6d[:] = 0.0
             self._injected_wrench_until_ns = 0
+            self._raw_ft_wrench_6d[:] = 0.0
+            self._ft_bias_6d[:] = 0.0
             self._cmd_events.clear()
             self._cmd_results.clear()
 
@@ -936,7 +1026,8 @@ class LiberoRuaHarnessAdapter:
                         except Exception:
                             pass
 
-        self._sync_proprio_from_sim_thread(reset_prev=True)
+        self._drain_robot_history_on_sim_thread(force=True)
+        self._sync_proprio_from_sim_thread(reset_prev=True, tare=True)
         with self._lock:
             self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
             self._eef_vel = [0.0] * 6
@@ -945,12 +1036,105 @@ class LiberoRuaHarnessAdapter:
         if self._enable_rendering:
             self._capture_observations_on_sim_thread()
 
+    def _perform_tare_on_sim_thread(self) -> None:
+        """Capture current static FT reading in arm frame as zero-offset tare bias (sim thread)."""
+        self._sync_proprio_from_sim_thread(reset_prev=False, tare=True)
+        with self._lock:
+            self._latest_state = self._build_robot_state_locked(now_ns())
+
+    def _drain_robot_history_on_sim_thread(self, *, force: bool = False) -> None:
+        """Periodically drain ``Arm.history`` via ``robot.take_history()`` to prevent unbounded growth."""
+        robot = self._robot
+        if robot is None:
+            return
+        take_hist = getattr(robot, "take_history", None)
+        if not callable(take_hist):
+            return
+        if not force:
+            hist_obj = getattr(robot, "history", None)
+            if hist_obj is not None:
+                try:
+                    if len(hist_obj) < HISTORY_DRAIN_INTERVAL_STEPS:
+                        return
+                except Exception:
+                    pass
+            elif (self._sim_step_count + 1) % HISTORY_DRAIN_INTERVAL_STEPS != 0:
+                return
+        take_hist()
+
+    def _handle_sim_thread_error(self, exc: BaseException) -> None:
+        """Record sim-thread exception and abort all waiting commands so callers never hang."""
+        ts = now_ns()
+        err_msg = f"sim_thread_error: {exc}"
+        with self._lock:
+            self._thread_error = exc
+            self._running = False
+            self._retract_traj = None
+            self._soft_hold_brake_steps = 0
+            self._eef_vel = [0.0] * 6
+            self._eef_speed_mps = 0.0
+            if self._queued_blend_cmd is not None:
+                queued = self._queued_blend_cmd
+                self._queued_blend_cmd = None
+                q_res = CommandResult(
+                    cmd_id=queued.cmd_id,
+                    epoch_id=queued.epoch_id,
+                    status="aborted",
+                    message=err_msg,
+                    actual_eef_pose=list(self._eef_pose),
+                    duration_ms=0.0,
+                    monotonic_ns=ts,
+                )
+                self._cmd_results[queued.cmd_id] = q_res
+                q_evt = self._cmd_events.get(queued.cmd_id)
+                if q_evt is not None:
+                    q_evt.set()
+            if self._active_exec is not None:
+                self._finish_active_cmd_locked("aborted", err_msg, finish_ns=ts, launch_queued=False)
+            for cid, evt in list(self._cmd_events.items()):
+                if cid not in self._cmd_results:
+                    self._cmd_results[cid] = CommandResult(
+                        cmd_id=cid,
+                        epoch_id=self._min_epoch_id,
+                        status="aborted",
+                        message=err_msg,
+                        actual_eef_pose=list(self._eef_pose),
+                        duration_ms=0.0,
+                        monotonic_ns=ts,
+                    )
+                evt.set()
+            self._latest_state = self._build_robot_state_locked(ts)
+        with self._reset_req_lock:
+            if self._pending_reset_done is not None:
+                self._pending_reset_error = exc
+                self._pending_reset_done.set()
+                self._pending_reset_requested = False
+                self._pending_reset_done = None
+            if self._pending_tare_done is not None:
+                self._pending_tare_error = exc
+                self._pending_tare_done.set()
+                self._pending_tare_requested = False
+                self._pending_tare_done = None
+
+    def _wait_until_tick_or_req(self, next_tick_ns: int) -> bool:
+        """Sleep until ``next_tick_ns`` or early wakeup for stop/reset/tare. Returns True if woke for ctrl req."""
+        while not self._stop_event.is_set():
+            with self._reset_req_lock:
+                if self._pending_reset_requested or self._pending_tare_requested:
+                    return True
+            remaining_ns = next_tick_ns - now_ns()
+            if remaining_ns <= 500_000:
+                return False
+            self._wake_event.wait(timeout=(remaining_ns - 250_000) / 1e9)
+            self._wake_event.clear()
+        return False
+
     # ------------------------------------------------------------------
     # Background 20 Hz Wall-Clock Stepping & Rendering Loop
     # ------------------------------------------------------------------
     def _wallclock_loop(self) -> None:
         try:
-            self._sync_proprio_from_sim_thread(reset_prev=True)
+            self._sync_proprio_from_sim_thread(reset_prev=True, tare=True)
             with self._lock:
                 self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
                 self._latest_state = self._build_robot_state_locked(now_ns())
@@ -958,68 +1142,105 @@ class LiberoRuaHarnessAdapter:
                 self._capture_observations_on_sim_thread()
         except BaseException as exc:
             self._startup_error = exc
+            self._running = False
             self._started_event.set()
             return
 
+        self._running = True
         self._started_event.set()
 
         next_tick_ns = now_ns() + self._step_ns
         steps_since_render = 0
 
-        while not self._stop_event.is_set():
-            # 1. Service any pending thread-affine reset request before stepping.
-            reset_done: Optional[threading.Event] = None
-            reset_seed = 0
-            with self._reset_req_lock:
-                if self._pending_reset_requested:
-                    reset_seed = self._pending_reset_seed
-                    reset_done = self._pending_reset_done
-                    self._pending_reset_requested = False
-                    self._pending_reset_done = None
-            if reset_done is not None:
-                try:
-                    self._perform_reset_on_sim_thread(reset_seed)
-                except BaseException as exc:
-                    with self._reset_req_lock:
-                        self._pending_reset_error = exc
-                finally:
-                    next_tick_ns = now_ns() + self._step_ns
-                    steps_since_render = 0
-                    reset_done.set()
-                continue
+        try:
+            while not self._stop_event.is_set():
+                # 1. Service any pending thread-affine reset or FT tare request before stepping.
+                reset_done: Optional[threading.Event] = None
+                reset_seed = 0
+                tare_done: Optional[threading.Event] = None
+                with self._reset_req_lock:
+                    if self._pending_reset_requested:
+                        reset_seed = self._pending_reset_seed
+                        reset_done = self._pending_reset_done
+                        self._pending_reset_requested = False
+                        self._pending_reset_done = None
+                    elif self._pending_tare_requested:
+                        tare_done = self._pending_tare_done
+                        self._pending_tare_requested = False
+                        self._pending_tare_done = None
+                if reset_done is not None:
+                    try:
+                        self._perform_reset_on_sim_thread(reset_seed)
+                    except BaseException as exc:
+                        with self._reset_req_lock:
+                            self._pending_reset_error = exc
+                    finally:
+                        next_tick_ns = now_ns() + self._step_ns
+                        steps_since_render = 0
+                        reset_done.set()
+                    continue
+                if tare_done is not None:
+                    try:
+                        self._perform_tare_on_sim_thread()
+                    except BaseException as exc:
+                        with self._reset_req_lock:
+                            self._pending_tare_error = exc
+                    finally:
+                        tare_done.set()
+                    if now_ns() < next_tick_ns - 500_000:
+                        self._wait_until_tick_or_req(next_tick_ns)
+                        continue
 
-            # 2. Execute 20 Hz control & simulation step paced by monotonic wall clock.
-            now = now_ns()
-            max_catchup = 2
-            ticks_run = 0
-            while ticks_run == 0 or (now >= next_tick_ns and ticks_run < max_catchup):
-                self._step_once_on_sim_thread()
-                steps_since_render += 1
-                next_tick_ns += self._step_ns
-                ticks_run += 1
-                now = now_ns()
-                if self._stop_event.is_set():
+                # 2. Execute 20 Hz control & simulation step paced by monotonic wall clock
+                #    under an exception watchdog so a crashed sim thread NEVER hangs callers.
+                try:
+                    now = now_ns()
+                    max_catchup = 2
+                    ticks_run = 0
+                    stepped_any = False
+                    force_render = False
+                    while ticks_run == 0 or (now >= next_tick_ns and ticks_run < max_catchup):
+                        stepped, just_finished = self._step_once_on_sim_thread()
+                        if stepped:
+                            stepped_any = True
+                            steps_since_render += 1
+                        if just_finished:
+                            force_render = True
+                        next_tick_ns += self._step_ns
+                        ticks_run += 1
+                        now = now_ns()
+                        if self._stop_event.is_set():
+                            break
+
+                    # Prevent runaway drift if OS preempted thread for > 200 ms.
+                    if now - next_tick_ns > 200_000_000:
+                        next_tick_ns = now + self._step_ns
+
+                    # 3. Render RGB-D + robot_mask on this same sim thread.
+                    if self._enable_rendering and (
+                        force_render
+                        or (stepped_any and steps_since_render >= self._render_every_n_steps)
+                    ):
+                        steps_since_render = 0
+                        self._capture_observations_on_sim_thread()
+                except Exception as exc:
+                    self._handle_sim_thread_error(exc)
                     break
 
-            # Prevent runaway drift if OS preempted thread for > 200 ms.
-            if now - next_tick_ns > 200_000_000:
-                next_tick_ns = now + self._step_ns
-
-            # 3. Render RGB-D + robot_mask on this same sim thread.
-            if self._enable_rendering and steps_since_render >= self._render_every_n_steps:
-                steps_since_render = 0
-                self._capture_observations_on_sim_thread()
-
-            # 4. Sleep until next 50 ms wall-clock tick (wakes immediately on stop()).
-            remaining_ns = next_tick_ns - now_ns()
-            if remaining_ns > 500_000:
-                self._stop_event.wait(timeout=(remaining_ns - 250_000) / 1e9)
+                # 4. Sleep until next 50 ms wall-clock tick (wakes immediately on stop/reset/tare).
+                self._wait_until_tick_or_req(next_tick_ns)
+        finally:
+            self._running = False
 
     # ------------------------------------------------------------------
     # Single-Step Control & Simulator Execution (Sim Thread ONLY!)
     # ------------------------------------------------------------------
-    def _step_once_on_sim_thread(self) -> None:
-        """Advance exactly ONE 20 Hz control step on the dedicated sim thread."""
+    def _step_once_on_sim_thread(self) -> tuple[bool, bool]:
+        """Advance at most ONE 20 Hz control step on the dedicated sim thread.
+
+        Returns ``(stepped, just_finished)`` where ``stepped`` is False when
+        stepping was skipped due to ``sim.over`` or ``clock_mode="eval_pause_idle"``.
+        """
         with self._lock:
             mode = self._motion_mode
             clear_integral = self._preempt_clear_integral
@@ -1036,6 +1257,7 @@ class LiberoRuaHarnessAdapter:
             self._sync_proprio_from_sim_thread(reset_prev=False)
             with self._lock:
                 self._sim_over = True
+                self._abort_queued_blend_locked("episode_over")
                 if self._active_exec is not None:
                     if self._goal_success:
                         self._finish_active_cmd_locked(
@@ -1043,10 +1265,27 @@ class LiberoRuaHarnessAdapter:
                         )
                     else:
                         self._finish_active_cmd_locked(
-                            "aborted", "episode horizon reached", launch_queued=False
+                            "aborted", "episode_over", launch_queued=False
                         )
                 self._latest_state = self._build_robot_state_locked(now_ns())
-            return
+            return False, False
+
+        # Step-budget-safe eval clock mode: do NOT burn LIBERO OFFICIAL_STEPS while idle!
+        with self._lock:
+            pause_idle = (
+                self._clock_mode == "eval_pause_idle"
+                and self._active_exec is None
+                and self._retract_traj is None
+                and self._soft_hold_brake_steps <= 0
+            )
+        if pause_idle:
+            self._sync_proprio_from_sim_thread(reset_prev=False)
+            with self._lock:
+                if self._motion_mode in ("idle", "soft_hold", "estop"):
+                    self._eef_vel = [0.0] * 6
+                    self._eef_speed_mps = 0.0
+                self._latest_state = self._build_robot_state_locked(now_ns())
+            return False, False
 
         # Decide ONE-STEP target poses (prev, target, following) and gripper opening.
         estop_zero = False
@@ -1076,6 +1315,8 @@ class LiberoRuaHarnessAdapter:
                 if elapsed_cur >= retract_traj_ref.duration_s - 1e-9:
                     retract_finished = True
             else:
+                if mode == "soft_hold" and self._soft_hold_brake_steps > 0:
+                    self._soft_hold_brake_steps -= 1
                 prev_pose, target_pose, next_pose, grip_opening = self._plan_active_step_locked(
                     sim_t, dt
                 )
@@ -1089,6 +1330,9 @@ class LiberoRuaHarnessAdapter:
             grip_opening=grip_opening,
             estop_zero=estop_zero,
         )
+
+        # Periodically drain Arm.history on the sim thread so memory stays strictly bounded.
+        self._drain_robot_history_on_sim_thread(force=False)
 
         # Read post-step proprioception, contact/strain wrench, and goal status BEFORE finalizing commands.
         self._sync_proprio_from_sim_thread(reset_prev=False)
@@ -1113,7 +1357,9 @@ class LiberoRuaHarnessAdapter:
 
             # Finalize or advance active command state AFTER post-step proprio + wrench + goal are fresh.
             self._post_step_update_active_locked(planned_active)
+            just_finished = (planned_active is not None and self._active_exec is None) or retract_finished
             self._latest_state = self._build_robot_state_locked(now_ns())
+        return True, just_finished
 
     def _plan_active_step_locked(
         self, sim_t: float, dt: float
@@ -1208,10 +1454,11 @@ class LiberoRuaHarnessAdapter:
                 self._update_holding_after_grip_locked(closing=False)
             elif active.phase == "gripper_close":
                 self._update_holding_after_grip_locked(closing=True)
+            self._abort_queued_blend_locked("episode_over")
             if self._goal_success:
                 self._finish_active_cmd_locked("completed", "episode succeeded", launch_queued=False)
             else:
-                self._finish_active_cmd_locked("aborted", "episode horizon reached", launch_queued=False)
+                self._finish_active_cmd_locked("aborted", "episode_over", launch_queued=False)
             return
 
         if active.phase == "wait":
@@ -1394,7 +1641,7 @@ class LiberoRuaHarnessAdapter:
     # ------------------------------------------------------------------
     # Proprioception, Wrench / Strain, Goal & RGB-D Reading (Sim Thread ONLY!)
     # ------------------------------------------------------------------
-    def _sync_proprio_from_sim_thread(self, *, reset_prev: bool) -> None:
+    def _sync_proprio_from_sim_thread(self, *, reset_prev: bool, tare: bool = False) -> None:
         """Read ``sim.proprio()`` / ``tcp()`` / ``finger_width()`` + wrench + goal on sim thread."""
         sim = self._sim
         robot = self._robot
@@ -1447,7 +1694,8 @@ class LiberoRuaHarnessAdapter:
             except Exception:
                 lin_vel = None
 
-        wrench_6d = self._read_wrench_6d_on_sim_thread()
+        eef_rot = tcp_mat[:3, :3] if tcp_mat is not None else self._tcp_pose_4x4[:3, :3]
+        wrench_6d = self._read_wrench_6d_on_sim_thread(eef_rot=eef_rot, capture_tare=tare)
         goal_ok, sim_over = self._eval_goal_on_sim_thread()
 
         with self._lock:
@@ -1494,88 +1742,161 @@ class LiberoRuaHarnessAdapter:
             self._goal_success = goal_ok
             self._sim_over = sim_over
 
-    def _read_wrench_6d_on_sim_thread(self) -> np.ndarray:
-        """Estimate real 6D contact/strain wrench from sim FT sensors, contacts, and ``robot.straining()``."""
+    def _resolve_sensor_rot_arm_frame(
+        self,
+        m: Any,
+        d: Any,
+        sensor_id: int,
+        fallback_rot: np.ndarray,
+    ) -> np.ndarray:
+        """Return 3x3 rotation transforming a MuJoCo sensor's local axes into the arm frame."""
+        sim = self._sim
+        to_start = np.asarray(getattr(sim, "to_start", np.eye(4)), dtype=np.float64)[:3, :3]
+        if hasattr(m, "sensor_objid") and hasattr(d, "site_xmat"):
+            try:
+                obj_id = int(m.sensor_objid[sensor_id])
+                r_world_site = np.asarray(d.site_xmat[obj_id], dtype=np.float64).reshape(3, 3)
+                if np.isfinite(r_world_site).all():
+                    return to_start @ r_world_site
+            except Exception:
+                pass
+        site_id = getattr(sim, "site_id", None)
+        if site_id is not None and hasattr(d, "site_xmat"):
+            try:
+                r_world_site = np.asarray(d.site_xmat[int(site_id)], dtype=np.float64).reshape(3, 3)
+                if np.isfinite(r_world_site).all():
+                    return to_start @ r_world_site
+            except Exception:
+                pass
+        return fallback_rot
+
+    def _read_raw_ft_wrench_on_sim_thread(
+        self,
+        *,
+        eef_rot: Optional[np.ndarray] = None,
+    ) -> tuple[np.ndarray, bool]:
+        """Read raw (untared) 6D FT wrench in arm frame; returns ``(wrench, has_ft_sensor)``."""
+        wrench = np.zeros(6, dtype=np.float64)
+        sim = self._sim
+        if sim is None:
+            return wrench, False
+
+        fallback_rot = (
+            np.asarray(eef_rot, dtype=np.float64).reshape(3, 3)
+            if eef_rot is not None
+            else self._tcp_pose_4x4[:3, :3]
+        )
+
+        # 1. Explicit wrench / FT sensor helper on sim (already in arm frame)
+        explicit_ft: Optional[np.ndarray] = None
+        for attr_name in ("wrench_6d", "eef_wrench", "ft_reading", "get_wrench"):
+            fn = getattr(sim, attr_name, None)
+            if callable(fn):
+                try:
+                    val = np.asarray(fn(), dtype=np.float64).reshape(6)
+                    if np.isfinite(val).all():
+                        explicit_ft = val.copy()
+                        if float(np.linalg.norm(explicit_ft)) >= 1e-9:
+                            return explicit_ft, True
+                        break
+                except Exception:
+                    pass
+
+        # 2a. Named force/torque sensors in robosuite Panda (e.g. gripper0_right_force_ee).
+        # MuJoCo force/torque sensors report in their sensor site's local frame; rotate into arm frame!
+        m = getattr(sim, "model", None)
+        d = getattr(sim, "data", None)
+        if m is not None and d is not None and hasattr(m, "sensor") and hasattr(d, "sensordata"):
+            for f_name, t_name in (
+                ("gripper0_right_force_ee", "gripper0_right_torque_ee"),
+                ("eef_force", "eef_torque"),
+            ):
+                try:
+                    fid = int(m.sensor(f_name).id)
+                    fadr = int(m.sensor_adr[fid])
+                    f_local = np.asarray(d.sensordata[fadr : fadr + 3], dtype=np.float64)
+                    if not np.isfinite(f_local).all():
+                        continue
+                    rot_f = self._resolve_sensor_rot_arm_frame(m, d, fid, fallback_rot)
+                    wrench[:3] = rot_f @ f_local
+                    try:
+                        tid = int(m.sensor(t_name).id)
+                        tadr = int(m.sensor_adr[tid])
+                        t_local = np.asarray(d.sensordata[tadr : tadr + 3], dtype=np.float64)
+                        if np.isfinite(t_local).all():
+                            rot_t = self._resolve_sensor_rot_arm_frame(m, d, tid, rot_f)
+                            wrench[3:] = rot_t @ t_local
+                    except Exception:
+                        pass
+                    return wrench, True
+                except Exception:
+                    continue
+
+        if explicit_ft is not None:
+            return explicit_ft, True
+
+        return wrench, False
+
+    def _read_wrench_6d_on_sim_thread(
+        self,
+        *,
+        eef_rot: Optional[np.ndarray] = None,
+        capture_tare: bool = False,
+    ) -> np.ndarray:
+        """Estimate real 6D contact/strain wrench in arm frame with gravity tare subtraction."""
         wrench = np.zeros(6, dtype=np.float64)
         sim = self._sim
         robot = self._robot
 
-        # 1. Explicit wrench / FT sensor helper on sim (if exposed by backend or fake)
-        if sim is not None:
-            for attr_name in ("wrench_6d", "eef_wrench", "ft_reading", "get_wrench"):
-                fn = getattr(sim, attr_name, None)
-                if callable(fn):
-                    try:
-                        val = np.asarray(fn(), dtype=np.float64).reshape(6)
-                        if np.isfinite(val).all():
-                            wrench = val.copy()
-                            break
-                    except Exception:
-                        pass
+        # 1 & 2a. Read raw FT sensor in arm frame and subtract static gravity tare bias.
+        raw_ft, has_ft = self._read_raw_ft_wrench_on_sim_thread(eef_rot=eef_rot)
+        with self._lock:
+            self._raw_ft_wrench_6d = raw_ft.copy()
+            if capture_tare:
+                self._ft_bias_6d = raw_ft.copy() if has_ft else np.zeros(6, dtype=np.float64)
+            bias = self._ft_bias_6d.copy()
 
-        # 2. MuJoCo contacts / sensors on real LiberoSim (lazily importing mujoco only if needed)
-        if float(np.linalg.norm(wrench[:3])) < 1e-6 and sim is not None:
+        if has_ft:
+            wrench = raw_ft - bias
+
+        # 2b. External MuJoCo contact forces on robot_geoms (only if no FT sensor was present).
+        if not has_ft and sim is not None:
             m = getattr(sim, "model", None)
             d = getattr(sim, "data", None)
-            if m is not None and d is not None:
-                # 2a. Named force/torque sensors in robosuite Panda (e.g. gripper0_right_force_ee)
-                try:
-                    if hasattr(m, "sensor") and hasattr(d, "sensordata"):
-                        for f_name, t_name in (
-                            ("gripper0_right_force_ee", "gripper0_right_torque_ee"),
-                            ("eef_force", "eef_torque"),
-                        ):
-                            try:
-                                fid = m.sensor(f_name).id
-                                fadr = int(m.sensor_adr[fid])
-                                wrench[:3] = np.asarray(d.sensordata[fadr : fadr + 3], dtype=np.float64)
-                                try:
-                                    tid = m.sensor(t_name).id
-                                    tadr = int(m.sensor_adr[tid])
-                                    wrench[3:] = np.asarray(d.sensordata[tadr : tadr + 3], dtype=np.float64)
-                                except Exception:
-                                    pass
-                                break
-                            except Exception:
+            if m is not None and d is not None and hasattr(d, "ncon") and hasattr(sim, "robot_geoms"):
+                ncon = int(getattr(d, "ncon", 0))
+                if ncon > 0:
+                    try:
+                        import mujoco  # lazy import only for live MuJoCo data
+
+                        robot_geoms = set(int(g) for g in np.asarray(sim.robot_geoms).reshape(-1))
+                        site_id = getattr(sim, "site_id", None)
+                        p_site = (
+                            np.asarray(d.site_xpos[site_id], dtype=np.float64)
+                            if site_id is not None
+                            else np.zeros(3, dtype=np.float64)
+                        )
+                        to_start = np.asarray(getattr(sim, "to_start", np.eye(4)), dtype=np.float64)[:3, :3]
+                        cf = np.zeros(6, dtype=np.float64)
+                        f_world_sum = np.zeros(3, dtype=np.float64)
+                        t_world_sum = np.zeros(3, dtype=np.float64)
+                        for i in range(ncon):
+                            con = d.contact[i]
+                            in1 = int(con.geom1) in robot_geoms
+                            in2 = int(con.geom2) in robot_geoms
+                            if in1 == in2:
                                 continue
-                except Exception:
-                    pass
-
-                # 2b. External MuJoCo contact forces on robot_geoms
-                if float(np.linalg.norm(wrench[:3])) < 1e-6 and hasattr(d, "ncon") and hasattr(sim, "robot_geoms"):
-                    ncon = int(getattr(d, "ncon", 0))
-                    if ncon > 0:
-                        try:
-                            import mujoco  # lazy import only for live MuJoCo data
-
-                            robot_geoms = set(int(g) for g in np.asarray(sim.robot_geoms).reshape(-1))
-                            site_id = getattr(sim, "site_id", None)
-                            p_site = (
-                                np.asarray(d.site_xpos[site_id], dtype=np.float64)
-                                if site_id is not None
-                                else np.zeros(3, dtype=np.float64)
-                            )
-                            to_start = np.asarray(getattr(sim, "to_start", np.eye(4)), dtype=np.float64)[:3, :3]
-                            cf = np.zeros(6, dtype=np.float64)
-                            f_world_sum = np.zeros(3, dtype=np.float64)
-                            t_world_sum = np.zeros(3, dtype=np.float64)
-                            for i in range(ncon):
-                                con = d.contact[i]
-                                in1 = int(con.geom1) in robot_geoms
-                                in2 = int(con.geom2) in robot_geoms
-                                if in1 == in2:
-                                    continue
-                                mujoco.mj_contactForce(m, d, i, cf)
-                                frame = np.asarray(con.frame, dtype=np.float64).reshape(3, 3)
-                                f_on_2 = frame.T @ cf[:3]
-                                f_on_robot = f_on_2 if in2 else -f_on_2
-                                r_vec = np.asarray(con.pos, dtype=np.float64) - p_site
-                                f_world_sum += f_on_robot
-                                t_world_sum += np.cross(r_vec, f_on_robot)
-                            wrench[:3] = to_start @ f_world_sum
-                            wrench[3:] = to_start @ t_world_sum
-                        except Exception:
-                            pass
+                            mujoco.mj_contactForce(m, d, i, cf)
+                            frame = np.asarray(con.frame, dtype=np.float64).reshape(3, 3)
+                            f_on_2 = frame.T @ cf[:3]
+                            f_on_robot = f_on_2 if in2 else -f_on_2
+                            r_vec = np.asarray(con.pos, dtype=np.float64) - p_site
+                            f_world_sum += f_on_robot
+                            t_world_sum += np.cross(r_vec, f_on_robot)
+                        wrench[:3] = to_start @ f_world_sum
+                        wrench[3:] = to_start @ t_world_sum
+                    except Exception:
+                        pass
 
         # 3. Joint actuator torque utilization & robot.straining() estimation
         strain_detected = False
@@ -1828,7 +2149,19 @@ class LiberoRuaHarnessAdapter:
             cur_rot = self._tcp_pose_4x4[:3, :3].copy()
             cur_speed = float(self._eef_speed_mps)
 
-            # 1. Atomic E-stop & stale-epoch gate
+            # 1. Sim-thread health, atomic E-stop & stale-epoch gate
+            if self._thread_error is not None:
+                res = CommandResult(
+                    cmd_id=cmd.cmd_id,
+                    epoch_id=cmd.epoch_id,
+                    status="aborted",
+                    message=f"sim_thread_error: {self._thread_error}",
+                    actual_eef_pose=cur_pose,
+                    monotonic_ns=ts,
+                )
+                self._store_immediate_result_locked(res)
+                return res
+
             if self._motion_mode == "estop":
                 res = CommandResult(
                     cmd_id=cmd.cmd_id,
@@ -1854,18 +2187,6 @@ class LiberoRuaHarnessAdapter:
                 return res
 
             # 2. Tier 0 non-interrupting ops
-            if cmd.name == "keep_going":
-                res = CommandResult(
-                    cmd_id=cmd.cmd_id,
-                    epoch_id=cmd.epoch_id,
-                    status="noop",
-                    message="continuing current LIBERO motion",
-                    actual_eef_pose=cur_pose,
-                    monotonic_ns=ts,
-                )
-                self._store_immediate_result_locked(res)
-                return res
-
             if cmd.name == "done":
                 res = CommandResult(
                     cmd_id=cmd.cmd_id,
@@ -1878,16 +2199,56 @@ class LiberoRuaHarnessAdapter:
                 self._store_immediate_result_locked(res)
                 return res
 
-            # Clear non-estop hold/retract modes when a new valid command arrives.
-            if self._motion_mode in ("soft_hold", "compliant_retract"):
-                self._retract_traj = None
-                self._motion_mode = "idle"
+            # Reject new motions cleanly once the LIBERO episode has ended (sim.over == True).
+            ep_over = bool(self._sim_over) or (
+                not self.is_running
+                and self._sim is not None
+                and bool(getattr(self._sim, "over", False))
+            )
+            if ep_over:
+                res = CommandResult(
+                    cmd_id=cmd.cmd_id,
+                    epoch_id=cmd.epoch_id,
+                    status="aborted",
+                    message="episode_over",
+                    actual_eef_pose=cur_pose,
+                    monotonic_ns=ts,
+                )
+                self._store_immediate_result_locked(res)
+                return res
+
+            if cmd.name == "keep_going":
+                res = CommandResult(
+                    cmd_id=cmd.cmd_id,
+                    epoch_id=cmd.epoch_id,
+                    status="noop",
+                    message="continuing current LIBERO motion",
+                    actual_eef_pose=cur_pose,
+                    monotonic_ns=ts,
+                )
+                self._store_immediate_result_locked(res)
+                return res
 
             if cmd.name == "wait":
+                # NEVER cancel an active L2 compliant_retract or clear its _motion_mode on wait!
+                if self._motion_mode == "compliant_retract":
+                    res = CommandResult(
+                        cmd_id=cmd.cmd_id,
+                        epoch_id=cmd.epoch_id,
+                        status="noop",
+                        message="compliant_retract_in_progress",
+                        actual_eef_pose=cur_pose,
+                        monotonic_ns=ts,
+                    )
+                    self._store_immediate_result_locked(res)
+                    return res
                 duration_s = max(self._control_dt, float((cmd.args or {}).get("duration_s", 0.2)))
                 self._abort_queued_blend_locked("superseded by wait")
                 if self._active_exec is not None:
                     self._finish_active_cmd_locked("blended", "superseded by wait", launch_queued=False)
+                if self._motion_mode == "soft_hold":
+                    self._soft_hold_brake_steps = 0
+                    self._motion_mode = "idle"
                 self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
                 self._cmd_events[cmd.cmd_id] = threading.Event()
                 self._active_exec = _ActiveExecution(
@@ -1908,6 +2269,12 @@ class LiberoRuaHarnessAdapter:
                     actual_eef_pose=cur_pose,
                     monotonic_ns=ts,
                 )
+
+            # Clear non-estop hold/retract modes only when a new actuating motion arrives.
+            if self._motion_mode in ("soft_hold", "compliant_retract"):
+                self._retract_traj = None
+                self._soft_hold_brake_steps = 0
+                self._motion_mode = "idle"
 
             # 3. Tier 2 Execution Barrier Check (0.03 m/s speed gate & non-overlapping barriers)
             if canonical_tier == "T2_BARRIER":
@@ -2397,6 +2764,7 @@ class LiberoRuaHarnessAdapter:
             if existing is not None:
                 return existing
             evt = self._cmd_events.get(cmd_id)
+            thread_err = self._thread_error
 
         if evt is None:
             st = self.get_state()
@@ -2404,13 +2772,18 @@ class LiberoRuaHarnessAdapter:
                 cmd_id=cmd_id,
                 epoch_id=0,
                 status="aborted",
-                message=f"unknown cmd_id {cmd_id!r}",
+                message=(
+                    f"sim_thread_error: {thread_err}"
+                    if thread_err is not None
+                    else f"unknown cmd_id {cmd_id!r}"
+                ),
                 actual_eef_pose=st.eef_pose,
             )
 
         finished = evt.wait(timeout=max(0.0, float(timeout_s)))
         with self._lock:
             res = self._cmd_results.get(cmd_id)
+            thread_err = self._thread_error
         if finished and res is not None:
             return res
 
@@ -2419,7 +2792,11 @@ class LiberoRuaHarnessAdapter:
             cmd_id=cmd_id,
             epoch_id=st.in_flight_cmd.epoch_id if st.in_flight_cmd else 0,
             status="aborted",
-            message=f"wait_for_cmd timed out after {timeout_s:.2f}s",
+            message=(
+                f"sim_thread_error: {thread_err}"
+                if thread_err is not None
+                else f"wait_for_cmd timed out after {timeout_s:.2f}s"
+            ),
             actual_eef_pose=st.eef_pose,
         )
 
@@ -2437,11 +2814,13 @@ class LiberoRuaHarnessAdapter:
             if self._motion_mode == "estop":
                 return self._build_robot_state_locked(now_ns())
             self._abort_queued_blend_locked(f"L1 soft_hold: {reason}")
+            was_moving = self._active_exec is not None or self._eef_speed_mps > TIER2_BARRIER_MAX_SPEED_MPS
             if self._active_exec is not None:
                 self._finish_active_cmd_locked(
                     "aborted", f"L1 soft_hold: {reason}", launch_queued=False
                 )
             self._retract_traj = None
+            self._soft_hold_brake_steps = 2 if was_moving else 0
             cur_pos = self._tcp_pose_4x4[:3, 3].copy()
             cur_vel = np.asarray(self._eef_vel[:3], dtype=np.float64)
             # Small braking margin along current velocity for smooth deceleration.

@@ -344,6 +344,10 @@ class ThreeSectionContextManager:
         self._static_prefix_hash: str = ""
 
         self._rcr_entries: list[_RCREntry] = []
+        self._rcr_fold_count: int = 0
+        self._rcr_folded_entries_total: int = 0
+        self._rcr_folded_cmds_total: int = 0
+        self._rcr_folded_flushes_total: int = 0
         self._pending_cmds: dict[str, ActionCommand] = {}
         self._aborted_cmd_ids: set[str] = set()
         self._unfolded_visual_turns: list[_VisualTurn] = []
@@ -375,6 +379,10 @@ class ThreeSectionContextManager:
             ).hexdigest()
 
             self._rcr_entries.clear()
+            self._rcr_fold_count = 0
+            self._rcr_folded_entries_total = 0
+            self._rcr_folded_cmds_total = 0
+            self._rcr_folded_flushes_total = 0
             self._pending_cmds.clear()
             self._aborted_cmd_ids.clear()
             self._unfolded_visual_turns.clear()
@@ -397,6 +405,12 @@ class ThreeSectionContextManager:
     def task_instruction(self) -> str:
         with self._lock:
             return self._task_instruction
+
+    @property
+    def rcr_fold_count(self) -> int:
+        """Number of milestone fold compactions performed to keep RCR bounded."""
+        with self._lock:
+            return self._rcr_fold_count
 
     def record_command_dispatched(self, cmd: ActionCommand) -> None:
         """Track a newly dispatched command pending settlement or flush."""
@@ -556,7 +570,8 @@ class ThreeSectionContextManager:
         with self._lock:
             self._turn_count += 1
 
-            # Track visual turn history and fold turns older than `max_image_turns` into RCR text.
+            # Track visual turn history and fold aged-out turns into AT MOST 1 compact RCR line
+            # only once visual turns exceed `max_image_turns`.
             if snapshot.rgb_frames:
                 self._unfolded_visual_turns.append(
                     _VisualTurn(
@@ -566,29 +581,26 @@ class ThreeSectionContextManager:
                         obj_count=len(snapshot.scene_objects),
                     )
                 )
-                while (
-                    self._unfolded_visual_turns
-                    and (self._turn_count - self._unfolded_visual_turns[0].turn) >= self.max_image_turns
-                ):
+                while len(self._unfolded_visual_turns) > self.max_image_turns:
                     oldest = self._unfolded_visual_turns.pop(0)
-                    for cam in oldest.cams:
-                        self._append_rcr(
-                            _RCREntry(
-                                cmd_id=None,
-                                line=(
-                                    f"[folded_frame turn={oldest.turn} "
-                                    f"cam={cam} objs={oldest.obj_count}]"
-                                ),
-                                settled=True,
-                                tool_name="fold_frame",
-                                tool_args_json=json.dumps(
-                                    {"turn": oldest.turn, "cam": cam},
-                                    sort_keys=True,
-                                    ensure_ascii=False,
-                                ),
+                    compact_line = " ".join(
+                        f"[folded_frame turn={oldest.turn} cam={cam} objs={oldest.obj_count}]"
+                        for cam in oldest.cams
+                    )
+                    self._append_rcr(
+                        _RCREntry(
+                            cmd_id=None,
+                            line=compact_line,
+                            settled=True,
+                            tool_name="fold_frame",
+                            tool_args_json=json.dumps(
+                                {"turn": oldest.turn, "cams": oldest.cams},
+                                sort_keys=True,
+                                ensure_ascii=False,
                             ),
-                            force=False,
-                        )
+                        ),
+                        force=False,
+                    )
 
             # Section 1: 100% Immutable Static Prefix.
             sec1_msg: dict[str, Any] = {
@@ -724,14 +736,68 @@ class ThreeSectionContextManager:
             return round(sum(self._hit_rate_history) / len(self._hit_rate_history), 4)
 
     def _append_rcr(self, entry: _RCREntry, *, force: bool = True) -> None:
-        """Strictly append-only RCR log update (NEVER deletes from front!)."""
-        if (
-            not force
-            and self.max_rcr_lines > 0
-            and len(self._rcr_entries) >= self.max_rcr_lines
-        ):
+        """Append to RCR log while strictly respecting ``max_rcr_lines``.
+
+        - Remains strictly append-only between fold boundaries (maximizing KV prefix reuse).
+        - Non-forced entries (e.g. folded frame markers) are dropped once full without folding.
+        - Forced entries (settled commands, flushes) trigger a milestone compaction when
+          ``len(self._rcr_entries) >= self.max_rcr_lines``, folding the oldest half into a
+          single compact ``[RCR_SUMMARY ...]`` header so context never overflows ``MAX_MODEL_LEN``.
+        """
+        if self.max_rcr_lines > 0 and len(self._rcr_entries) >= self.max_rcr_lines:
+            if not force:
+                return
+            self._fold_oldest_half_for_append(entry)
             return
         self._rcr_entries.append(entry)
+
+    def _fold_oldest_half_for_append(self, new_entry: _RCREntry) -> None:
+        """Compact the oldest half of RCR entries into a single milestone header and append ``new_entry``."""
+        self._rcr_fold_count += 1
+        if self.max_rcr_lines <= 1:
+            self._rcr_folded_entries_total += len(self._rcr_entries)
+            self._rcr_entries = [new_entry]
+            return
+
+        n = len(self._rcr_entries)
+        # Ensure `1 (summary) + (n - fold_n) + 1 (new_entry) <= max_rcr_lines`, folding at least half.
+        fold_n = min(n, max(n // 2, n - self.max_rcr_lines + 2))
+        folded = self._rcr_entries[:fold_n]
+        kept = self._rcr_entries[fold_n:]
+
+        for e in folded:
+            if e.line.startswith("[RCR_SUMMARY "):
+                continue
+            self._rcr_folded_entries_total += 1
+            if e.line.startswith("ABORTED_BY_FLUSH("):
+                self._rcr_folded_flushes_total += 1
+            elif e.cmd_id is not None:
+                self._rcr_folded_cmds_total += 1
+
+        summary_line = (
+            f"[RCR_SUMMARY fold={self._rcr_fold_count} "
+            f"folded_entries={self._rcr_folded_entries_total} "
+            f"cmds={self._rcr_folded_cmds_total} "
+            f"flushes={self._rcr_folded_flushes_total} "
+            f"epoch={self._min_valid_epoch}]"
+        )
+        summary_entry = _RCREntry(
+            cmd_id=None,
+            line=summary_line,
+            settled=True,
+            tool_name="rcr_summary",
+            tool_args_json=json.dumps(
+                {
+                    "fold": self._rcr_fold_count,
+                    "folded_entries": self._rcr_folded_entries_total,
+                    "cmds": self._rcr_folded_cmds_total,
+                    "flushes": self._rcr_folded_flushes_total,
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+            ),
+        )
+        self._rcr_entries = [summary_entry, *kept, new_entry]
 
     def _find_cmd_name(self, cmd_id: str) -> str:
         for entry in self._rcr_entries:
