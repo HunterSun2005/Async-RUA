@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import time
 from dataclasses import dataclass, field
@@ -83,6 +84,84 @@ _QWEN_XML_FUNC_RE = re.compile(r"<function=([^>\s]+)\s*>(.*?)</function>", re.DO
 _QWEN_XML_PARAM_RE = re.compile(r"<parameter=([^>\s]+)\s*>(.*?)</parameter>", re.DOTALL)
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 _PYTHON_FENCE_RE = re.compile(r"```python\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_PROM_METRIC_LINE_RE = re.compile(
+    r"^(?P<name>[a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(?P<labels>[^}]*)\})?\s+(?P<value>\S+)(?:\s+\S+)?\s*$"
+)
+_PROM_LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"')
+
+_VLLM_PREFIX_HITS_METRICS: tuple[str, ...] = (
+    "vllm:prefix_cache_hits_total",
+    "vllm:gpu_prefix_cache_hits_total",
+)
+_VLLM_PREFIX_QUERIES_METRICS: tuple[str, ...] = (
+    "vllm:prefix_cache_queries_total",
+    "vllm:gpu_prefix_cache_queries_total",
+)
+
+
+def _derive_metrics_url(base_url: str) -> str:
+    """Derive Prometheus ``{server_root}/metrics`` URL from an OpenAI ``base_url``."""
+    stripped = base_url.rstrip("/")
+    if stripped.endswith("/v1"):
+        return f"{stripped[:-3]}/metrics"
+    return f"{stripped}/metrics"
+
+
+def _sum_prometheus_series(
+    entries: Sequence[tuple[dict[str, str], float]],
+    model_name: Optional[str],
+) -> Optional[float]:
+    if not entries:
+        return None
+    if model_name:
+        matched = [val for labels, val in entries if labels.get("model_name") == model_name]
+        if matched:
+            return float(sum(matched))
+    return float(sum(val for _, val in entries))
+
+
+def parse_vllm_prefix_cache_metrics(
+    metrics_text: str,
+    *,
+    model_name: Optional[str] = None,
+) -> tuple[Optional[float], Optional[float]]:
+    """Parse ``vllm:prefix_cache_hits_total`` and ``vllm:prefix_cache_queries_total`` from Prometheus text."""
+    wanted = set(_VLLM_PREFIX_HITS_METRICS) | set(_VLLM_PREFIX_QUERIES_METRICS)
+    series: dict[str, list[tuple[dict[str, str], float]]] = {name: [] for name in wanted}
+
+    for raw_line in metrics_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = _PROM_METRIC_LINE_RE.match(line)
+        if not m:
+            continue
+        name = m.group("name")
+        if name not in series:
+            continue
+        try:
+            val = float(m.group("value"))
+        except ValueError:
+            continue
+        if not math.isfinite(val):
+            continue
+        labels_raw = m.group("labels") or ""
+        labels = dict(_PROM_LABEL_RE.findall(labels_raw)) if labels_raw else {}
+        series[name].append((labels, val))
+
+    hits: Optional[float] = None
+    for metric_name in _VLLM_PREFIX_HITS_METRICS:
+        hits = _sum_prometheus_series(series[metric_name], model_name)
+        if hits is not None:
+            break
+
+    queries: Optional[float] = None
+    for metric_name in _VLLM_PREFIX_QUERIES_METRICS:
+        queries = _sum_prometheus_series(series[metric_name], model_name)
+        if queries is not None:
+            break
+
+    return hits, queries
 
 
 def infer_command_tier(name: str, explicit_tier: Optional[str] = None) -> CommandTier:
@@ -504,6 +583,7 @@ class _StreamAccumulator:
         self.has_first_token: bool = False
         self.prompt_tokens: int = 0
         self.cached_tokens: int = 0
+        self.has_explicit_cached_tokens: bool = False
         self.completion_tokens: int = 0
         self.finish_reason: Optional[str] = None
 
@@ -515,10 +595,13 @@ class _StreamAccumulator:
         details = usage.get("prompt_tokens_details")
         if isinstance(details, dict) and details.get("cached_tokens") is not None:
             self.cached_tokens = int(details["cached_tokens"])
+            self.has_explicit_cached_tokens = True
         elif usage.get("cached_tokens") is not None:
             self.cached_tokens = int(usage["cached_tokens"])
+            self.has_explicit_cached_tokens = True
         elif usage.get("prompt_cache_hit_tokens") is not None:
             self.cached_tokens = int(usage["prompt_cache_hit_tokens"])
+            self.has_explicit_cached_tokens = True
 
     def add_chunk(self, chunk: dict[str, Any]) -> None:
         usage = chunk.get("usage")
@@ -621,6 +704,7 @@ class PreemptableVLLMClient:
         default_blend_radius_m: float = 0.03,
         extra_body: Optional[dict[str, Any]] = None,
         tools: Optional[list[dict[str, Any]]] = None,
+        scrape_metrics_prefix_cache: bool = True,
     ) -> None:
         if protocol_mode not in _VALID_PROTOCOL_MODES:
             raise ValueError(
@@ -628,6 +712,8 @@ class PreemptableVLLMClient:
             )
         self.base_url = base_url.rstrip("/")
         self._completions_url = f"{self.base_url}/chat/completions"
+        self._metrics_url = _derive_metrics_url(self.base_url)
+        self.scrape_metrics_prefix_cache = bool(scrape_metrics_prefix_cache)
         self.abort_endpoint_path = str(abort_endpoint_path)
         if self.abort_endpoint_path.startswith(("http://", "https://")):
             self._abort_url = self.abort_endpoint_path
@@ -674,6 +760,8 @@ class PreemptableVLLMClient:
         self._last_abort_latency_ms: float = 0.0
         self._abort_latencies_ms: list[float] = []
         self._last_finish_reason: Optional[str] = None
+        self._last_metrics_prefix_hits: Optional[float] = None
+        self._last_metrics_prefix_queries: Optional[float] = None
         self._http: Optional[httpx.AsyncClient] = None
 
     @property
@@ -819,7 +907,90 @@ class PreemptableVLLMClient:
 
         self._last_finish_reason = acc.finish_reason
         self._update_ema(elapsed_ms)
+        await self._maybe_populate_cached_tokens_from_metrics(acc)
         return acc, elapsed_ms, False, None
+
+    async def _maybe_populate_cached_tokens_from_metrics(
+        self, acc: _StreamAccumulator
+    ) -> None:
+        """Best-effort ``GET {server_root}/metrics`` fallback when vLLM omits ``prompt_tokens_details``."""
+        if (
+            not self.scrape_metrics_prefix_cache
+            or acc.prompt_tokens <= 0
+            or acc.cached_tokens > 0
+            or acc.has_explicit_cached_tokens
+        ):
+            return
+
+        try:
+            client = self._get_http()
+            resp = await client.get(
+                self._metrics_url,
+                timeout=0.25,
+                headers={"Accept": "text/plain"},
+            )
+            if resp.status_code != 200:
+                return
+            hits, queries = parse_vllm_prefix_cache_metrics(
+                resp.text, model_name=self.model
+            )
+        except Exception:
+            return
+
+        if hits is None:
+            return
+
+        prev_hits = self._last_metrics_prefix_hits
+        prev_queries = self._last_metrics_prefix_queries
+        self._last_metrics_prefix_hits = hits
+        if queries is not None:
+            self._last_metrics_prefix_queries = queries
+
+        prompt_tokens = int(acc.prompt_tokens)
+        if prev_hits is None:
+            if queries is not None:
+                if queries <= prompt_tokens * 1.15 and 0.0 <= hits <= queries + 1e-6:
+                    delta_hits = hits
+                    delta_queries: Optional[float] = queries
+                else:
+                    return
+            elif 0.0 <= hits <= prompt_tokens:
+                delta_hits = hits
+                delta_queries = None
+            else:
+                return
+        else:
+            delta_hits = hits - prev_hits
+            delta_queries = (
+                (queries - prev_queries)
+                if (queries is not None and prev_queries is not None)
+                else None
+            )
+            if delta_hits < 0.0 or (delta_queries is not None and delta_queries < 0.0):
+                if (
+                    queries is not None
+                    and queries <= prompt_tokens * 1.15
+                    and 0.0 <= hits <= queries + 1e-6
+                ):
+                    delta_hits = hits
+                    delta_queries = queries
+                else:
+                    return
+
+        if delta_hits <= 0.0:
+            return
+
+        if (
+            delta_queries is not None
+            and delta_queries > 0.0
+            and delta_queries > prompt_tokens * 1.15
+        ):
+            hit_ratio = min(1.0, max(0.0, delta_hits / delta_queries))
+            estimated = int(round(hit_ratio * prompt_tokens))
+        else:
+            estimated = int(round(delta_hits))
+
+        acc.cached_tokens = max(0, min(prompt_tokens, estimated))
 
     async def generate_raw(
         self,

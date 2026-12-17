@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import threading
 import time
 import types
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
 import pytest
+from aiohttp import web
 
 from async_rua.context_manager.kv_prompt import (
     DEFAULT_PRIMITIVES_DOC,
@@ -44,6 +47,7 @@ from async_rua.scheduler.hybrid_scheduler import (
     SchedulerConfig,
     _STATIC_FIXTURE_KEYWORDS,
 )
+from async_rua.scheduler.vllm_client import PreemptableVLLMClient
 from async_rua.sim_wallclock.libero_adapter import (
     LIBERO_WORKSPACE_BOUNDS,
     LiberoRuaHarnessAdapter,
@@ -552,10 +556,11 @@ def test_wait_and_keep_going_do_not_cancel_active_compliant_retract() -> None:
         assert adapter._motion_mode == "compliant_retract"
         assert adapter._retract_traj is not None
 
-        # Retract must proceed to completion (+z lift) uninterrupted
+        # Retract must proceed to completion (+z lift) uninterrupted, then settle cleanly to idle
         time.sleep(0.55)
         st_after = adapter.get_state()
-        assert st_after.motion_mode == "compliant_retract"
+        assert st_after.motion_mode == "idle"
+        assert st_after.eef_speed_mps <= 0.025
         assert st_after.eef_pose[2] >= z_before + 0.045
         assert sim.cross_thread_violations == []
 
@@ -1120,6 +1125,445 @@ def test_m2_t1_response_respects_queued_blend_and_settles_without_orphaning() ->
         rcr = ctx.get_rcr_lines()
         for cid in ("m_1", "m_2", "m_3"):
             assert any(cid in ln for ln in rcr), f"{cid} missing from RCR (orphaned!): {rcr}"
+
+    asyncio.run(_run())
+
+
+# ----------------------------------------------------------------------
+# 9. Live LIBERO Regression Tests (Post-Retract Deadlock, Native Profile,
+#    14 N L2 Threshold, and vLLM /metrics Prefix Cache Fallback)
+# ----------------------------------------------------------------------
+
+
+def test_eval_pause_idle_retract_settles_to_idle_and_allows_recovery_without_deadlock() -> None:
+    """Regression (#55 P0): eval_pause_idle after L2 retract must settle to idle with speed <= 0.02."""
+
+    class _ResidualVelocityRobot(FakeLiberoRobot):
+        """Simulates MuJoCo residual inertia (~0.0375 m/s) right as retract finishes."""
+
+        def __init__(self, sim: FakeLiberoSim, *, sticky_residual: bool = False) -> None:
+            super().__init__(sim)
+            self._sticky_residual = sticky_residual
+            self._hold_steps_in_a_row = 0
+            self._last_tcp = sim.tcp()[:3, 3].copy()
+
+        def step(self, arm6: np.ndarray, **extra: Any) -> bool:
+            prev = self.sim.tcp()[:3, 3].copy()
+            alive = super().step(arm6, **extra)
+            cur = self.sim.tcp()[:3, 3].copy()
+            moved = float(np.linalg.norm(cur - prev))
+            if moved < 0.002:
+                self._hold_steps_in_a_row += 1
+            else:
+                self._hold_steps_in_a_row = 0
+            self._last_tcp = cur
+            return alive
+
+        def velocity(self) -> tuple[np.ndarray, np.ndarray]:
+            v, w = super().velocity()
+            speed = float(np.linalg.norm(v))
+            if self._sticky_residual:
+                # Worst case: MuJoCo still reports 0.0375 m/s even after hold steps.
+                if speed < 0.0375:
+                    return np.array([0.0375, 0.0, 0.0], dtype=np.float64), w
+                return v, w
+            # Realistic case: 0.0375 m/s at end of retract, then damps below 0.025 after 1 hold step.
+            if self._hold_steps_in_a_row == 0 and speed < 0.0375:
+                return np.array([0.0375, 0.0, 0.0], dtype=np.float64), w
+            if self._hold_steps_in_a_row == 1:
+                return np.array([0.015, 0.0, 0.0], dtype=np.float64), w
+            return np.zeros(3, dtype=np.float64), np.zeros(3, dtype=np.float64)
+
+    for sticky in (False, True):
+        sim = FakeLiberoSim(horizon=220)
+        robot = _ResidualVelocityRobot(sim, sticky_residual=sticky)
+        with LiberoRuaHarnessAdapter(
+            sim=sim,
+            robot=robot,
+            enable_rendering=False,
+            clock_mode="eval_pause_idle",
+        ) as adapter:
+            sim.bind_owner_thread(adapter._thread.ident)  # type: ignore[union-attr]
+            guard = EpochFlushGuard.for_libero(hal=adapter, l2_debounce_ms=40.0)
+
+            move_cmd = make_command("move_to", guard.epoch_id, {"target_xyz": [0.56, 0.14, 0.12]})
+            assert adapter.send_motion(move_cmd).status == "accepted"
+            time.sleep(0.15)
+            z_before_retract = adapter.get_state().eef_pose[2]
+
+            # Trigger L2 compliant_retract through EpochFlushGuard (16 N > 14 N LIBERO limit).
+            adapter.inject_force_spike([0.0, 0.0, 16.0, 0.0, 0.0, 0.0], duration_ms=500.0)
+            time.sleep(0.08)
+            evt = guard.check_safety(adapter.get_state(), active_cmd=move_cmd)
+            assert evt is not None and evt.level == "L2_COMPLIANT_ABORT"
+            assert adapter.get_state().motion_mode == "compliant_retract"
+
+            # Wait for retract trajectory + up to 2 settle steps to complete.
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                st = adapter.get_state()
+                if st.motion_mode == "idle":
+                    break
+                time.sleep(0.025)
+
+            st_settled = adapter.get_state()
+            assert st_settled.motion_mode == "idle", (
+                f"sticky={sticky}: expected idle after retract, got {st_settled.motion_mode}"
+            )
+            assert st_settled.eef_speed_mps <= 0.02, (
+                f"sticky={sticky}: eef_speed_mps frozen at {st_settled.eef_speed_mps}"
+            )
+            assert st_settled.eef_pose[2] >= z_before_retract + 0.035
+            assert adapter._retract_traj is None
+            assert adapter._retract_settle_steps == 0
+
+            # Pause-idle must not burn additional steps after retract settles.
+            steps_settled = sim.steps
+            time.sleep(0.25)
+            assert sim.steps == steps_settled
+            assert adapter.get_state().eef_speed_mps <= 0.02
+
+            # Recovery move_to AND grasp MUST both pass EpochFlushGuard.validate_command() cleanly!
+            rec_move = make_command(
+                "move_to",
+                guard.epoch_id,
+                {"target_xyz": [0.46, -0.05, 0.18], "speed_mps": 0.22},
+            )
+            ok_move, reason_move = guard.validate_command(rec_move, adapter.get_state())
+            assert ok_move, f"sticky={sticky}: recovery move_to rejected: {reason_move}"
+            res_move = adapter.execute_sync(rec_move, timeout_s=4.0)
+            assert res_move.status == "completed"
+
+            # Let pause_idle zero speed if sticky residual velocity is active, then validate grasp.
+            time.sleep(0.10)
+            st_ready_grasp = adapter.get_state()
+            rec_grasp = make_command("grasp", guard.epoch_id, {"width_m": 0.0})
+            ok_grasp, reason_grasp = guard.validate_command(rec_grasp, st_ready_grasp)
+            assert ok_grasp, f"sticky={sticky}: recovery grasp rejected: {reason_grasp}"
+            res_grasp = adapter.execute_sync(rec_grasp, timeout_s=4.0)
+            assert res_grasp.status == "completed"
+            assert sim.cross_thread_violations == []
+
+
+def test_from_libero_task_resolves_libero_profile_native_512_and_honors_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression (#55 P1): from_libero_task defaults to profile='libero' native 512x512 cameras."""
+    import importlib.util
+
+    repo_root = Path(__file__).resolve().parents[2]
+    profiles_path = repo_root / "harness" / "src" / "rua_harness" / "benches" / "libero" / "profiles.py"
+    spec = importlib.util.spec_from_file_location("rua_harness.benches.libero.profiles", profiles_path)
+    assert spec is not None and spec.loader is not None
+    real_profiles = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(real_profiles)
+
+    captured_calls: list[dict[str, Any]] = []
+
+    class _StubSim(FakeLiberoSim):
+        def __init__(
+            self,
+            task: str,
+            size: int = 512,
+            embodiment: Optional[str] = None,
+            profile: Any = None,
+            camera_config: Any = None,
+            camera_view: Any = None,
+            camera_seed: Any = None,
+        ) -> None:
+            super().__init__(task=task, img_w=64, img_h=48)
+            captured_calls.append(
+                {
+                    "task": task,
+                    "size": size,
+                    "embodiment": embodiment,
+                    "profile": profile,
+                    "camera_config": camera_config,
+                    "camera_view": camera_view,
+                    "camera_seed": camera_seed,
+                }
+            )
+
+    mod_pkg = types.ModuleType("rua_harness")
+    mod_benches = types.ModuleType("rua_harness.benches")
+    mod_libero = types.ModuleType("rua_harness.benches.libero")
+    mod_proto = types.ModuleType("rua_harness.benches.libero.protocol")
+    mod_sim = types.ModuleType("rua_harness.benches.libero.sim")
+    mod_ctrl = types.ModuleType("rua_harness.benches.libero.control")
+    mod_proto.task_name = lambda suite, idx: f"{suite}_t{int(idx)}"  # type: ignore[attr-defined]
+    mod_proto.parse_task = lambda task: (task.rsplit("_t", 1)[0], int(task.rsplit("_t", 1)[1]))  # type: ignore[attr-defined]
+    mod_sim.LiberoSim = _StubSim  # type: ignore[attr-defined]
+    mod_ctrl.Robot = FakeLiberoRobot  # type: ignore[attr-defined]
+    mod_libero.protocol = mod_proto  # type: ignore[attr-defined]
+    mod_libero.profiles = real_profiles  # type: ignore[attr-defined]
+    mod_libero.sim = mod_sim  # type: ignore[attr-defined]
+    mod_libero.control = mod_ctrl  # type: ignore[attr-defined]
+
+    for name, mod in (
+        ("rua_harness", mod_pkg),
+        ("rua_harness.benches", mod_benches),
+        ("rua_harness.benches.libero", mod_libero),
+        ("rua_harness.benches.libero.protocol", mod_proto),
+        ("rua_harness.benches.libero.profiles", real_profiles),
+        ("rua_harness.benches.libero.sim", mod_sim),
+        ("rua_harness.benches.libero.control", mod_ctrl),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    # 1. Default profile="libero" -> native 512x512 LIBERO view (NOT calibrated FR3 1280x720!)
+    a_default = LiberoRuaHarnessAdapter.from_libero_task("libero_spatial", 0, seed=0)
+    a_default.close()
+    assert captured_calls[-1] == {
+        "task": "libero_spatial_t0",
+        "size": 512,
+        "embodiment": "panda",
+        "profile": "libero",
+        "camera_config": "native",
+        "camera_view": "native",
+        "camera_seed": 0,
+    }
+
+    # 2. Explicit image_size override honored while retaining native camera config/view.
+    a_img = LiberoRuaHarnessAdapter.from_libero_task("libero_spatial", 0, seed=0, image_size=256)
+    a_img.close()
+    assert captured_calls[-1]["size"] == 256
+    assert captured_calls[-1]["camera_config"] == "native"
+    assert captured_calls[-1]["camera_view"] == "native"
+
+    # 3. Explicit calibrated camera_config override clears incompatible camera_view="native".
+    a_cal = LiberoRuaHarnessAdapter.from_libero_task(
+        "libero_spatial", 0, seed=0, camera_config="/tmp/custom.cameras.json"
+    )
+    a_cal.close()
+    assert captured_calls[-1]["camera_config"] == "/tmp/custom.cameras.json"
+    assert captured_calls[-1]["camera_view"] is None
+
+    # 4. Explicit camera_config + camera_view override honored together.
+    a_cal_view = LiberoRuaHarnessAdapter.from_libero_task(
+        "libero_spatial", 0, seed=0, camera_config="/tmp/custom.cameras.json", camera_view="front"
+    )
+    a_cal_view.close()
+    assert captured_calls[-1]["camera_config"] == "/tmp/custom.cameras.json"
+    assert captured_calls[-1]["camera_view"] == "front"
+
+    # 5. Alternate profile="libero_robotiq" delegates to real profiles.resolve_profile.
+    a_rob = LiberoRuaHarnessAdapter.from_libero_task(
+        "libero_spatial", 0, seed=0, profile="libero_robotiq"
+    )
+    a_rob.close()
+    assert captured_calls[-1]["profile"] == "libero_robotiq"
+    assert captured_calls[-1]["camera_config"] != "native"
+    assert captured_calls[-1]["camera_view"] == "random"
+
+
+def test_epoch_guard_for_libero_l2_force_limit_14n_and_explicit_tightening() -> None:
+    """Regression (#55 P2): LIBERO guard defaults to 14.0 N while preserving MuJoCo 8.0 N & explicit limits."""
+    std_hal = MockRobotHAL()
+    std_guard = EpochFlushGuard(hal=std_hal)
+    assert std_guard.l2_force_limit_n == pytest.approx(8.0)
+
+    libero_hal = MockRobotHAL()
+    libero_guard = EpochFlushGuard.for_libero(hal=libero_hal)
+    assert libero_guard.l2_force_limit_n == pytest.approx(14.0)
+
+    graze_state = _make_state(wrench_6d=[0.0, 0.0, 8.5, 0.0, 0.0, 0.0], motion_mode="moving")
+    heavy_state = _make_state(wrench_6d=[0.0, 0.0, 15.0, 0.0, 0.0, 0.0], motion_mode="moving")
+
+    # Standard MuJoCo guard STILL trips L2 on 8.5 N!
+    std_evt = std_guard.check_safety(graze_state)
+    assert std_evt is not None and std_evt.level == "L2_COMPLIANT_ABORT"
+
+    # LIBERO guard allows 8.5 N bowl-rim graze (no active_cmd, default stop_on_force_n=8.0, or explicit 14.0 N).
+    assert libero_guard.check_safety(graze_state) is None
+    default_move = ActionCommand(
+        cmd_id="cmd_move_default",
+        epoch_id=libero_guard.epoch_id,
+        tier="T1_BLENDABLE",
+        name="move_to",
+    )
+    assert default_move.stop_on_force_n == pytest.approx(8.0)
+    assert libero_guard.check_safety(graze_state, active_cmd=default_move) is None
+
+    grasp_passthrough = ActionCommand(
+        cmd_id="cmd_grasp_libero",
+        epoch_id=libero_guard.epoch_id,
+        tier="T2_BARRIER",
+        name="grasp",
+        stop_on_force_n=libero_guard.l2_force_limit_n,
+    )
+    assert libero_guard.check_safety(graze_state, active_cmd=grasp_passthrough) is None
+
+    # LIBERO guard STILL trips L2 cleanly at 15.0 N (> 14.0 N)!
+    evt_15 = libero_guard.check_safety(heavy_state, active_cmd=default_move)
+    assert evt_15 is not None and evt_15.level == "L2_COMPLIANT_ABORT"
+    assert libero_guard.epoch_id == 2
+
+    # Explicitly tightened compliant_insert (5.0 N) or move_to (6.0 N) STILL trips at 8.5 N!
+    libero_guard_tight = EpochFlushGuard.for_libero(hal=MockRobotHAL())
+    tight_insert = ActionCommand(
+        cmd_id="cmd_insert_5n",
+        epoch_id=libero_guard_tight.epoch_id,
+        tier="T2_BARRIER",
+        name="compliant_insert",
+        stop_on_force_n=5.0,
+    )
+    evt_tight = libero_guard_tight.check_safety(graze_state, active_cmd=tight_insert)
+    assert evt_tight is not None and evt_tight.level == "L2_COMPLIANT_ABORT"
+
+
+def test_vllm_client_metrics_prefix_cache_fallback_when_usage_details_null() -> None:
+    """Regression (#55 P2): fallback to GET /metrics prefix cache delta when prompt_tokens_details is null."""
+
+    async def _run() -> None:
+        state: dict[str, Any] = {
+            "hits": 0.0,
+            "queries": 0.0,
+            "prompt_tokens": 1500,
+            "prompt_tokens_details": None,
+            "metrics_status": 200,
+            "metrics_calls": 0,
+        }
+
+        async def handle_completions(request: web.Request) -> web.StreamResponse:
+            await request.json()
+            resp = web.StreamResponse(
+                status=200,
+                headers={"Content-Type": "text/event-stream; charset=utf-8"},
+            )
+            await resp.prepare(request)
+            events = [
+                {
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": '{"name":"keep_going","args":{}}'},
+                            "finish_reason": "stop",
+                        }
+                    ]
+                },
+                {
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": state["prompt_tokens"],
+                        "completion_tokens": 12,
+                        "prompt_tokens_details": state["prompt_tokens_details"],
+                    },
+                },
+            ]
+            for ev in events:
+                await resp.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+            await resp.write(b"data: [DONE]\n\n")
+            await resp.write_eof()
+            return resp
+
+        async def handle_metrics(request: web.Request) -> web.Response:
+            del request
+            state["metrics_calls"] += 1
+            if state["metrics_status"] != 200:
+                return web.Response(status=state["metrics_status"], text="not found")
+            body = (
+                "# HELP vllm:prefix_cache_queries_total Queried prompt tokens.\n"
+                "# TYPE vllm:prefix_cache_queries_total counter\n"
+                f'vllm:prefix_cache_queries_total{{engine="0",model_name="fast-rua-qwen27b"}} {state["queries"]:.1f}\n'
+                "# HELP vllm:prefix_cache_hits_total Hit prompt tokens.\n"
+                "# TYPE vllm:prefix_cache_hits_total counter\n"
+                f'vllm:prefix_cache_hits_total{{engine="0",model_name="fast-rua-qwen27b"}} {state["hits"]:.1f}\n'
+            )
+            return web.Response(status=200, text=body, content_type="text/plain")
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", handle_completions)
+        app.router.add_get("/metrics", handle_metrics)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+        msgs = [
+            {"role": "system", "content": "Static system prompt"},
+            {"role": "user", "content": "Inspect workspace"},
+        ]
+
+        client = PreemptableVLLMClient(
+            base_url=f"http://127.0.0.1:{port}/v1",
+            model="fast-rua-qwen27b",
+            scrape_metrics_prefix_cache=True,
+        )
+        warm_client = PreemptableVLLMClient(
+            base_url=f"http://127.0.0.1:{port}/v1",
+            model="fast-rua-qwen27b",
+            scrape_metrics_prefix_cache=True,
+        )
+        disabled_client = PreemptableVLLMClient(
+            base_url=f"http://127.0.0.1:{port}/v1",
+            model="fast-rua-qwen27b",
+            scrape_metrics_prefix_cache=False,
+        )
+        try:
+            # 1. Cold Turn 1 (`prompt_tokens_details: null`): 0 hits / 1500 queries -> cached_tokens == 0.
+            state["prompt_tokens"] = 1500
+            state["queries"] = 1500.0
+            state["hits"] = 0.0
+            r1 = await client.generate_raw(msgs, epoch_id=1, request_id="m_t1")
+            assert r1.prompt_tokens == 1500
+            assert r1.cached_tokens == 0
+
+            # 2. Warm Turn 2 (`prompt_tokens_details: null`): +1440 hits / +1800 queries -> cached_tokens == 1440!
+            state["prompt_tokens"] = 1800
+            state["queries"] = 3300.0
+            state["hits"] = 1440.0
+            r2 = await client.generate_raw(msgs, epoch_id=1, request_id="m_t2")
+            assert r2.prompt_tokens == 1800
+            assert r2.cached_tokens == 1440
+
+            # 3. Warm Turn 3 via `generate()` (not just `generate_raw()`): +1900 hits / +2100 queries -> 1900!
+            state["prompt_tokens"] = 2100
+            state["queries"] = 5400.0
+            state["hits"] = 3340.0
+            r3 = await client.generate(msgs, epoch_id=1, request_id="m_t3")
+            assert r3.prompt_tokens == 2100
+            assert r3.cached_tokens == 1900
+
+            # 4. Warm server with pre-existing counters before client attaches (61,936 / 76,500):
+            #    Turn 1 establishes baseline without fabricating prior hits; Turn 2 gets exact delta!
+            state["prompt_tokens"] = 2000
+            state["queries"] = 78500.0
+            state["hits"] = 61936.0
+            w1 = await warm_client.generate_raw(msgs, epoch_id=1, request_id="w_t1")
+            assert w1.cached_tokens == 0
+
+            state["prompt_tokens"] = 2200
+            state["queries"] = 80700.0
+            state["hits"] = 63936.0
+            w2 = await warm_client.generate_raw(msgs, epoch_id=1, request_id="w_t2")
+            assert w2.cached_tokens == 2000
+
+            # 5. When usage already reports prompt_tokens_details.cached_tokens, /metrics is NOT scraped.
+            calls_before = state["metrics_calls"]
+            state["prompt_tokens"] = 1800
+            state["prompt_tokens_details"] = {"cached_tokens": 1234}
+            r_explicit = await client.generate_raw(msgs, epoch_id=1, request_id="m_explicit")
+            assert r_explicit.cached_tokens == 1234
+            assert state["metrics_calls"] == calls_before
+
+            # 6. Completely silent on 404 from /metrics, and skipped when scrape_metrics_prefix_cache=False.
+            state["prompt_tokens_details"] = None
+            state["metrics_status"] = 404
+            r_404 = await client.generate_raw(msgs, epoch_id=1, request_id="m_404")
+            assert not r_404.aborted
+            assert r_404.cached_tokens == 0
+
+            calls_before_disabled = state["metrics_calls"]
+            state["metrics_status"] = 200
+            r_disabled = await disabled_client.generate_raw(msgs, epoch_id=1, request_id="m_dis")
+            assert r_disabled.cached_tokens == 0
+            assert state["metrics_calls"] == calls_before_disabled
+        finally:
+            await client.aclose()
+            await warm_client.aclose()
+            await disabled_client.aclose()
+            await runner.cleanup()
 
     asyncio.run(_run())
 

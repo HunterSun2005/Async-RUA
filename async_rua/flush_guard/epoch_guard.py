@@ -154,17 +154,25 @@ class EpochFlushGuard:
         cls,
         hal: Optional[RobotHAL] = None,
         recorder: Optional[EventRecorder] = None,
+        *,
+        default_l2_force_limit_n: float = 14.0,
         **kwargs: Any,
     ) -> "EpochFlushGuard":
-        """Create an `EpochFlushGuard` preconfigured with canonical LIBERO workspace bounds.
+        """Create an `EpochFlushGuard` preconfigured with canonical LIBERO workspace bounds & L2 force limit.
 
         Uses `LIBERO_WORKSPACE_BOUNDS` (`x=(0.05, 0.90)`, `y=(-0.55, 0.55)`, `z=(-0.05, 0.80)`),
-        matching `rua_harness/benches/libero/control.py` (`FLOOR_Z = -0.05`).
+        matching `rua_harness/benches/libero/control.py` (`FLOOR_Z = -0.05`), and a 14.0 N default
+        L2 force limit so gentle OSC bowl/object grazing does not trip L2 prematurely.
         """
         from async_rua.sim_wallclock.libero_adapter import LIBERO_WORKSPACE_BOUNDS
 
         kwargs.setdefault("workspace_bounds", LIBERO_WORKSPACE_BOUNDS)
-        return cls(hal=hal, recorder=recorder, **kwargs)
+        return cls(
+            hal=hal,
+            recorder=recorder,
+            default_l2_force_limit_n=default_l2_force_limit_n,
+            **kwargs,
+        )
 
     # ------------------------------------------------------------------
     # Properties & attachment helpers
@@ -187,6 +195,12 @@ class EpochFlushGuard:
         """Configured 3D workspace safety box ``((x_min, x_max), (y_min, y_max), (z_min, z_max))``."""
         with self._lock:
             return self._workspace_bounds
+
+    @property
+    def l2_force_limit_n(self) -> float:
+        """Configured default L2 compliant-abort contact force limit (Newtons)."""
+        with self._lock:
+            return self._default_l2_force_limit_n
 
     @property
     def flush_count(self) -> int:
@@ -835,11 +849,18 @@ class EpochFlushGuard:
                 aborted_cmd_ids=aborted_ids,
             )
 
-        l2_limit = (
-            float(active_cmd.stop_on_force_n)
-            if (active_cmd is not None and active_cmd.stop_on_force_n > 0)
-            else default_l2_limit
-        )
+        if active_cmd is not None and active_cmd.stop_on_force_n > 0:
+            cmd_limit = float(active_cmd.stop_on_force_n)
+            if (
+                default_l2_limit > 8.0
+                and active_cmd.name != "compliant_insert"
+                and math.isclose(cmd_limit, 8.0, abs_tol=1e-6)
+            ):
+                l2_limit = max(cmd_limit, default_l2_limit)
+            else:
+                l2_limit = cmd_limit
+        else:
+            l2_limit = default_l2_limit
         if force_n > l2_limit:
             # Suppress L2 re-trigger while the robot is already executing compliant_retract
             # (L3 critical force / workspace checks above still escalate immediately).

@@ -690,6 +690,7 @@ class LiberoRuaHarnessAdapter:
         self._last_blend_handoff_gap_ms: Optional[float] = None
         self._retract_traj: Optional[_SmoothPoseTrajectory] = None
         self._retract_start_sim_s: float = 0.0
+        self._retract_settle_steps: int = 0
         self._preempt_clear_integral: bool = False
         self._soft_hold_brake_steps: int = 0
 
@@ -735,10 +736,10 @@ class LiberoRuaHarnessAdapter:
         task_id: Optional[int] = None,
         *,
         seed: int = 0,
-        image_size: int = 512,
+        image_size: Optional[int] = None,
         size: Optional[int] = None,
         embodiment: Optional[str] = None,
-        profile: Optional[str] = None,
+        profile: Optional[str] = "libero",
         camera_config: Optional[str] = None,
         camera_view: Optional[str] = None,
         camera_seed: Optional[int] = None,
@@ -751,11 +752,14 @@ class LiberoRuaHarnessAdapter:
         """Lazily import ``rua_harness.benches.libero`` and attach to a real LIBERO task.
 
         Accepts either ``from_libero_task("libero_spatial", 0, ...)`` or
-        ``from_libero_task("libero_spatial_t0", ...)``. Defaults to official
-        training resolution ``image_size=512`` (matching ``protocol.IMAGE_SIZE``)
-        and ``clock_mode="eval_pause_idle"`` so LIBERO ``OFFICIAL_STEPS`` are not
-        burned during LLM thinking. Raises a clear ``ImportError`` if
-        ``rua_harness``, ``liberopro``, or ``robosuite`` is not installed.
+        ``from_libero_task("libero_spatial_t0", ...)``. Defaults to ``profile="libero"``
+        (resolved via ``rua_harness.benches.libero.profiles.resolve_profile`` to native
+        512x512 LIBERO cameras: ``size=512, camera_config="native", camera_view="native"``),
+        while honoring explicit caller overrides for ``size``/``image_size``,
+        ``embodiment``, ``camera_config``, ``camera_view``, and ``camera_seed``, and
+        ``clock_mode="eval_pause_idle"`` so LIBERO ``OFFICIAL_STEPS`` are not burned
+        during LLM thinking. Raises a clear ``ImportError`` if ``rua_harness``,
+        ``liberopro``, or ``robosuite`` is not installed.
         """
         try:
             from rua_harness.benches.libero import protocol as libero_protocol  # type: ignore[import-not-found]
@@ -768,6 +772,11 @@ class LiberoRuaHarnessAdapter:
                 f"Robot into LiberoRuaHarnessAdapter(...)). Original error: {exc}"
             ) from exc
 
+        try:
+            from rua_harness.benches.libero import profiles as libero_profiles  # type: ignore[import-not-found]
+        except ImportError:
+            libero_profiles = None
+
         task_str = (
             libero_protocol.task_name(suite_name, int(task_id))
             if task_id is not None
@@ -775,17 +784,76 @@ class LiberoRuaHarnessAdapter:
         )
         # Validate task format early before allocating simulator resources.
         libero_protocol.parse_task(task_str)
-        resolved_size = int(size) if size is not None else int(image_size)
+
+        explicit_size = (
+            int(size)
+            if size is not None
+            else (int(image_size) if image_size is not None else None)
+        )
+        base_size = explicit_size if explicit_size is not None else 512
+
+        if libero_profiles is not None and hasattr(libero_profiles, "resolve_profile"):
+            options = dict(
+                libero_profiles.resolve_profile(
+                    profile,
+                    task_str,
+                    int(seed),
+                    size=base_size,
+                    embodiment=embodiment,
+                    camera_config=camera_config,
+                    camera_view=camera_view,
+                    camera_seed=camera_seed,
+                )
+            )
+        elif profile == "libero":
+            options = {
+                "profile": "libero",
+                "size": 512,
+                "embodiment": "panda",
+                "camera_config": "native",
+                "camera_view": "native",
+                "camera_seed": 0,
+            }
+        elif profile in (None, "libero_robotiq"):
+            options = {
+                "profile": profile,
+                "size": base_size,
+                "embodiment": embodiment,
+                "camera_config": camera_config,
+                "camera_view": camera_view,
+                "camera_seed": camera_seed,
+            }
+        else:
+            raise ValueError(f"Unknown LIBERO environment: {profile}")
+
+        # Honor explicit caller overrides even when profile="libero" supplies defaults.
+        if explicit_size is not None:
+            options["size"] = explicit_size
+        if embodiment is not None:
+            options["embodiment"] = embodiment
+        if camera_config is not None:
+            options["camera_config"] = camera_config
+            # Calibrated camera configs cannot use camera_view="native" (select_view rejects it).
+            if (
+                camera_config != "native"
+                and camera_view is None
+                and options.get("camera_view") == "native"
+            ):
+                options["camera_view"] = None
+        if camera_view is not None:
+            options["camera_view"] = camera_view
+        if camera_seed is not None:
+            options["camera_seed"] = int(camera_seed)
 
         try:
             sim = LiberoSim(
                 task=task_str,
-                size=resolved_size,
-                embodiment=embodiment,
-                profile=profile,
-                camera_config=camera_config,
-                camera_view=camera_view,
-                camera_seed=camera_seed,
+                size=int(options["size"]),
+                embodiment=options.get("embodiment"),
+                profile=options.get("profile"),
+                camera_config=options.get("camera_config"),
+                camera_view=options.get("camera_view"),
+                camera_seed=options.get("camera_seed"),
             )
             sim.reset(int(seed))
             robot = Robot(sim)
@@ -939,6 +1007,7 @@ class LiberoRuaHarnessAdapter:
             if self._active_exec is not None:
                 self._finish_active_cmd_locked("aborted", "HAL stopped", launch_queued=False)
             self._retract_traj = None
+            self._retract_settle_steps = 0
             self._soft_hold_brake_steps = 0
 
     def close(self) -> None:
@@ -989,6 +1058,7 @@ class LiberoRuaHarnessAdapter:
                 self._finish_active_cmd_locked("aborted", "environment reset", launch_queued=False)
             self._last_blend_handoff_gap_ms = None
             self._retract_traj = None
+            self._retract_settle_steps = 0
             self._preempt_clear_integral = False
             self._soft_hold_brake_steps = 0
             self._motion_mode = "idle"
@@ -1070,6 +1140,7 @@ class LiberoRuaHarnessAdapter:
             self._thread_error = exc
             self._running = False
             self._retract_traj = None
+            self._retract_settle_steps = 0
             self._soft_hold_brake_steps = 0
             self._eef_vel = [0.0] * 6
             self._eef_speed_mps = 0.0
@@ -1277,11 +1348,17 @@ class LiberoRuaHarnessAdapter:
                 and self._active_exec is None
                 and self._retract_traj is None
                 and not (self._motion_mode == "soft_hold" and self._soft_hold_brake_steps > 0)
+                and not (
+                    self._motion_mode == "compliant_retract"
+                    and self._retract_settle_steps > 0
+                )
             )
         if pause_idle:
             self._sync_proprio_from_sim_thread(reset_prev=False)
             with self._lock:
-                if self._motion_mode in ("idle", "soft_hold", "estop"):
+                if self._motion_mode in ("idle", "soft_hold", "estop") or (
+                    self._motion_mode == "compliant_retract" and self._retract_traj is None
+                ):
                     self._eef_vel = [0.0] * 6
                     self._eef_speed_mps = 0.0
                 self._latest_state = self._build_robot_state_locked(now_ns())
@@ -1291,6 +1368,7 @@ class LiberoRuaHarnessAdapter:
         estop_zero = False
         grip_opening: Optional[float] = None
         retract_finished = False
+        retract_settling = False
         retract_traj_ref: Optional[_SmoothPoseTrajectory] = None
         planned_active: Optional[_ActiveExecution] = None
 
@@ -1314,6 +1392,11 @@ class LiberoRuaHarnessAdapter:
                 self._hold_pose_4x4 = target_pose.copy()
                 if elapsed_cur >= retract_traj_ref.duration_s - 1e-9:
                     retract_finished = True
+            elif mode == "compliant_retract" and self._retract_settle_steps > 0:
+                retract_settling = True
+                self._retract_settle_steps -= 1
+                h = self._hold_pose_4x4.copy()
+                prev_pose, target_pose, next_pose = h, h, h
             else:
                 if mode == "soft_hold" and self._soft_hold_brake_steps > 0:
                     self._soft_hold_brake_steps -= 1
@@ -1345,6 +1428,7 @@ class LiberoRuaHarnessAdapter:
                 self._eef_speed_mps = 0.0
                 self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
 
+            retract_settled_now = False
             if (
                 retract_finished
                 and retract_traj_ref is not None
@@ -1354,10 +1438,32 @@ class LiberoRuaHarnessAdapter:
                 self._retract_traj = None
                 self._injected_wrench_6d[:] = 0.0
                 self._injected_wrench_until_ns = 0
+                if self._eef_speed_mps <= 0.025:
+                    self._retract_settle_steps = 0
+                    self._motion_mode = "idle"
+                    retract_settled_now = True
+                else:
+                    self._retract_settle_steps = 2
+            elif (
+                retract_settling
+                and self._motion_mode == "compliant_retract"
+                and self._retract_traj is None
+            ):
+                if self._eef_speed_mps <= 0.025 or self._retract_settle_steps <= 0:
+                    self._retract_settle_steps = 0
+                    self._motion_mode = "idle"
+                    if self._clock_mode == "eval_pause_idle" and self._eef_speed_mps > 0.025:
+                        self._eef_vel = [0.0] * 6
+                        self._eef_speed_mps = 0.0
+                    retract_settled_now = True
 
             # Finalize or advance active command state AFTER post-step proprio + wrench + goal are fresh.
             self._post_step_update_active_locked(planned_active)
-            just_finished = (planned_active is not None and self._active_exec is None) or retract_finished
+            just_finished = (
+                (planned_active is not None and self._active_exec is None)
+                or retract_finished
+                or retract_settled_now
+            )
             self._latest_state = self._build_robot_state_locked(now_ns())
         return True, just_finished
 
@@ -2273,7 +2379,9 @@ class LiberoRuaHarnessAdapter:
             # 3. Tier 2 Execution Barrier Check (0.03 m/s speed gate, active retract, & non-overlapping barriers)
             #    MUST run BEFORE clearing soft_hold/compliant_retract so a rejected T2 never cancels an active retract!
             if canonical_tier == "T2_BARRIER":
-                if self._motion_mode == "compliant_retract" and self._retract_traj is not None:
+                if self._motion_mode == "compliant_retract" and (
+                    self._retract_traj is not None or self._retract_settle_steps > 0
+                ):
                     res = CommandResult(
                         cmd_id=cmd.cmd_id,
                         epoch_id=cmd.epoch_id,
@@ -2318,6 +2426,7 @@ class LiberoRuaHarnessAdapter:
             # Clear non-estop hold/retract modes only after all gate checks pass for an accepted actuating motion.
             if self._motion_mode in ("soft_hold", "compliant_retract"):
                 self._retract_traj = None
+                self._retract_settle_steps = 0
                 self._soft_hold_brake_steps = 0
                 self._motion_mode = "idle"
 
@@ -2834,6 +2943,7 @@ class LiberoRuaHarnessAdapter:
                     "aborted", f"L1 soft_hold: {reason}", launch_queued=False
                 )
             self._retract_traj = None
+            self._retract_settle_steps = 0
             self._soft_hold_brake_steps = 2 if was_moving else 0
             cur_pos = self._tcp_pose_4x4[:3, 3].copy()
             cur_vel = np.asarray(self._eef_vel[:3], dtype=np.float64)
@@ -2881,6 +2991,7 @@ class LiberoRuaHarnessAdapter:
                 standard_trapezoid=True,
             )
             self._retract_start_sim_s = self._sim_time_s
+            self._retract_settle_steps = 0
             self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
             self._soft_hold_brake_steps = 0
             self._preempt_clear_integral = True
@@ -2899,6 +3010,7 @@ class LiberoRuaHarnessAdapter:
                     "aborted", f"L3 hard_estop: {reason}", launch_queued=False
                 )
             self._retract_traj = None
+            self._retract_settle_steps = 0
             self._soft_hold_brake_steps = 0
             self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
             self._eef_vel = [0.0] * 6
