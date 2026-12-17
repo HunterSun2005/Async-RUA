@@ -39,14 +39,19 @@ from .geometry_3d import (
     FusedObservation3D,
     ViewDetection3D,
     back_project_mask,
+    build_held_object_mask,
     estimate_surrounding_ring_z,
     fuse_multiview_detections,
+    labels_compatible,
 )
+from .fast_tracker import FastMaskTracker3D
 from .object_registry import ObjectRegistry
 from .segmenters import (
     DEFAULT_SAM3_TIMEOUT_S,
     DEFAULT_SAM3_URL,
+    ON_ROBOT,
     ColorDepthSegmenter,
+    Detection2D,
     MaskSegmenter,
     Sam3Segmenter,
     extract_query_labels_from_instruction,
@@ -78,6 +83,15 @@ class PerceptionConfig:
     simulated_delay_ms: float = 0.0
     drop_frame_prob: float = 0.0
     seed: Optional[int] = None
+    # v1.5 Slow-Detect / Fast-Track hybrid: when the SAM3 backend is active, SAM3 runs as slow
+    # (asynchronous) keyframes every `keyframe_interval_s` while the pure-CPU `FastMaskTracker3D`
+    # tracks masks on every 20 Hz tick in between.
+    hybrid_tracking: bool = True
+    keyframe_interval_s: float = 0.5
+    # v1.5 held-object occlusion masking (pixels of what the gripper holds never feed other objects)
+    held_object_masking: bool = True
+    held_radius_m: float = 0.085
+    held_depth_margin_m: float = 0.09
 
 
 def _encode_jpeg(rgb: np.ndarray, quality: int = 85) -> bytes:
@@ -113,8 +127,14 @@ class PerceptionDaemon:
         simulated_delay_ms: Optional[float] = None,
         drop_frame_prob: Optional[float] = None,
         seed: Optional[int] = None,
+        hybrid_tracking: Optional[bool] = None,
+        keyframe_interval_s: Optional[float] = None,
     ) -> None:
         cfg = copy.copy(config) if config is not None else PerceptionConfig()
+        if hybrid_tracking is not None:
+            cfg.hybrid_tracking = bool(hybrid_tracking)
+        if keyframe_interval_s is not None:
+            cfg.keyframe_interval_s = max(0.0, float(keyframe_interval_s))
         if rate_hz is not None:
             cfg.rate_hz = float(rate_hz)
         if capture_rate_hz is not None:
@@ -207,6 +227,7 @@ class PerceptionDaemon:
             stale_timeout_ms=cfg.stale_timeout_ms,
             target_moved_threshold_m=cfg.target_moved_threshold_m,
             expected_labels=registry_expected_labels,
+            table_z=cfg.table_z,
         )
         self.frame_buffer = DropOldestFrameBuffer(preextract_jpeg=True)
 
@@ -251,7 +272,28 @@ class PerceptionDaemon:
             "target_moved_events": 0,
             "last_tick_ms": 0.0,
             "errors": 0,
+            "fast_track_ticks": 0,
+            "slow_keyframe_ticks": 0,
+            "mean_fast_track_ms": 0.0,
+            "last_fast_track_ms": 0.0,
+            "mean_tracker_ms": 0.0,
+            "keyframe_requests": 0,
+            "held_mask_ticks": 0,
         }
+        self._fast_track_ms_total: float = 0.0
+        self._tracker_ms_total: float = 0.0
+
+        # v1.5 Slow-Detect (SAM3 keyframes) / Fast-Track (pure-CPU tracker) hybrid state
+        self._hybrid_active: bool = bool(cfg.hybrid_tracking and cfg.segmenter_backend == "sam3")
+        self._fast_tracker: Optional[FastMaskTracker3D] = (
+            FastMaskTracker3D() if self._hybrid_active else None
+        )
+        self._keyframe_requested = threading.Event()
+        self._keyframe_executor: Optional[ThreadPoolExecutor] = None
+        self._keyframe_future: Optional[Any] = None
+        self._keyframe_generation: int = 0
+        self._last_keyframe_submit_mono: float = 0.0
+        self._last_holding: Optional[bool] = None
 
     # ------------------------------------------------------------------
     # Lifecycle (PerceptionSource protocol)
@@ -307,6 +349,39 @@ class PerceptionDaemon:
     @property
     def parallel_cameras(self) -> bool:
         return bool(self._parallel_cameras)
+
+    @property
+    def hybrid_tracking_active(self) -> bool:
+        """Whether the Slow-Detect (SAM3 keyframes) / Fast-Track (CPU tracker) hybrid is active."""
+        return bool(self._hybrid_active)
+
+    @property
+    def fast_tracker(self) -> Optional[FastMaskTracker3D]:
+        return self._fast_tracker
+
+    def request_keyframe(self) -> None:
+        """Force an immediate slow (SAM3) keyframe refresh on the next perception tick.
+
+        Use after a flush, a grasp, or a release, when tracked masks are likely invalid. The next
+        background tick runs the full segmenter synchronously, re-seeds the fast tracker, and feeds
+        the registry with fresh detections (any in-flight asynchronous keyframe is discarded).
+        No-op for non-hybrid backends (they already segment fully on every tick).
+        """
+        with self._lock:
+            self._stats["keyframe_requests"] += 1
+        if self._hybrid_active:
+            self._keyframe_requested.set()
+
+    def _invalidate_pending_keyframe(self) -> None:
+        with self._lock:
+            self._keyframe_generation += 1
+            fut = self._keyframe_future
+            self._keyframe_future = None
+        if fut is not None:
+            try:
+                fut.cancel()
+            except Exception:
+                pass
 
     def _get_camera_executor(self, num_cameras: int) -> ThreadPoolExecutor:
         needed = max(2, int(num_cameras))
@@ -364,6 +439,7 @@ class PerceptionDaemon:
             cap.join(timeout=3.0)
         if t is not None and t is not cur and t.is_alive():
             t.join(timeout=3.0)
+        self._invalidate_pending_keyframe()
         with self._lock:
             if self._capture_thread is cap:
                 self._capture_thread = None
@@ -377,6 +453,13 @@ class PerceptionDaemon:
             executor = self._camera_executor
             self._camera_executor = None
             self._camera_executor_workers = 0
+            kf_executor = self._keyframe_executor
+            self._keyframe_executor = None
+        if kf_executor is not None:
+            try:
+                kf_executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
         if executor is not None:
             try:
                 executor.shutdown(wait=False, cancel_futures=True)
@@ -442,6 +525,11 @@ class PerceptionDaemon:
             self._latest_perception_ns = 0
             self._occlude_until_ns.clear()
             self._active_blackout_cams.clear()
+            self._last_holding = None
+        self._invalidate_pending_keyframe()
+        if self._fast_tracker is not None:
+            self._fast_tracker.reset()
+        self._keyframe_requested.clear()
 
     def set_expected_labels(self, expected_labels: Optional[Sequence[str]]) -> None:
         """Update task-instruction object label hints (analogous to SAM3 text prompts)."""
@@ -498,6 +586,10 @@ class PerceptionDaemon:
             buf_drops = self.frame_buffer.dropped_frames_count
             stats["buffer_dropped_frames"] = buf_drops
             stats["dropped_frames_count"] = int(buf_drops + stats["dropped_frames"])
+            stats["hybrid_tracking"] = bool(self._hybrid_active)
+            stats["keyframe_in_flight"] = bool(
+                self._keyframe_future is not None and not self._keyframe_future.done()
+            )
             return stats
 
     # ------------------------------------------------------------------
@@ -708,6 +800,7 @@ class PerceptionDaemon:
                     staged_state if staged_state is not None else self._hal.get_state(),
                     inject_delay=True,
                     check_paused=True,
+                    allow_fast=True,
                 )
             except Exception as exc:
                 with self._lock:
@@ -784,6 +877,7 @@ class PerceptionDaemon:
         inject_delay: bool = True,
         expected_labels_override: Optional[list[str]] = None,
         check_paused: bool = False,
+        allow_fast: bool = False,
     ) -> None:
         t0 = time.monotonic()
 
@@ -871,30 +965,68 @@ class PerceptionDaemon:
             else:
                 capture_ts_ns = int(robot_state.monotonic_ns)
 
-            # Segment and back-project each visible (non-blacked-out) camera view
-            def _segment_camera_view(
-                cam_name: str, frame: RGBDFrame
+            # v1.5 Slow-Detect / Fast-Track mode selection (background loop only; on-demand
+            # measure_once() / first-snapshot ticks always run the full segmenter).
+            fast_mode = False
+            tracker = self._fast_tracker
+            if self._hybrid_active and tracker is not None:
+                holding = bool(robot_state.is_holding_object)
+                with self._lock:
+                    prev_holding = self._last_holding
+                    self._last_holding = holding
+                if allow_fast and prev_holding is not None and prev_holding != holding:
+                    # Grasp / release changes what is visible: refresh keyframe immediately
+                    self._keyframe_requested.set()
+                if allow_fast:
+                    self._harvest_keyframe()
+                    if self._keyframe_requested.is_set():
+                        self._keyframe_requested.clear()
+                        self._invalidate_pending_keyframe()
+                    elif tracker.seeded:
+                        fast_mode = True
+                        self._maybe_submit_keyframe(segmentable_frames, expected_labels, check_paused)
+            fast_t0 = time.perf_counter()
+            tracker_ms_accum = 0.0
+
+            # Held-object occlusion masks (pixels of what the gripper holds)
+            held_label = self._held_object_label(robot_state) if robot_state.is_holding_object else None
+            held_masks: dict[str, Optional[np.ndarray]] = {}
+            if self.config.held_object_masking and robot_state.is_holding_object:
+                for cam_name, frame in segmentable_frames.items():
+                    try:
+                        held_masks[cam_name] = build_held_object_mask(
+                            frame,
+                            robot_state,
+                            held_radius_m=self.config.held_radius_m,
+                            depth_margin_m=self.config.held_depth_margin_m,
+                        )
+                    except Exception as exc:  # pragma: no cover - defensive
+                        logger.debug("held mask failed for %s: %s", cam_name, exc)
+                        held_masks[cam_name] = None
+
+            def _lift_detections(
+                cam_name: str, frame: RGBDFrame, dets_2d: Sequence[Detection2D]
             ) -> list[ViewDetection3D]:
-                if self._stop_event.is_set() or (check_paused and self._paused.is_set()):
-                    return []
                 rm = frame.robot_mask
-                dets_2d = self._segmenter.segment(
-                    frame,
-                    expected_labels=expected_labels,
-                    robot_mask=rm,
-                )
-                if self._stop_event.is_set() or (check_paused and self._paused.is_set()):
-                    return []
+                held = held_masks.get(cam_name)
+                held_sel = held
+                if held is not None and rm is not None:
+                    held_sel = held & ~np.asarray(rm, dtype=bool)
+                held_idx = self._select_held_detection(dets_2d, held_sel, held_label)
+                eff_mask = rm
+                if held is not None and np.any(held):
+                    eff_mask = held if rm is None else (np.asarray(rm, dtype=bool) | held)
                 cam_origin = np.asarray(frame.calibration.extrinsic_c2w, dtype=np.float64)[:3, 3]
                 cam_dets: list[ViewDetection3D] = []
-                for det in dets_2d:
-                    pts = back_project_mask(
-                        det.mask, frame.depth, frame.calibration, robot_mask=rm
-                    )
+                for i, det in enumerate(dets_2d):
+                    # The held object itself is measured with the robot mask only; everything else
+                    # (plates / tables beneath it) excludes the held object's pixels as well.
+                    excl = rm if i == held_idx else eff_mask
+                    pts = back_project_mask(det.mask, frame.depth, frame.calibration, robot_mask=excl)
                     if len(pts) == 0:
                         continue
                     ring_z = estimate_surrounding_ring_z(
-                        det.mask, frame.depth, frame.calibration, robot_mask=rm
+                        det.mask, frame.depth, frame.calibration, robot_mask=eff_mask
                     )
                     cam_dets.append(
                         ViewDetection3D(
@@ -910,8 +1042,36 @@ class PerceptionDaemon:
                     )
                 return cam_dets
 
+            # Segment and back-project each visible (non-blacked-out) camera view
+            keyframe_dets: dict[str, list[Detection2D]] = {}
+
+            def _segment_camera_view(
+                cam_name: str, frame: RGBDFrame
+            ) -> list[ViewDetection3D]:
+                if self._stop_event.is_set() or (check_paused and self._paused.is_set()):
+                    return []
+                rm = frame.robot_mask
+                dets_2d = self._segmenter.segment(
+                    frame,
+                    expected_labels=expected_labels,
+                    robot_mask=rm,
+                )
+                if self._stop_event.is_set() or (check_paused and self._paused.is_set()):
+                    return []
+                if tracker is not None:
+                    keyframe_dets[cam_name] = list(dets_2d)
+                return _lift_detections(cam_name, frame, dets_2d)
+
             view_detections: list[ViewDetection3D] = []
-            if self._parallel_cameras and len(segmentable_frames) > 1:
+            if fast_mode and tracker is not None:
+                for cam_name, frame in segmentable_frames.items():
+                    if self._stop_event.is_set() or (check_paused and self._paused.is_set()):
+                        return
+                    tt0 = time.perf_counter()
+                    dets_2d = tracker.track_frame(cam_name, frame, robot_mask=frame.robot_mask)
+                    tracker_ms_accum += (time.perf_counter() - tt0) * 1000.0
+                    view_detections.extend(_lift_detections(cam_name, frame, dets_2d))
+            elif self._parallel_cameras and len(segmentable_frames) > 1:
                 executor = self._get_camera_executor(len(segmentable_frames))
                 futures = [
                     executor.submit(_segment_camera_view, cam_name, frame)
@@ -945,6 +1105,18 @@ class PerceptionDaemon:
 
             if self._stop_event.is_set() or (check_paused and self._paused.is_set()):
                 return
+
+            # Synchronous keyframe (full segmenter pass) re-seeds the fast tracker
+            if tracker is not None and not fast_mode:
+                world_objs = self.registry.get_objects()
+                for cam_name, frame in segmentable_frames.items():
+                    if cam_name in keyframe_dets:
+                        tracker.update_from_keyframe(
+                            cam_name, frame, keyframe_dets[cam_name], world_objects=world_objs
+                        )
+                with self._lock:
+                    self._stats["slow_keyframe_ticks"] += 1
+                    self._last_keyframe_submit_mono = time.monotonic()
 
             existing_objects = self.registry.get_objects()
             fused_obs: list[FusedObservation3D] = fuse_multiview_detections(
@@ -981,6 +1153,17 @@ class PerceptionDaemon:
                 self._stats["occluded_frames"] += occluded_count
                 self._stats["target_moved_events"] += len(moved_events)
                 self._stats["last_tick_ms"] = elapsed_ms
+                if held_masks:
+                    self._stats["held_mask_ticks"] += 1
+                if fast_mode:
+                    fast_ms = (time.perf_counter() - fast_t0) * 1000.0
+                    self._stats["fast_track_ticks"] += 1
+                    self._fast_track_ms_total += fast_ms
+                    self._tracker_ms_total += tracker_ms_accum
+                    n_fast = self._stats["fast_track_ticks"]
+                    self._stats["last_fast_track_ms"] = fast_ms
+                    self._stats["mean_fast_track_ms"] = self._fast_track_ms_total / n_fast
+                    self._stats["mean_tracker_ms"] = self._tracker_ms_total / n_fast
                 callbacks_snapshot = list(self._callbacks)
 
             epoch_id = self._current_epoch_id()
@@ -1027,6 +1210,157 @@ class PerceptionDaemon:
                     cb(obj, disp_m)
                 except Exception as exc:
                     logger.warning("target_moved callback raised %s", exc)
+
+    # ------------------------------------------------------------------
+    # v1.5 Slow-Detect keyframes, held-object masking helpers
+    # ------------------------------------------------------------------
+
+    def _maybe_submit_keyframe(
+        self,
+        frames: dict[str, RGBDFrame],
+        expected_labels: Optional[list[str]],
+        check_paused: bool,
+    ) -> None:
+        """Submit an asynchronous slow SAM3 keyframe when due (never blocks the fast tick)."""
+        if not frames or self._stop_event.is_set():
+            return
+        now_mono = time.monotonic()
+        with self._lock:
+            fut = self._keyframe_future
+            if fut is not None:
+                return
+            if now_mono - self._last_keyframe_submit_mono < float(self.config.keyframe_interval_s):
+                return
+            self._last_keyframe_submit_mono = now_mono
+            gen = self._keyframe_generation
+            if self._keyframe_executor is None:
+                self._keyframe_executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="async-rua-keyframe"
+                )
+            executor = self._keyframe_executor
+            labels = list(expected_labels) if expected_labels is not None else None
+            try:
+                self._keyframe_future = executor.submit(
+                    self._keyframe_worker, gen, dict(frames), labels, check_paused
+                )
+            except RuntimeError:
+                self._keyframe_future = None
+
+    def _keyframe_worker(
+        self,
+        generation: int,
+        frames: dict[str, RGBDFrame],
+        expected_labels: Optional[list[str]],
+        check_paused: bool,
+    ) -> Optional[tuple[int, dict[str, tuple[RGBDFrame, list[Detection2D]]]]]:
+        def _halted() -> bool:
+            return self._stop_event.is_set() or (check_paused and self._paused.is_set())
+
+        def _seg(frame: RGBDFrame) -> Optional[list[Detection2D]]:
+            if _halted():
+                return None
+            return list(
+                self._segmenter.segment(
+                    frame, expected_labels=expected_labels, robot_mask=frame.robot_mask
+                )
+            )
+
+        if _halted():
+            return None
+        out: dict[str, tuple[RGBDFrame, list[Detection2D]]] = {}
+        if self._parallel_cameras and len(frames) > 1:
+            try:
+                executor = self._get_camera_executor(len(frames))
+                futs = {cam: executor.submit(_seg, fr) for cam, fr in frames.items()}
+            except RuntimeError:
+                return None
+            for cam, f in futs.items():
+                dets = f.result()
+                if dets is None:
+                    return None
+                out[cam] = (frames[cam], dets)
+        else:
+            for cam, fr in frames.items():
+                dets = _seg(fr)
+                if dets is None:
+                    return None
+                out[cam] = (fr, dets)
+        if _halted():
+            return None
+        return generation, out
+
+    def _harvest_keyframe(self) -> None:
+        """Apply a completed asynchronous keyframe to the fast tracker (called under tick lock)."""
+        tracker = self._fast_tracker
+        with self._lock:
+            fut = self._keyframe_future
+            gen = self._keyframe_generation
+            if fut is None or not fut.done():
+                return
+            self._keyframe_future = None
+        if tracker is None or fut.cancelled():
+            return
+        try:
+            result = fut.result()
+        except Exception as exc:
+            with self._lock:
+                self._stats["errors"] += 1
+            logger.warning("PerceptionDaemon keyframe error: %s", exc)
+            return
+        if result is None:
+            return
+        res_gen, per_cam = result
+        if res_gen != gen:
+            return
+        world_objs = self.registry.get_objects()
+        for cam_name, (frame, dets) in per_cam.items():
+            tracker.update_from_keyframe(cam_name, frame, dets, world_objects=world_objs)
+        with self._lock:
+            self._stats["slow_keyframe_ticks"] += 1
+
+    def _held_object_label(self, robot_state: RobotState) -> Optional[str]:
+        """Label of the tracked object nearest the grasp point while holding (within 15 cm)."""
+        if robot_state.eef_pose is None or len(robot_state.eef_pose) < 3:
+            return None
+        eef = np.asarray(robot_state.eef_pose[:3], dtype=np.float64)
+        best_label: Optional[str] = None
+        best_d = 0.15
+        for obj in self.registry.get_objects():
+            d = float(np.linalg.norm(np.asarray(obj.pos_xyz, dtype=np.float64) - eef))
+            if d < best_d:
+                best_d = d
+                best_label = obj.label
+        return best_label
+
+    @staticmethod
+    def _select_held_detection(
+        dets_2d: Sequence[Detection2D],
+        held: Optional[np.ndarray],
+        held_label: Optional[str],
+    ) -> Optional[int]:
+        """Index of the detection that IS the held object (mostly inside ``held`` & best IoU)."""
+        if held is None or not np.any(held):
+            return None
+        held_area = int(np.count_nonzero(held))
+        best_i: Optional[int] = None
+        best_iou = 0.0
+        for i, det in enumerate(dets_2d):
+            m = np.asarray(det.mask, dtype=bool)
+            if m.shape != held.shape:
+                continue
+            area = int(np.count_nonzero(m))
+            if area == 0:
+                continue
+            inter = int(np.count_nonzero(m & held))
+            if inter < ON_ROBOT * area:
+                continue
+            if held_label is not None and not labels_compatible(det.label, held_label):
+                continue
+            iou = inter / float(area + held_area - inter)
+            if iou > best_iou:
+                best_iou = iou
+                best_i = i
+        return best_i
 
     def _select_aligned_frames(self) -> dict[str, RGBDFrame]:
         """Pick the freshest multi-camera frame set aligned within `max_skew_tolerance_ms`."""

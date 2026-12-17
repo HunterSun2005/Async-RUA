@@ -7,9 +7,12 @@ Exports:
 - `ViewDetection3D`, `FusedObservation3D`, `back_project_pixels`, `back_project_mask`,
   `back_project_depth_image`, `project_world_points`, `estimate_3d_box_and_centroid`,
   `fuse_multiview_detections`
+- v1.5: `FastMaskTracker3D` (pure-CPU fast tracker), `build_held_object_mask`,
+  `disambiguate_scene_objects`, `labels_compatible`
 """
 
 from .daemon import PerceptionConfig, PerceptionDaemon, SegmenterBackend
+from .fast_tracker import FastMaskTracker3D
 from .frame_buffer import (
     DropOldestFrameBuffer,
     encode_rgb_jpeg,
@@ -32,13 +35,15 @@ from .geometry_3d import (
     back_project_mask,
     back_project_pixels,
     back_project_world_z,
+    build_held_object_mask,
     estimate_3d_box_and_centroid,
     estimate_surrounding_ring_z,
     fuse_multiview_detections,
+    labels_compatible,
     project_world_points,
     valid_depth_mask,
 )
-from .object_registry import ObjectRegistry
+from .object_registry import ObjectRegistry, disambiguate_scene_objects
 from .segmenters import (
     DEFAULT_BENCHMARK_LABELS,
     DEFAULT_SAM3_TIMEOUT_S,
@@ -61,6 +66,7 @@ __all__ = [
     "Detection2D",
     "DropOldestFrameBuffer",
     "FAR_M",
+    "FastMaskTracker3D",
     "FusedObservation3D",
     "HIGH_Q",
     "LOW_Q",
@@ -83,6 +89,8 @@ __all__ = [
     "back_project_mask",
     "back_project_pixels",
     "back_project_world_z",
+    "build_held_object_mask",
+    "disambiguate_scene_objects",
     "encode_rgb_jpeg",
     "estimate_3d_box_and_centroid",
     "estimate_surrounding_ring_z",
@@ -90,6 +98,7 @@ __all__ = [
     "fuse_multiview_detections",
     "inspect_frame_blackout",
     "is_frame_blacked_out",
+    "labels_compatible",
     "project_world_points",
     "sam3_image_id",
     "valid_depth_mask",

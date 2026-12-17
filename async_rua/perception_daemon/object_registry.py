@@ -15,6 +15,7 @@ Maintains stable `obj_id` identities across frames:
 from __future__ import annotations
 
 import math
+import re
 import threading
 from collections import Counter
 from dataclasses import dataclass
@@ -25,18 +26,22 @@ from scipy.optimize import linear_sum_assignment
 
 from async_rua.contracts.types import ObjectStatus, RobotState, SceneObject
 
-from .geometry_3d import FusedObservation3D
+from .geometry_3d import FLAT_DZ_M, FusedObservation3D, labels_compatible
 
 _INFEASIBLE_COST: float = 1e6
 
 
 def _labels_compatible(label_a: str, label_b: str) -> bool:
-    if label_a == label_b:
-        return True
-    green_elevated = {"green_cube", "green_cylinder"}
-    if label_a in green_elevated and label_b in green_elevated:
-        return True
-    return False
+    return labels_compatible(label_a, label_b)
+
+
+def _is_flat_obs(
+    pos_xyz: Sequence[float],
+    bbox_xyz: Sequence[float],
+    table_z: float = 0.0,
+) -> bool:
+    """Generic flat-surface-patch test (thin bbox, or centre hugging the support plane)."""
+    return float(bbox_xyz[2]) <= FLAT_DZ_M or (float(pos_xyz[2]) - table_z) <= 0.5 * FLAT_DZ_M
 
 
 def _color_distance(
@@ -105,7 +110,9 @@ class ObjectRegistry:
         fast_confirm_dist_m: float = 0.045,
         held_distance_m: float = 0.10,
         expected_labels: Optional[Sequence[str]] = None,
+        table_z: float = 0.0,
     ) -> None:
+        self.table_z = float(table_z)
         self.max_match_dist_m = float(max_match_dist_m)
         self.occluded_match_dist_m = float(occluded_match_dist_m)
         self.unique_reassoc_dist_m = float(unique_reassoc_dist_m)
@@ -142,6 +149,9 @@ class ObjectRegistry:
             self._tracks.clear()
             self._label_counters.clear()
             self._last_update_ns = 0
+
+    def _is_flat(self, pos_xyz: Sequence[float], bbox_xyz: Sequence[float]) -> bool:
+        return _is_flat_obs(pos_xyz, bbox_xyz, self.table_z)
 
     def _allocate_id(self, label: str) -> str:
         count = self._label_counters.get(label, 0) + 1
@@ -261,12 +271,11 @@ class ObjectRegistry:
                             obs = obs_list[j]
                             if obs.label != lbl:
                                 continue
-                            # Do not let a low-conf shadow zone sliver hijack a real occluded zone
-                            if obs.label.endswith(("_zone", "_pad")) and obs.conf < 0.85:
+                            # Do not let a low-conf flat shadow sliver hijack a real occluded flat patch
+                            if self._is_flat(obs.pos_xyz, obs.bbox_xyz) and obs.conf < 0.85:
                                 ox, oy = float(obs.pos_xyz[0]), float(obs.pos_xyz[1])
                                 near_elev = any(
-                                    (not other.label.endswith(("_zone", "_pad")))
-                                    and other.label != "yellow_tray"
+                                    (not self._is_flat(other.pos, other.bbox_xyz))
                                     and math.hypot(ox - float(other.pos[0]), oy - float(other.pos[1])) <= 0.035
                                     for other in track_list
                                 )
@@ -333,17 +342,25 @@ class ObjectRegistry:
                     #    is unmatched (occluded) in this frame.
                     if unmatched_by_label.get(obs.label):
                         continue
-                    # 2. Never spawn a phantom duplicate flat zone/pad track when one already exists.
-                    if obs.label.endswith(("_zone", "_pad")) and existing_same:
+                    # 2. Never spawn a phantom duplicate flat patch track overlapping an existing
+                    #    same-label flat patch's footprint.
+                    if self._is_flat(obs.pos_xyz, obs.bbox_xyz) and any(
+                        self._is_flat(tr.pos, tr.bbox_xyz)
+                        and math.hypot(
+                            float(obs.pos_xyz[0]) - float(tr.pos[0]),
+                            float(obs.pos_xyz[1]) - float(tr.pos[1]),
+                        )
+                        <= 0.5 * max(tr.bbox_xyz[0], tr.bbox_xyz[1], obs.bbox_xyz[0], obs.bbox_xyz[1]) + 0.05
+                        for tr in existing_same
+                    ):
                         continue
 
-                # Extra guard: drop low-confidence flat zone shadow fragments sitting directly
-                # beneath an elevated cube/cylinder of a different label.
-                if obs.label.endswith(("_zone", "_pad")) and obs.conf < 0.85:
+                # Extra guard: drop low-confidence flat shadow fragments sitting directly
+                # beneath an elevated (non-flat) object of a different label.
+                if self._is_flat(obs.pos_xyz, obs.bbox_xyz) and obs.conf < 0.85:
                     ox, oy = float(obs.pos_xyz[0]), float(obs.pos_xyz[1])
                     near_elev = any(
-                        (not tr.label.endswith(("_zone", "_pad")))
-                        and tr.label != "yellow_tray"
+                        (not self._is_flat(tr.pos, tr.bbox_xyz))
                         and math.hypot(ox - float(tr.pos[0]), oy - float(tr.pos[1])) <= 0.035
                         for tr in self._tracks.values()
                     )
@@ -477,3 +494,250 @@ class ObjectRegistry:
     def __len__(self) -> int:
         with self._lock:
             return len(self._tracks)
+
+
+# ---------------------------------------------------------------------------
+# Spatial-relation instance disambiguation (arm world frame)
+# ---------------------------------------------------------------------------
+#
+# LIBERO / benchmark world directions (see harness/prompts/libero_concise/system.md):
+#   "left" = -y (min y), "right" = +y (max y), "front" = +x (max x), "back" = -x (min x).
+
+_REL_FAR_PENALTY: float = 10.0
+
+_LEADING_VERB_RE = re.compile(
+    r"^(?:please\s+)?(?:(?:pick\s+up|pick|grab|take|put|place|move|push|pull|lift|get|find|locate|"
+    r"measure|carry|bring|fetch|grasp|select|choose|use)\s+)?(?:up\s+)?(?:(?:the|a|an|that|this)\s+)?"
+)
+_CLAUSE_CUT_RE = re.compile(
+    r"\s*(?:[,;]|\bthen\b|\band\s+(?=(?:then\s+)?(?:pick|place|put|move|push|pull|lift|stack|set|drop|"
+    r"open|close|turn|carry|bring|grab|take|insert|pour)\b))"
+)
+_RELATION_RE = re.compile(
+    r"\b(between|next\s+to|close\s+to|closest\s+to|nearest\s+to|adjacent\s+to|beside|near|"
+    r"on\s+top\s+of|onto|on|atop|in\s+front\s+of|behind|inside|in|from|at)\b"
+)
+_DETERMINERS: frozenset[str] = frozenset({"the", "a", "an", "that", "this", "of", "side", "part", "one"})
+_POSITIONAL_WORDS: dict[str, str] = {
+    "left": "left",
+    "leftmost": "left",
+    "right": "right",
+    "rightmost": "right",
+    "front": "front",
+    "frontmost": "front",
+    "back": "back",
+    "rear": "back",
+    "farthest": "back",
+    "backmost": "back",
+    "center": "center",
+    "centre": "center",
+    "central": "center",
+    "middle": "center",
+}
+_SCENE_WORDS: frozenset[str] = frozenset({"table", "workspace", "scene", "counter", "tabletop", "desk"})
+
+
+def _normalize_text(text: str) -> str:
+    t = str(text).lower().replace("_", " ").replace("-", " ")
+    t = re.sub(r"[^a-z0-9,;\s]", " ", t)
+    return " ".join(t.split())
+
+
+def _xy(obj: SceneObject) -> np.ndarray:
+    return np.asarray(obj.pos_xyz[:2], dtype=np.float64)
+
+
+def _label_match_score(label: str, phrase: str) -> int:
+    """How well ``label`` names the noun phrase ``phrase`` (0 = not at all)."""
+    lab = _normalize_text(label)
+    if not lab:
+        return 0
+    if re.search(r"\b" + re.escape(lab) + r"\b", phrase):
+        return 1000 + len(lab)
+    lt = lab.split()
+    pt = set(phrase.split())
+    if all(tok in pt for tok in lt):
+        return 500 + len(lab)
+    if lt[-1] in pt or (lt[-1].endswith("s") and lt[-1][:-1] in pt) or (lt[-1] + "s") in pt:
+        return 100 + len(lt[-1])
+    return 0
+
+
+def _best_label_matches(objects: Sequence[SceneObject], phrase: str) -> list[SceneObject]:
+    scored = [(o, _label_match_score(o.label, phrase)) for o in objects]
+    best = max((s for _, s in scored), default=0)
+    if best <= 0:
+        return []
+    return [o for o, s in scored if s == best]
+
+
+def _positional_cues(phrase: str) -> list[str]:
+    cues: list[str] = []
+    for tok in phrase.split():
+        cue = _POSITIONAL_WORDS.get(tok)
+        if cue is not None and cue not in cues:
+            cues.append(cue)
+    return cues
+
+
+def _only_positional(phrase: str) -> bool:
+    toks = [t for t in phrase.split() if t not in _DETERMINERS and t not in _SCENE_WORDS]
+    return bool(toks) and all(t in _POSITIONAL_WORDS for t in toks)
+
+
+def _positional_score(obj: SceneObject, cue: str, center_xy: np.ndarray) -> float:
+    x, y = float(obj.pos_xyz[0]), float(obj.pos_xyz[1])
+    if cue == "left":
+        return y
+    if cue == "right":
+        return -y
+    if cue == "front":
+        return -x
+    if cue == "back":
+        return x
+    return float(np.linalg.norm(_xy(obj) - center_xy))
+
+
+def _resolve_reference(
+    phrase: str,
+    universe: Sequence[SceneObject],
+    exclude_ids: set[str],
+) -> list[SceneObject]:
+    """Resolve a reference noun phrase (optionally with its own positional cue) to instances."""
+    phrase = _normalize_text(phrase)
+    pool = [o for o in universe if o.obj_id not in exclude_ids]
+    matches = _best_label_matches(pool, phrase)
+    if not matches:
+        matches = _best_label_matches(universe, phrase)
+    if not matches:
+        return []
+    if len(matches) > 1 and _positional_cues(phrase):
+        ranked = disambiguate_scene_objects(matches, phrase, all_objects=universe)
+        return ranked[:1]
+    return matches
+
+
+def _nearest_xy(obj: SceneObject, refs: Sequence[SceneObject]) -> tuple[float, Optional[SceneObject]]:
+    best_d, best_r = float("inf"), None
+    for r in refs:
+        if r.obj_id == obj.obj_id:
+            continue
+        d = float(np.linalg.norm(_xy(obj) - _xy(r)))
+        if d < best_d:
+            best_d, best_r = d, r
+    return best_d, best_r
+
+
+def disambiguate_scene_objects(
+    objects: Sequence[SceneObject],
+    query: str,
+    *,
+    all_objects: Optional[Sequence[SceneObject]] = None,
+) -> list[SceneObject]:
+    """Rank the instances in ``objects`` that best match a natural-language ``query``.
+
+    Resolves positional / relational cues in the arm world frame: ``left`` = min ``y``,
+    ``right`` = max ``y``, ``front`` = max ``x``, ``back`` = min ``x``, ``center`` / ``middle`` =
+    closest to the workspace median XY, ``between A and B`` = closest to the midpoint of ``A`` and
+    ``B``, ``next to A`` / ``near A`` / ``beside A`` = closest to ``A``, ``on A`` = directly above
+    ``A`` in XY with ``z > A.z``, ``in A`` = inside ``A``'s XY footprint, ``in front of A`` /
+    ``behind A`` = ``+x`` / ``-x`` of ``A``.  Reference phrases may carry their own positional cue
+    (``"next to the left plate"``).  ``all_objects`` (default ``objects``) supplies the reference
+    objects and the workspace median.
+
+    Only instances whose label names the query's head noun phrase are returned (all of
+    ``objects`` when none do), ranked best first; ties break deterministically by ``obj_id``.
+    """
+    objs = list(objects)
+    if not objs:
+        return []
+    universe = list(all_objects) if all_objects is not None else objs
+    if not universe:
+        universe = objs
+
+    q = _normalize_text(query)
+    q = _LEADING_VERB_RE.sub("", q, count=1)
+    cut = _CLAUSE_CUT_RE.search(q)
+    if cut is not None and cut.start() > 0:
+        q = q[: cut.start()]
+    q = q.strip()
+
+    rel_m = _RELATION_RE.search(q)
+    # Skip a leading positional "near"/"in"/"at" that is part of the head ("near black bowl" is rare);
+    # a relation needs a non-empty head before it.
+    while rel_m is not None and not q[: rel_m.start()].strip():
+        rel_m = _RELATION_RE.search(q, rel_m.end())
+    head = q[: rel_m.start()].strip() if rel_m is not None else q
+    relation = " ".join(rel_m.group(1).split()) if rel_m is not None else ""
+    rest = q[rel_m.end():].strip() if rel_m is not None else ""
+
+    candidates = _best_label_matches(objs, head) or objs
+    cand_ids = {o.obj_id for o in candidates}
+
+    all_xy = np.asarray([_xy(o) for o in universe], dtype=np.float64)
+    center_xy = np.median(all_xy, axis=0) if len(all_xy) else np.zeros(2)
+
+    scores: dict[str, float] = {o.obj_id: 0.0 for o in candidates}
+
+    # 1. Positional adjectives of the head phrase ("left black bowl")
+    for cue in _positional_cues(head):
+        for o in candidates:
+            scores[o.obj_id] += _positional_score(o, cue, center_xy)
+
+    # 2. Relational phrase
+    if relation:
+        positional_rest = _only_positional(rest) or (
+            relation in ("on", "at", "from", "in") and _positional_cues(rest) and not _best_label_matches(
+                [o for o in universe if o.obj_id not in cand_ids], _normalize_text(rest)
+            )
+        )
+        if positional_rest:
+            for cue in _positional_cues(rest):
+                for o in candidates:
+                    scores[o.obj_id] += _positional_score(o, cue, center_xy)
+        elif relation == "between":
+            parts = re.split(r"\band\b", rest, maxsplit=1)
+            refs_a = _resolve_reference(parts[0], universe, cand_ids) if parts else []
+            refs_b = _resolve_reference(parts[1], universe, cand_ids) if len(parts) > 1 else []
+            for o in candidates:
+                da, ra = _nearest_xy(o, refs_a)
+                db, rb = _nearest_xy(o, refs_b)
+                if ra is not None and rb is not None:
+                    mid = 0.5 * (_xy(ra) + _xy(rb))
+                    scores[o.obj_id] += float(np.linalg.norm(_xy(o) - mid))
+                elif ra is not None:
+                    scores[o.obj_id] += da
+                elif rb is not None:
+                    scores[o.obj_id] += db
+        else:
+            refs = _resolve_reference(rest, universe, cand_ids)
+            if refs:
+                for o in candidates:
+                    d, r = _nearest_xy(o, refs)
+                    if r is None:
+                        scores[o.obj_id] += _REL_FAR_PENALTY
+                        continue
+                    r_rad = 0.5 * max(float(r.bbox_xyz[0]), float(r.bbox_xyz[1]))
+                    footprint = max(0.04, r_rad + 0.02)
+                    if relation in ("on", "onto", "on top of", "atop"):
+                        above = float(o.pos_xyz[2]) > float(r.pos_xyz[2])
+                        ok = above and d <= footprint
+                        scores[o.obj_id] += d + (0.0 if ok else _REL_FAR_PENALTY)
+                    elif relation in ("in", "inside"):
+                        scores[o.obj_id] += d + (0.0 if d <= footprint else _REL_FAR_PENALTY)
+                    elif relation == "in front of":
+                        dx = float(o.pos_xyz[0]) - float(r.pos_xyz[0])
+                        dy = abs(float(o.pos_xyz[1]) - float(r.pos_xyz[1]))
+                        scores[o.obj_id] += abs(dx) + 0.5 * dy + (0.0 if dx > 0 else _REL_FAR_PENALTY)
+                    elif relation == "behind":
+                        dx = float(r.pos_xyz[0]) - float(o.pos_xyz[0])
+                        dy = abs(float(o.pos_xyz[1]) - float(r.pos_xyz[1]))
+                        scores[o.obj_id] += abs(dx) + 0.5 * dy + (0.0 if dx > 0 else _REL_FAR_PENALTY)
+                    else:  # next to / near / beside / closest to / from / at
+                        scores[o.obj_id] += d
+            elif _positional_cues(rest):
+                for cue in _positional_cues(rest):
+                    for o in candidates:
+                        scores[o.obj_id] += _positional_score(o, cue, center_xy)
+
+    return sorted(candidates, key=lambda o: (round(scores[o.obj_id], 9), o.obj_id))

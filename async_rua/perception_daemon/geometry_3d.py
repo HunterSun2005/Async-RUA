@@ -24,7 +24,7 @@ from typing import Optional, Sequence
 import cv2
 import numpy as np
 
-from async_rua.contracts.types import CameraCalibration, RobotState, SceneObject
+from async_rua.contracts.types import CameraCalibration, RGBDFrame, RobotState, SceneObject
 
 # Constants matching `harness/src/rua_harness/vision/rgbd.py`
 NEAR_M: float = 0.02
@@ -41,6 +41,21 @@ RING_GAP_PX: int = 2
 RING_WIDTH_PX: int = 6
 TOP_ONLY_THIN_M: float = 0.012
 TOP_ONLY_MAX_HEIGHT_M: float = 0.16
+#: A fused measurement whose visible vertical extent is at most FLAT_DZ_M and whose top lies within
+#: FLAT_TOP_ABOVE_SUPPORT_M of its supporting surface is a flat surface patch (mat, zone, pad, tray).
+FLAT_DZ_M: float = 0.015
+FLAT_TOP_ABOVE_SUPPORT_M: float = 0.02
+#: Surrounding-ring hardening: ring pixels farther than RING_BELOW_M below the object's bottom (table
+#: edge drop to the floor, drawer interiors, basket walls) or above its top (walls, neighbours) are
+#: background, and fewer than RING_MIN_CONSISTENT consistent ring points means "unknown".
+RING_BELOW_M: float = 0.15
+RING_ABOVE_M: float = 0.005
+RING_CLUSTER_GAP_M: float = 0.012
+RING_MIN_CONSISTENT: int = 10
+#: Generic compact solid primitives that one camera may mistake for another (cube seen as cylinder).
+_PRIMITIVE_SOLIDS: frozenset[str] = frozenset(
+    {"cube", "cuboid", "block", "brick", "cylinder", "prism"}
+)
 
 
 @dataclass(slots=True)
@@ -306,17 +321,159 @@ def estimate_surrounding_ring_z(
     if len(us) < MIN_PIXELS:
         return None
     pts = back_project_pixels(us + x0, vs + y0, d_crop[vs, us].astype(np.float64), calibration)
-    return float(np.median(pts[:, 2]))
+    ring_zs = pts[:, 2]
+
+    # Object's own vertical range (robust percentiles of its valid, non-robot mask pixels)
+    obj_m = (m_u8.astype(bool)) & valid_depth_mask(d_crop)
+    if robot_mask is not None:
+        obj_m &= ~rm[y0:y1, x0:x1]
+    ovs, ous = np.nonzero(obj_m)
+    if len(ous) >= 3:
+        obj_pts = back_project_pixels(ous + x0, ovs + y0, d_crop[ovs, ous].astype(np.float64), calibration)
+        obj_z_lo, obj_z_hi = np.percentile(obj_pts[:, 2], [LOW_Q, HIGH_Q])
+        in_range = (ring_zs >= float(obj_z_lo) - RING_BELOW_M) & (ring_zs <= float(obj_z_hi) + RING_ABOVE_M)
+        ring_zs = ring_zs[in_range]
+    return _consistent_ring_z(ring_zs)
 
 
-def _labels_compatible(label_a: str, label_b: str) -> bool:
+def _consistent_ring_z(ring_zs: np.ndarray) -> Optional[float]:
+    """Median z of the dominant consistent surface among ring heights (gap clustering + MAD)."""
+    zs = np.sort(np.asarray(ring_zs, dtype=np.float64))
+    if len(zs) < RING_MIN_CONSISTENT:
+        return None
+    # Split into surfaces at height gaps; keep the most populated one (ties -> the higher surface)
+    breaks = np.flatnonzero(np.diff(zs) > RING_CLUSTER_GAP_M) + 1
+    starts = np.concatenate([[0], breaks])
+    ends = np.concatenate([breaks, [len(zs)]])
+    sizes = ends - starts
+    best = int(np.flatnonzero(sizes == sizes.max())[-1])
+    cluster = zs[starts[best] : ends[best]]
+    med = float(np.median(cluster))
+    mad = 1.4826 * float(np.median(np.abs(cluster - med)))
+    cluster = cluster[np.abs(cluster - med) <= max(0.006, 3.0 * mad)]
+    if len(cluster) < RING_MIN_CONSISTENT:
+        return None
+    return float(np.median(cluster))
+
+
+def build_held_object_mask(
+    frame: RGBDFrame,
+    robot_state: Optional[RobotState],
+    *,
+    held_radius_m: float = 0.085,
+    depth_margin_m: float = 0.09,
+    grasp_zone_z: tuple[float, float] = (-0.02, 0.05),
+    dilate_px: int = 3,
+) -> Optional[np.ndarray]:
+    """Pixels of ``frame`` showing what the gripper currently holds (``(H, W)`` bool).
+
+    Returns ``None`` when ``robot_state`` is missing or the gripper is not holding anything.
+    The held object is modelled as a capsule of radius ``held_radius_m`` swept along the grasp
+    zone ``eef_z + grasp_zone_z[0] .. eef_z + grasp_zone_z[1]`` around the grasp point
+    ``robot_state.eef_pose[:3]``.  Its 3D bounding box is projected into ``frame.calibration``
+    to get the image footprint; inside it, a pixel belongs to the held object when its valid
+    depth is consistent with the grasp point's camera distance (``|depth - d_tcp| <=
+    depth_margin_m``) AND its back-projected world point lies inside the capsule, so surfaces
+    lying beneath the held object (a plate under a carried bowl) are never included.
+    The mask is dilated by ``dilate_px`` pixels to swallow silhouette edges.
+    """
+    if robot_state is None or not bool(robot_state.is_holding_object):
+        return None
+    if robot_state.eef_pose is None or len(robot_state.eef_pose) < 3:
+        return None
+    depth = np.asarray(frame.depth)
+    h, w = depth.shape[:2]
+    out = np.zeros((h, w), dtype=bool)
+    cal = frame.calibration
+    tcp = np.asarray(robot_state.eef_pose[:3], dtype=np.float64)
+    r = float(max(1e-3, held_radius_m))
+    z_seg_lo = float(tcp[2] + min(grasp_zone_z))
+    z_seg_hi = float(tcp[2] + max(grasp_zone_z))
+
+    # Projected footprint of the capsule's 3D bounding box
+    corners = np.array(
+        [
+            [tcp[0] + sx * r, tcp[1] + sy * r, z]
+            for sx in (-1.0, 1.0)
+            for sy in (-1.0, 1.0)
+            for z in (z_seg_lo - r, z_seg_hi + r)
+        ],
+        dtype=np.float64,
+    )
+    uv, corner_depth = project_world_points(corners, cal)
+    in_front = corner_depth > NEAR_M
+    if not np.any(in_front):
+        return out
+    uv_f = uv[in_front]
+    if not np.all(in_front):
+        # Part of the capsule is behind the camera: fall back to the full image extent
+        u0, v0, u1, v1 = 0, 0, w, h
+    else:
+        u0 = int(math.floor(float(np.min(uv_f[:, 0])))) - 1
+        u1 = int(math.ceil(float(np.max(uv_f[:, 0])))) + 2
+        v0 = int(math.floor(float(np.min(uv_f[:, 1])))) - 1
+        v1 = int(math.ceil(float(np.max(uv_f[:, 1])))) + 2
+    u0, v0 = max(0, u0), max(0, v0)
+    u1, v1 = min(w, u1), min(h, v1)
+    if u1 <= u0 or v1 <= v0:
+        return out
+
+    _, d_tcp_arr = project_world_points(tcp[None, :], cal)
+    d_tcp = float(d_tcp_arr[0])
+    d_roi = depth[v0:v1, u0:u1]
+    cand = valid_depth_mask(d_roi)
+    if d_tcp > NEAR_M:
+        cand &= np.abs(d_roi - d_tcp) <= float(depth_margin_m)
+    vs, us = np.nonzero(cand)
+    if len(us) == 0:
+        return out
+    pts = back_project_pixels(us + u0, vs + v0, d_roi[vs, us].astype(np.float64), cal)
+    z_axis = np.clip(pts[:, 2], z_seg_lo, z_seg_hi)
+    dist = np.sqrt(
+        (pts[:, 0] - tcp[0]) ** 2 + (pts[:, 1] - tcp[1]) ** 2 + (pts[:, 2] - z_axis) ** 2
+    )
+    inside = dist <= r
+    if not np.any(inside):
+        return out
+    out[vs[inside] + v0, us[inside] + u0] = True
+    if dilate_px > 0:
+        k = 2 * int(dilate_px) + 1
+        out = cv2.dilate(out.astype(np.uint8), np.ones((k, k), np.uint8)).astype(bool)
+    return out
+
+
+def _label_tokens(label: str) -> list[str]:
+    return str(label).replace("_", " ").replace("-", " ").lower().split()
+
+
+def labels_compatible(label_a: str, label_b: str) -> bool:
+    """Generic label compatibility for cross-view fusion / track association.
+
+    Labels match when equal after normalization (case, ``_`` / ``-`` / whitespace), or when they
+    share identical modifiers (e.g. color) and both head nouns are compact solid primitives that a
+    single view can confuse (``"<c> cube"`` vs ``"<c> cylinder"``).
+    """
     if label_a == label_b:
         return True
-    # Allow green_cube / green_cylinder cross-view fusion when one view sees shape differently
-    green_elevated = {"green_cube", "green_cylinder"}
-    if label_a in green_elevated and label_b in green_elevated:
+    ta, tb = _label_tokens(label_a), _label_tokens(label_b)
+    if not ta or not tb:
+        return False
+    if ta == tb:
         return True
-    return False
+    return (
+        len(ta) >= 2
+        and ta[:-1] == tb[:-1]
+        and ta[-1] in _PRIMITIVE_SOLIDS
+        and tb[-1] in _PRIMITIVE_SOLIDS
+    )
+
+
+_labels_compatible = labels_compatible
+
+
+def is_flat_scene_object(obj: SceneObject, *, table_z: float = 0.0) -> bool:
+    """Whether a tracked object is a flat surface patch (thin bbox or centre hugging the table)."""
+    return float(obj.bbox_xyz[2]) <= FLAT_DZ_M or (float(obj.pos_xyz[2]) - table_z) <= 0.5 * FLAT_DZ_M
 
 
 def _color_distance(c1: tuple[float, float, float], c2: tuple[float, float, float]) -> float:
@@ -537,6 +694,22 @@ def estimate_3d_box_and_centroid(
     )
 
 
+def _is_flat_measurement(
+    z_lo: float,
+    z_hi: float,
+    ring_zs: Sequence[float],
+    table_z: float,
+) -> bool:
+    """Flat surface patch: thin visible extent (``dz <= FLAT_DZ_M``) lying on its support surface."""
+    if (z_hi - z_lo) > FLAT_DZ_M:
+        return False
+    support = table_z
+    below = [float(rz) for rz in ring_zs if math.isfinite(rz) and rz <= z_lo + 0.015 and rz >= table_z - 0.015]
+    if below:
+        support = max(table_z, float(np.median(below)))
+    return (z_hi - support) <= FLAT_TOP_ABOVE_SUPPORT_M
+
+
 def fuse_multiview_detections(
     view_detections: Sequence[ViewDetection3D],
     *,
@@ -595,7 +768,7 @@ def fuse_multiview_detections(
     supports: list[tuple[str, float, float, float, float]] = []
     if existing_objects:
         for obj in existing_objects:
-            if obj.label.endswith(("_zone", "_pad")):
+            if is_flat_scene_object(obj, table_z=table_z):
                 continue
             z_top = float(obj.pos_xyz[2]) + 0.5 * float(obj.bbox_xyz[2])
             if z_top > table_z + 0.025:
@@ -614,7 +787,8 @@ def fuse_multiview_detections(
     fused: list[FusedObservation3D] = []
     for z_hi, z_lo, pts, g, best_view in prepared:
         label = best_view.label
-        is_flat_hint = label.endswith("_zone") or label.endswith("_pad")
+        ring_zs = [o.ring_z for o in g if o.ring_z is not None]
+        is_flat_hint = _is_flat_measurement(z_lo, z_hi, ring_zs, table_z)
 
         stacked_support_z: Optional[float] = None
         if not is_flat_hint and z_lo > table_z + 0.035 and supports:
@@ -629,7 +803,6 @@ def fuse_multiview_detections(
                         stacked_support_z = sz_top
 
         cam_origins = [o.camera_origin for o in g]
-        ring_zs = [o.ring_z for o in g if o.ring_z is not None]
         pos_xyz, bbox_xyz, quat_xyzw = estimate_3d_box_and_centroid(
             pts,
             camera_origins=cam_origins,
