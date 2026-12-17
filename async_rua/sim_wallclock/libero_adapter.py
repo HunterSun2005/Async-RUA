@@ -107,6 +107,47 @@ CMD_HISTORY_MAX_ENTRIES: int = 512
 CMD_HISTORY_KEEP_ENTRIES: int = 256
 STRAIN_FORCE_N: float = 12.0
 
+#: v1.5 per-step ``Arm.follow``-equivalent dynamics guards (mirroring rua_harness.benches.arm).
+#: LIBERO floor (libero/control.py FLOOR_Z) and the lowest z a wrench-directed retract may target.
+LIBERO_FLOOR_Z: float = -0.05
+RETRACT_MIN_Z: float = max(LIBERO_FLOOR_Z + 0.02, -0.03)
+#: Coarse reach ball about the Panda shoulder (robot0_link2, arm frame) -- arm.REACH_M.
+REACH_M: float = 0.95
+PANDA_SHOULDER_XYZ: tuple[float, float, float] = (0.0, 0.0, 0.333)
+#: Slack (m) on workspace-bound preflight so float round-off never rejects a boundary target.
+WORKSPACE_PREFLIGHT_TOL_M: float = 0.005
+#: Tracking-lag blocked detection (arm.BEHIND / FAR_BEHIND / VERY_FAR / KEEP_UP / CLOSING / BLOCKED_STEPS).
+BEHIND_M: float = 0.02
+FAR_BEHIND_M: float = 0.06
+VERY_FAR_M: float = 0.12
+KEEP_UP: float = 0.3
+CLOSING: float = 0.95
+BLOCKED_STEPS: int = 5
+#: Elbow stretch guard (arm.STRETCH_STOP / SLOW_ROOM / SLOWEST_ROOM / SLOWEST).
+STRETCH_STOP_RAD: float = math.radians(15.0)
+SLOW_ROOM_RAD: float = math.radians(50.0)
+SLOWEST_ROOM_RAD: float = math.radians(40.0)
+SLOWEST: float = 0.4
+#: Max change of the elbow speed scale per 20 Hz tick (keeps the slowdown C0-smooth).
+SPEED_SCALE_MAX_STEP: float = 0.15
+#: Panda joint 4 angle (rad) where the elbow is straight (room = |q4 - straight|).
+PANDA_ELBOW_STRAIGHT_RAD: float = 0.0
+#: Give-way (arm.give_way): pull the hand this far toward the shoulder at this speed.
+GIVE_WAY_M: float = 0.04
+GIVE_WAY_SPEED_MPS: float = 0.10
+#: Consecutive straining ticks during a motion before it is aborted (runaway-strain guard).
+STRAIN_ABORT_STEPS: int = 2
+#: Minimum measured reaction force (N) for a wrench-normal directed compliant retract.
+RETRACT_MIN_WRENCH_N: float = 2.0
+
+GUARD_MSG_UNREACHABLE = "unreachable_target"
+GUARD_MSG_BLOCKED = "blocked_by_contact"
+GUARD_MSG_ELBOW = "elbow_stretch_limit"
+GUARD_MSG_STRAIN = "motor_strain_limit"
+
+#: Positional Tier 1 primitives subject to reachability preflight and tracking-lag BLOCKED detection.
+T1_POSITIONAL_PRIMITIVES: frozenset[str] = frozenset({"move_to", "approach_object", "lift", "transport_to"})
+
 
 # ----------------------------------------------------------------------
 # SO(3) & Geometry Utilities (pure NumPy, zero external dependencies)
@@ -606,6 +647,14 @@ class _ActiveExecution:
     force_limit_n: float = 5.0
     settle_steps: int = 0
     need_preopen_before_descend: bool = False
+    # v1.5 per-step dynamics guard bookkeeping (fresh per motion => reset on new motion / blend).
+    plan_target_xyz: Optional[np.ndarray] = None
+    plan_move_xyz: Optional[np.ndarray] = None
+    plan_settling: bool = False
+    behind_steps: int = 0
+    far_before: Optional[float] = None
+    strain_steps: int = 0
+    max_lag_m: float = 0.0
 
 
 # ----------------------------------------------------------------------
@@ -635,6 +684,13 @@ class LiberoRuaHarnessAdapter:
         task_instruction: Optional[str] = None,
         task_spec: Optional[TaskSpec] = None,
         task_horizon: Optional[int] = None,
+        workspace_bounds: Optional[Any] = None,
+        reach_m: float = REACH_M,
+        reachability_preflight: bool = True,
+        reachability_fn: Optional[Callable[[np.ndarray], bool]] = None,
+        elbow_guard: bool = True,
+        tracking_guard: bool = True,
+        strain_guard: bool = True,
     ) -> None:
         if clock_mode not in ("wallclock_realtime", "eval_pause_idle"):
             raise ValueError(
@@ -669,6 +725,31 @@ class LiberoRuaHarnessAdapter:
             else (str(task_spec.instruction) if task_spec is not None and task_spec.instruction else None)
         )
         self._task_horizon: Optional[int] = int(task_horizon) if task_horizon is not None else None
+
+        # v1.5 per-step Arm.follow-equivalent dynamics guards (reach / elbow / BLOCKED / strain).
+        self._workspace_bounds: tuple[tuple[float, float], tuple[float, float], tuple[float, float]] = (
+            self._normalize_bounds(workspace_bounds if workspace_bounds is not None else LIBERO_WORKSPACE_BOUNDS)
+        )
+        self._reach_m: float = float(reach_m)
+        self._reachability_preflight: bool = bool(reachability_preflight)
+        self._reachability_fn: Optional[Callable[[np.ndarray], bool]] = reachability_fn
+        self._elbow_guard: bool = bool(elbow_guard)
+        self._tracking_guard: bool = bool(tracking_guard)
+        self._strain_guard: bool = bool(strain_guard)
+        self._shoulder_xyz: np.ndarray = np.array(PANDA_SHOULDER_XYZ, dtype=np.float64)
+        self._shoulder_resolved: bool = False
+        self._elbow_room_rad: Optional[float] = None
+        self._prev_elbow_room_rad: Optional[float] = None
+        self._elbow_speed_scale: float = 1.0
+        self._strain_detected: bool = False
+        self._last_guard_event: Optional[dict[str, Any]] = None
+        self._last_retract_info: Optional[dict[str, Any]] = None
+        self._guard_counts: dict[str, int] = {
+            GUARD_MSG_UNREACHABLE: 0,
+            GUARD_MSG_BLOCKED: 0,
+            GUARD_MSG_ELBOW: 0,
+            GUARD_MSG_STRAIN: 0,
+        }
 
         # Concurrency & thread lifecycle
         self._lock = threading.RLock()
@@ -1038,6 +1119,384 @@ class LiberoRuaHarnessAdapter:
         with self._lock:
             return self._use_standard_trapezoid
 
+    # ------------------------------------------------------------------
+    # v1.5 Per-Step Arm.follow-Equivalent Dynamics Guards (reach / elbow / BLOCKED / strain)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _normalize_bounds(
+        bounds: Any,
+    ) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float]]:
+        """Normalize ``{'x': (lo, hi), ...}`` or ``((x0, x1), (y0, y1), (z0, z1))`` workspace bounds."""
+        if isinstance(bounds, dict):
+            raw = (bounds["x"], bounds["y"], bounds["z"])
+        else:
+            raw = tuple(bounds)
+            if len(raw) != 3:
+                raise ValueError(f"workspace_bounds must have 3 axes (x, y, z), got {len(raw)}")
+        out: list[tuple[float, float]] = []
+        for axis, pair in zip(("x", "y", "z"), raw):
+            lo, hi = float(pair[0]), float(pair[1])
+            if not (math.isfinite(lo) and math.isfinite(hi)) or lo > hi:
+                raise ValueError(f"Invalid {axis} workspace bounds: ({lo}, {hi})")
+            out.append((lo, hi))
+        return (out[0], out[1], out[2])
+
+    @property
+    def workspace_bounds(self) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float]]:
+        return self._workspace_bounds
+
+    @property
+    def shoulder_xyz(self) -> list[float]:
+        """Cached Panda shoulder (robot0_link2) position in the arm frame."""
+        with self._lock:
+            return [float(v) for v in self._shoulder_xyz]
+
+    @property
+    def elbow_room_rad(self) -> Optional[float]:
+        """Latest elbow room (rad short of straight), or ``None`` when not observable."""
+        with self._lock:
+            return self._elbow_room_rad
+
+    @property
+    def elbow_speed_scale(self) -> float:
+        """Current elbow-room trajectory speed scale in ``[SLOWEST, 1.0]``."""
+        with self._lock:
+            return float(self._elbow_speed_scale)
+
+    @property
+    def strain_detected(self) -> bool:
+        """Whether ``robot.straining()`` reported joint motor strain on the latest 20 Hz tick."""
+        with self._lock:
+            return bool(self._strain_detected)
+
+    @property
+    def last_guard_event(self) -> Optional[dict[str, Any]]:
+        with self._lock:
+            return dict(self._last_guard_event) if self._last_guard_event is not None else None
+
+    @property
+    def guard_counts(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._guard_counts)
+
+    @property
+    def last_retract_info(self) -> Optional[dict[str, Any]]:
+        """Direction mode / start / target of the most recent ``compliant_retract``."""
+        with self._lock:
+            return dict(self._last_retract_info) if self._last_retract_info is not None else None
+
+    def check_reachability(self, target_xyz: Sequence[float], *, check_bounds: bool = True) -> tuple[bool, str]:
+        """Coarse ``Arm``-style reachability: workspace bounds + shoulder reach ball (+ optional IK hook).
+
+        Pure geometry on cached state (never touches ``sim`` from the caller thread). ``robot.reachable``
+        is only consulted while the sim thread is NOT running (strict sim-thread affinity); a thread-safe
+        ``reachability_fn`` passed to ``__init__`` is always consulted.
+        """
+        try:
+            p = np.asarray([float(v) for v in list(target_xyz)[:3]], dtype=np.float64)
+        except (TypeError, ValueError):
+            return False, f"invalid target_xyz={target_xyz!r}"
+        if p.shape != (3,) or not np.isfinite(p).all():
+            return False, f"invalid target_xyz={target_xyz!r}"
+        if check_bounds:
+            tol = WORKSPACE_PREFLIGHT_TOL_M
+            for k, axis in enumerate(("x", "y", "z")):
+                lo, hi = self._workspace_bounds[k]
+                if not (lo - tol <= float(p[k]) <= hi + tol):
+                    return False, (
+                        f"xyz=({p[0]:.3f}, {p[1]:.3f}, {p[2]:.3f}) outside workspace "
+                        f"{axis}[{lo}, {hi}]"
+                    )
+        with self._lock:
+            shoulder = self._shoulder_xyz.copy()
+        dist = float(np.linalg.norm(p - shoulder))
+        if dist > self._reach_m:
+            return False, (
+                f"xyz=({p[0]:.3f}, {p[1]:.3f}, {p[2]:.3f}) is {dist:.3f} m from shoulder "
+                f"({shoulder[0]:.3f}, {shoulder[1]:.3f}, {shoulder[2]:.3f}) > reach {self._reach_m:.2f} m"
+            )
+        if self._reachability_fn is not None:
+            try:
+                if not bool(self._reachability_fn(p.copy())):
+                    return False, f"xyz=({p[0]:.3f}, {p[1]:.3f}, {p[2]:.3f}) rejected by reachability_fn"
+            except Exception as exc:  # pragma: no cover - defensive
+                return False, f"reachability_fn error: {exc!r}"
+        robot = self._robot
+        reach_fn = getattr(robot, "reachable", None) if robot is not None else None
+        if callable(reach_fn) and not self.is_running:
+            try:
+                if not bool(reach_fn(p.copy())):
+                    return False, f"xyz=({p[0]:.3f}, {p[1]:.3f}, {p[2]:.3f}) rejected by robot.reachable"
+            except Exception:
+                pass
+        return True, "ok"
+
+    def _preflight_motion_targets(
+        self, cmd: ActionCommand, cur_pos: np.ndarray
+    ) -> list[tuple[np.ndarray, bool]]:
+        """Raw (unclamped) Cartesian targets of a motion: ``[(xyz, check_bounds), ...]``."""
+        args = cmd.args or {}
+        out: list[tuple[np.ndarray, bool]] = []
+        name = cmd.name
+        try:
+            if name in ("move_to", "transport_to") and args.get("target_xyz") is not None:
+                dest = np.asarray(args["target_xyz"], dtype=np.float64).reshape(-1)[:3]
+                out.append((dest, True))
+                if name == "transport_to" and args.get("clearance_z") is not None:
+                    cz = float(np.clip(float(args["clearance_z"]), LIBERO_Z_LIMITS[0], LIBERO_Z_LIMITS[1]))
+                    if cz > max(float(cur_pos[2]), float(dest[2])) + 0.015:
+                        out.append((np.array([cur_pos[0], cur_pos[1], cz], dtype=np.float64), False))
+                        out.append((np.array([dest[0], dest[1], cz], dtype=np.float64), False))
+            elif name == "approach_object" and args.get("target_xyz") is not None:
+                tx, ty, tz = [float(v) for v in list(args["target_xyz"])[:3]]
+                z_off = float(args.get("z_offset_m", args.get("clearance_m", 0.0)) or 0.0)
+                out.append((np.array([tx, ty, tz + z_off], dtype=np.float64), True))
+            elif name == "lift":
+                if args.get("target_z") is not None:
+                    tz = float(args["target_z"])
+                else:
+                    tz = float(cur_pos[2]) + float(args.get("delta_z", 0.12))
+                out.append((np.array([cur_pos[0], cur_pos[1], tz], dtype=np.float64), True))
+            elif name in ("grasp", "place_on", "compliant_insert") and args.get("target_xyz") is not None:
+                # Tier 2 targets are clamped by design; only the shoulder reach ball applies.
+                tgt = np.asarray(args["target_xyz"], dtype=np.float64).reshape(-1)[:3].copy()
+                if name == "place_on":
+                    tgt[2] += float(args.get("z_offset_m", 0.0) or 0.0)
+                out.append((tgt, False))
+        except (TypeError, ValueError, IndexError):
+            return []
+        return out
+
+    def _preflight_reachability(self, cmd: ActionCommand, cur_pos: np.ndarray) -> tuple[bool, str]:
+        if not self._reachability_preflight:
+            return True, "ok"
+        for xyz, check_bounds in self._preflight_motion_targets(cmd, cur_pos):
+            ok, why = self.check_reachability(xyz, check_bounds=check_bounds)
+            if not ok:
+                return False, why
+        return True, "ok"
+
+    def _resolve_shoulder_on_sim_thread(self) -> None:
+        """Cache ``sim.shoulder()`` (arm frame) once per episode on the sim thread."""
+        if self._shoulder_resolved:
+            return
+        self._shoulder_resolved = True
+        sim = self._sim
+        fn = getattr(sim, "shoulder", None) if sim is not None else None
+        if not callable(fn):
+            return
+        try:
+            sh = np.asarray(fn(), dtype=np.float64).reshape(-1)[:3]
+        except Exception:
+            return
+        if sh.shape == (3,) and np.isfinite(sh).all():
+            with self._lock:
+                self._shoulder_xyz = sh.copy()
+
+    def _read_elbow_room_on_sim_thread(self, joints: Optional[np.ndarray]) -> Optional[float]:
+        """Elbow room (rad short of straight): ``robot.elbow_room()`` -> ``robot.bend()`` -> ``robot.elbow`` -> ``|q4|``."""
+        robot = self._robot
+        if robot is not None:
+            for attr in ("elbow_room", "bend"):
+                fn = getattr(robot, attr, None)
+                if callable(fn):
+                    try:
+                        val = float(fn())
+                    except Exception:
+                        continue
+                    if math.isfinite(val):
+                        return val
+        q: Optional[np.ndarray] = None
+        if joints is not None:
+            q_arr = np.asarray(joints, dtype=np.float64).reshape(-1)
+            if q_arr.size >= 4 and np.isfinite(q_arr[:4]).all() and not bool(np.allclose(q_arr, 0.0)):
+                q = q_arr
+        if robot is not None:
+            elbow = getattr(robot, "elbow", None)
+            if elbow is not None:
+                straight = getattr(elbow, "straight", None)
+                if straight is not None and q is not None:
+                    try:
+                        val = float(straight) - float(q[3])
+                        if math.isfinite(val):
+                            return val
+                    except Exception:
+                        pass
+                room_fn = getattr(elbow, "room", None)
+                if callable(room_fn) and q is not None:
+                    try:
+                        val = float(room_fn(q))
+                        if math.isfinite(val):
+                            return val
+                    except Exception:
+                        pass
+        if q is None:
+            # Unknown / uninitialized joint readout: never fabricate a stretched elbow.
+            return None
+        return abs(float(q[3]) - PANDA_ELBOW_STRAIGHT_RAD)
+
+    @staticmethod
+    def _elbow_target_speed_scale(room: Optional[float]) -> float:
+        """arm.py slowdown: full speed above SLOW_ROOM, SLOWEST at/below SLOWEST_ROOM, linear between."""
+        if room is None or room >= SLOW_ROOM_RAD:
+            return 1.0
+        if room <= SLOWEST_ROOM_RAD:
+            return SLOWEST
+        frac = (room - SLOWEST_ROOM_RAD) / (SLOW_ROOM_RAD - SLOWEST_ROOM_RAD)
+        return SLOWEST + (1.0 - SLOWEST) * frac
+
+    def _update_elbow_speed_scale_locked(self) -> float:
+        if not self._elbow_guard:
+            self._elbow_speed_scale = 1.0
+            return 1.0
+        target = self._elbow_target_speed_scale(self._elbow_room_rad)
+        cur = float(self._elbow_speed_scale)
+        if target < cur:
+            cur = max(target, cur - 2.0 * SPEED_SCALE_MAX_STEP)
+        else:
+            cur = min(target, cur + SPEED_SCALE_MAX_STEP)
+        self._elbow_speed_scale = float(np.clip(cur, SLOWEST, 1.0))
+        return self._elbow_speed_scale
+
+    def _start_guard_retract_locked(self, target_pos: np.ndarray, speed_mps: float) -> None:
+        cur_pos = self._tcp_pose_4x4[:3, 3].copy()
+        cur_rot = self._tcp_pose_4x4[:3, :3].copy()
+        self._retract_traj = _SmoothPoseTrajectory(
+            waypoints=[cur_pos, target_pos],
+            rot0=cur_rot,
+            rot1=cur_rot,
+            v0=np.zeros(3, dtype=np.float64),
+            speed_mps=speed_mps,
+            use_tail=False,
+            standard_trapezoid=True,
+        )
+        self._retract_start_sim_s = self._sim_time_s
+        self._retract_settle_steps = 0
+        self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
+        self._soft_hold_brake_steps = 0
+        self._preempt_clear_integral = True
+        self._motion_mode = "compliant_retract"
+
+    def _give_way_target_locked(self) -> np.ndarray:
+        """Pull the hand GIVE_WAY_M straight toward the shoulder (arm.give_way without joint path)."""
+        cur = self._tcp_pose_4x4[:3, 3].copy()
+        toward = self._shoulder_xyz - cur
+        norm = float(np.linalg.norm(toward))
+        if norm < 1e-6:
+            return cur
+        target = _clamp_libero_xyz(cur + GIVE_WAY_M * toward / norm)
+        target[2] = max(float(target[2]), RETRACT_MIN_Z)
+        return target
+
+    def _guard_abort_locked(self, message: str, *, give_way: bool, detail: dict[str, Any]) -> None:
+        """Abort the active motion on the sim thread; then give way toward the shoulder or soft-hold."""
+        active = self._active_exec
+        self._abort_queued_blend_locked(message)
+        if active is not None:
+            self._finish_active_cmd_locked("aborted", message, launch_queued=False)
+        self._preempt_clear_integral = True
+        if give_way:
+            self._start_guard_retract_locked(self._give_way_target_locked(), GIVE_WAY_SPEED_MPS)
+        else:
+            # Hold exactly where the hand IS (not where the plan is): stop grinding into the obstacle.
+            self._retract_traj = None
+            self._retract_settle_steps = 0
+            self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
+            self._soft_hold_brake_steps = 2
+            self._motion_mode = "soft_hold"
+        self._guard_counts[message] = self._guard_counts.get(message, 0) + 1
+        evt = {
+            "guard": message,
+            "cmd_id": active.cmd.cmd_id if active is not None else None,
+            "cmd_name": active.cmd.name if active is not None else None,
+            "sim_step": int(self._sim_step_count),
+            "give_way": bool(give_way),
+            "eef_xyz": [float(v) for v in self._tcp_pose_4x4[:3, 3]],
+        }
+        evt.update(detail)
+        self._last_guard_event = evt
+
+    def _run_dynamics_guards_locked(self, active: _ActiveExecution) -> bool:
+        """Per-step strain / elbow-stretch / tracking-lag guards (``Arm.follow`` order). True if aborted."""
+        if active.phase != "traj" or active.traj is None:
+            return False
+
+        # 1. Joint motor strain (robot.straining()) sustained >= STRAIN_ABORT_STEPS ticks -> give way.
+        if self._strain_guard:
+            if self._strain_detected:
+                active.strain_steps += 1
+            else:
+                active.strain_steps = 0
+            if active.strain_steps >= STRAIN_ABORT_STEPS:
+                self._guard_abort_locked(
+                    GUARD_MSG_STRAIN,
+                    give_way=True,
+                    detail={"strain_steps": int(active.strain_steps)},
+                )
+                return True
+
+        # 2. Elbow stretch: within STRETCH_STOP of straight and still straightening -> abort + give way.
+        room = self._elbow_room_rad
+        if self._elbow_guard and room is not None and room < STRETCH_STOP_RAD:
+            prev = self._prev_elbow_room_rad
+            decreasing = prev is not None and room < prev - 1e-4
+            increasing = prev is not None and room > prev + 1e-4
+            inward = False
+            if active.plan_move_xyz is not None:
+                radial = self._tcp_pose_4x4[:3, 3] - self._shoulder_xyz
+                rn = float(np.linalg.norm(radial))
+                if rn > 1e-6:
+                    inward = float(np.dot(active.plan_move_xyz, radial / rn)) < -1e-5
+            if decreasing or not (increasing or inward):
+                self._guard_abort_locked(
+                    GUARD_MSG_ELBOW,
+                    give_way=room >= 0.0,
+                    detail={"elbow_room_deg": math.degrees(room)},
+                )
+                return True
+
+        # 3. Tracking-lag BLOCKED detection (positional Tier 1 motions only).
+        if (
+            self._tracking_guard
+            and active.cmd.tier == "T1_BLENDABLE"
+            and active.cmd.name in T1_POSITIONAL_PRIMITIVES
+            and active.plan_target_xyz is not None
+        ):
+            tcp = self._tcp_pose_4x4[:3, 3]
+            lag = float(np.linalg.norm(active.plan_target_xyz - tcp))
+            active.max_lag_m = max(active.max_lag_m, lag)
+            if not active.plan_settling:
+                move = active.plan_move_xyz if active.plan_move_xyz is not None else np.zeros(3)
+                mv = float(np.linalg.norm(move))
+                want_v = mv / (2.0 * self._control_dt)
+                if want_v < 1e-6:
+                    slow = True
+                else:
+                    v = np.asarray(self._eef_vel[:3], dtype=np.float64)
+                    slow = float(np.dot(v, move)) / mv < KEEP_UP * want_v
+                behind_now = lag >= VERY_FAR_M or (lag >= BEHIND_M and slow)
+                active.far_before = None
+            else:
+                far = lag / FAR_BEHIND_M
+                behind_now = lag > FAR_BEHIND_M and not (
+                    active.far_before is not None and far < CLOSING * active.far_before
+                )
+                active.far_before = far
+            active.behind_steps = active.behind_steps + 1 if behind_now else 0
+            if active.behind_steps >= BLOCKED_STEPS:
+                self._guard_abort_locked(
+                    GUARD_MSG_BLOCKED,
+                    give_way=False,
+                    detail={
+                        "lag_m": lag,
+                        "max_lag_m": float(active.max_lag_m),
+                        "behind_steps": int(active.behind_steps),
+                        "force_n": float(np.linalg.norm(self._wrench_6d[:3])),
+                    },
+                )
+                return True
+        return False
+
     def bump_min_epoch(self, new_epoch: int) -> int:
         """Atomically advance the minimum accepted epoch_id (monotonic)."""
         with self._lock:
@@ -1177,6 +1636,7 @@ class LiberoRuaHarnessAdapter:
                 self._ft_bias_6d[:] = 0.0
                 self._cmd_events.clear()
                 self._cmd_results.clear()
+                self._reset_guard_state_locked()
                 self._latest_state = self._build_robot_state_locked(now_ns())
             return self.get_state()
 
@@ -1208,6 +1668,7 @@ class LiberoRuaHarnessAdapter:
             self._ft_bias_6d[:] = 0.0
             self._cmd_events.clear()
             self._cmd_results.clear()
+            self._reset_guard_state_locked()
 
         if self._sim is not None and hasattr(self._sim, "reset"):
             self._sim.reset(int(seed))
@@ -1251,6 +1712,15 @@ class LiberoRuaHarnessAdapter:
             self._latest_state = self._build_robot_state_locked(now_ns())
         if self._enable_rendering:
             self._capture_observations_on_sim_thread()
+
+    def _reset_guard_state_locked(self) -> None:
+        """Clear v1.5 dynamics-guard state for a fresh episode (shoulder re-resolved on sim thread)."""
+        self._shoulder_resolved = False
+        self._elbow_room_rad = None
+        self._prev_elbow_room_rad = None
+        self._elbow_speed_scale = 1.0
+        self._strain_detected = False
+        self._last_guard_event = None
 
     def _perform_tare_on_sim_thread(self) -> None:
         """Capture current static FT reading in arm frame as zero-offset tare bias (sim thread)."""
@@ -1709,20 +2179,34 @@ class LiberoRuaHarnessAdapter:
                 grip_open = 1.0
                 active.need_preopen_before_descend = False
 
+            # v1.5 elbow-room slowdown: advance trajectory time by scale*dt per 20 Hz tick by
+            # shifting phase_start (keeps every elapsed-time consumer consistent).
+            speed_scale = self._update_elbow_speed_scale_locked()
             elapsed_prev = max(0.0, sim_t - active.phase_start_sim_s)
-            elapsed_cur = min(elapsed_prev + dt, active.traj.duration_s)
-            elapsed_next = min(elapsed_cur + dt, active.traj.duration_s)
 
             if elapsed_prev >= active.traj.duration_s - 1e-9:
                 # Settling at end pose
                 end_p = active.traj.end_pose_4x4
                 self._hold_pose_4x4 = end_p.copy()
+                active.plan_target_xyz = end_p[:3, 3].copy()
+                active.plan_move_xyz = np.zeros(3, dtype=np.float64)
+                active.plan_settling = True
                 return end_p, end_p, end_p, grip_open
+
+            step_s = dt
+            if speed_scale < 1.0 - 1e-9:
+                active.phase_start_sim_s += (1.0 - speed_scale) * dt
+                step_s = speed_scale * dt
+            elapsed_cur = min(elapsed_prev + step_s, active.traj.duration_s)
+            elapsed_next = min(elapsed_cur + step_s, active.traj.duration_s)
 
             prev_pose, _, _ = active.traj.evaluate(elapsed_prev)
             target_pose, _, _ = active.traj.evaluate(elapsed_cur)
             next_pose, _, _ = active.traj.evaluate(elapsed_next)
             self._hold_pose_4x4 = target_pose.copy()
+            active.plan_target_xyz = target_pose[:3, 3].copy()
+            active.plan_move_xyz = next_pose[:3, 3] - prev_pose[:3, 3]
+            active.plan_settling = False
 
             if active.traj.is_blended and elapsed_cur < active.traj.t_blend:
                 self._motion_mode = "blending"
@@ -1768,6 +2252,10 @@ class LiberoRuaHarnessAdapter:
             return
 
         if active.phase == "traj" and active.traj is not None:
+            # v1.5 per-step Arm.follow-equivalent guards: strain -> elbow stretch -> tracking-lag BLOCKED.
+            if self._run_dynamics_guards_locked(active):
+                return
+
             # Compliant insertion force guard
             if active.compliant_mode:
                 f_norm = float(np.linalg.norm(self._wrench_6d[:3]))
@@ -1999,7 +2487,18 @@ class LiberoRuaHarnessAdapter:
         wrench_6d = self._read_wrench_6d_on_sim_thread(eef_rot=eef_rot, capture_tare=tare)
         goal_ok, sim_over = self._eval_goal_on_sim_thread()
 
+        # v1.5: shoulder (once per episode) + elbow room for the per-step dynamics guards.
+        self._resolve_shoulder_on_sim_thread()
+        elbow_room: Optional[float] = None
+        if self._elbow_guard:
+            try:
+                elbow_room = self._read_elbow_room_on_sim_thread(joints)
+            except Exception:
+                elbow_room = None
+
         with self._lock:
+            self._prev_elbow_room_rad = self._elbow_room_rad
+            self._elbow_room_rad = elbow_room
             if tcp_mat is not None:
                 self._prev_tcp_pose_4x4 = tcp_mat.copy() if reset_prev else self._tcp_pose_4x4.copy()
                 self._tcp_pose_4x4 = tcp_mat.copy()
@@ -2223,6 +2722,9 @@ class LiberoRuaHarnessAdapter:
                     torque_ratio = float(np.max(ratios)) if ratios.size > 0 else 0.0
                 except Exception:
                     torque_ratio = 0.0
+
+        with self._lock:
+            self._strain_detected = bool(strain_detected)
 
         est_strain_f = 0.0
         if strain_detected:
@@ -2617,6 +3119,29 @@ class LiberoRuaHarnessAdapter:
                     )
                     self._store_immediate_result_locked(res)
                     return res
+
+            # 3b. v1.5 reachability preflight (workspace bounds + shoulder reach ball + optional IK hook).
+            #     Runs BEFORE clearing soft_hold/compliant_retract so a rejected target never cancels them.
+            reach_ok, reach_why = self._preflight_reachability(cmd, cur_pos)
+            if not reach_ok:
+                self._guard_counts[GUARD_MSG_UNREACHABLE] = self._guard_counts.get(GUARD_MSG_UNREACHABLE, 0) + 1
+                self._last_guard_event = {
+                    "guard": GUARD_MSG_UNREACHABLE,
+                    "cmd_id": cmd.cmd_id,
+                    "cmd_name": cmd.name,
+                    "sim_step": int(self._sim_step_count),
+                    "reason": reach_why,
+                }
+                res = CommandResult(
+                    cmd_id=cmd.cmd_id,
+                    epoch_id=cmd.epoch_id,
+                    status="rejected_barrier",
+                    message=f"{GUARD_MSG_UNREACHABLE}: {reach_why}",
+                    actual_eef_pose=cur_pose,
+                    monotonic_ns=ts,
+                )
+                self._store_immediate_result_locked(res)
+                return res
 
             # Clear non-estop hold/retract modes only after all gate checks pass for an accepted actuating motion.
             if self._motion_mode in ("soft_hold", "compliant_retract"):
@@ -3150,16 +3675,67 @@ class LiberoRuaHarnessAdapter:
             self._latest_state = self._build_robot_state_locked(now_ns())
             return self._latest_state
 
+    @staticmethod
+    def _retract_force_vector(wrench: Optional[Sequence[float]]) -> Optional[np.ndarray]:
+        """Measured reaction force ``[fx, fy, fz]`` if finite and ``>= RETRACT_MIN_WRENCH_N``."""
+        if wrench is None:
+            return None
+        try:
+            vals = [float(v) for v in list(wrench)[:3]]
+        except (TypeError, ValueError):
+            return None
+        if len(vals) < 3:
+            return None
+        f = np.asarray(vals, dtype=np.float64)
+        if not np.isfinite(f).all():
+            return None
+        if float(np.linalg.norm(f)) < RETRACT_MIN_WRENCH_N:
+            return None
+        return f
+
+    def compute_retract_target(
+        self,
+        cur_pos: Sequence[float],
+        distance_m: float,
+        contact_wrench_6d: Optional[Sequence[float]] = None,
+        fallback_wrench_6d: Optional[Sequence[float]] = None,
+    ) -> tuple[np.ndarray, str]:
+        """Wrench-normal directed retract target (pure; no sim access). Returns ``(xyz, mode)``.
+
+        Moving *with* the reaction force on the hand pushes it straight away from the touched surface
+        (wall in +x => ``fx < 0`` => retract -x; overhead cabinet => ``fz < 0`` => retract -z). Without a
+        measurable force (``< 2 N``) the legacy ``[-0.3 d, 0, +d]`` back-and-up retreat is used.
+        """
+        dist = float(np.clip(distance_m, 0.01, 0.20))
+        cur = np.asarray([float(v) for v in list(cur_pos)[:3]], dtype=np.float64)
+        f = self._retract_force_vector(contact_wrench_6d)
+        mode = "contact_wrench"
+        if f is None:
+            f = self._retract_force_vector(fallback_wrench_6d)
+            mode = "measured_wrench"
+        if f is not None:
+            retreat = dist * f / float(np.linalg.norm(f))
+        else:
+            retreat = np.array([-0.3 * dist, 0.0, dist], dtype=np.float64)
+            mode = "fallback_back_up"
+        target = _clamp_libero_xyz(cur + retreat)
+        target[2] = max(float(target[2]), RETRACT_MIN_Z)
+        return target, mode
+
     def compliant_retract(
         self,
         distance_m: float = 0.05,
         reason: str = "",
         *,
         new_epoch: Optional[int] = None,
+        contact_wrench_6d: Optional[list[float]] = None,
     ) -> RobotState:
         """L2 response: immediately abort motion and retract smoothly on the 20 Hz sim thread.
 
-        Never downgrades an active L3 ``estop`` lock and never touches ``sim`` from caller thread.
+        The retreat follows the measured reaction force (``contact_wrench_6d`` from the flush event,
+        else the latest tared ``wrench_6d``) so the hand leaves the touched surface along its normal,
+        clamped inside the workspace and above the table (``z >= RETRACT_MIN_Z``). Never downgrades an
+        active L3 ``estop`` lock and never touches ``sim`` from caller thread.
         """
         dist = float(np.clip(distance_m, 0.01, 0.20))
         with self._lock:
@@ -3174,8 +3750,15 @@ class LiberoRuaHarnessAdapter:
                 )
             cur_pos = self._tcp_pose_4x4[:3, 3].copy()
             cur_rot = self._tcp_pose_4x4[:3, :3].copy()
-            retreat_vec = np.array([-0.3 * dist, 0.0, dist], dtype=np.float64)
-            target_pos = _clamp_libero_xyz(cur_pos + retreat_vec)
+            target_pos, retract_mode = self.compute_retract_target(
+                cur_pos, dist, contact_wrench_6d, list(self._wrench_6d)
+            )
+            self._last_retract_info = {
+                "mode": retract_mode,
+                "start_xyz": [float(v) for v in cur_pos],
+                "target_xyz": [float(v) for v in target_pos],
+                "reason": str(reason),
+            }
             self._retract_traj = _SmoothPoseTrajectory(
                 waypoints=[cur_pos, target_pos],
                 rot0=cur_rot,
