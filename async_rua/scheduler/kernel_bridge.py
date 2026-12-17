@@ -130,8 +130,19 @@ def _wrap_deg(deg: float) -> float:
     return math.degrees(_wrap_rad(math.radians(deg)))
 
 
+_VERTICAL_SIN_THRESH: float = math.sin(math.radians(1.0))
+
+
 def _quat_xyzw_to_yaw_deg(quat_xyzw: Sequence[float], fallback_yaw_deg: float = 0.0) -> float:
-    """Extract downward-facing gripper yaw (deg) from [qx, qy, qz, qw] quaternion."""
+    """Extract tool yaw (deg) from `[qx, qy, qz, qw]` without gimbal lock on LIBERO pitch=90°.
+
+    Converts `[qx, qy, qz, qw]` to the 3x3 rotation matrix ``R`` and follows
+    ``rua_harness/benches/pose.py:34-42``:
+    - When approach axis ``R[:, 0]`` is vertical (e.g. LIBERO top-down ``Rz(yaw) @ Ry(90°)``),
+      extract yaw from finger axis ``R[:, 1] = [-sin(yaw), cos(yaw), 0]`` via ``atan2(-R[0, 1], R[1, 1])``.
+    - Otherwise (tilted LIBERO poses and MuJoCoWallClockHAL ``[cos(yaw/2), sin(yaw/2), 0, 0]``),
+      extract yaw directly from ``atan2(R[1, 0], R[0, 0])``.
+    """
     if len(quat_xyzw) < 4:
         return fallback_yaw_deg
     qx, qy, qz, qw = (float(quat_xyzw[i]) for i in range(4))
@@ -139,13 +150,17 @@ def _quat_xyzw_to_yaw_deg(quat_xyzw: Sequence[float], fallback_yaw_deg: float = 
     if norm < 1e-8:
         return fallback_yaw_deg
     qx, qy, qz, qw = qx / norm, qy / norm, qz / norm, qw / norm
-    # Downward-facing convention in MuJoCoWallClockHAL: [cos(yaw/2), sin(yaw/2), 0, 0].
-    if abs(qz) < 1e-3 and abs(qw) < 1e-3 and (qx * qx + qy * qy) > 0.5:
-        return round(_wrap_deg(2.0 * math.degrees(math.atan2(qy, qx))), 1)
-    # General ZYX yaw extraction.
-    siny = 2.0 * (qw * qz + qx * qy)
-    cosy = 1.0 - 2.0 * (qy * qy + qz * qz)
-    return round(_wrap_deg(math.degrees(math.atan2(siny, cosy))), 1)
+
+    r00 = 1.0 - 2.0 * (qy * qy + qz * qz)
+    r10 = 2.0 * (qx * qy + qz * qw)
+    r01 = 2.0 * (qx * qy - qz * qw)
+    r11 = 1.0 - 2.0 * (qx * qx + qz * qz)
+
+    if math.hypot(r00, r10) < _VERTICAL_SIN_THRESH:
+        yaw = math.degrees(math.atan2(-r01, r11))
+    else:
+        yaw = math.degrees(math.atan2(r10, r00))
+    return round(_wrap_deg(yaw), 1)
 
 
 def _normalize_text(text: str) -> str:
@@ -491,6 +506,24 @@ class AsyncRobotDispatch:
         if self.step_limit is None:
             return None
         return max(0, int(self.step_limit) - int(self._steps_used))
+
+    def _hal_sim_steps(self) -> Optional[int]:
+        val = getattr(self.hal, "sim_step_count", None)
+        if isinstance(val, (int, np.integer)) and not isinstance(val, bool):
+            return int(val)
+        return None
+
+    def _compute_steps_used(self, sim_steps_before: Optional[int], elapsed_s: float) -> int:
+        sim_steps_after = self._hal_sim_steps()
+        if (
+            sim_steps_before is not None
+            and sim_steps_after is not None
+            and sim_steps_after >= sim_steps_before
+        ):
+            delta = sim_steps_after - sim_steps_before
+            if delta > 0:
+                return delta
+        return max(1, int(round(elapsed_s / self.step_s)))
 
     def _record(self, stream: Any, event_type: str, payload: dict[str, Any]) -> None:
         if self.recorder is not None:
@@ -934,11 +967,14 @@ class AsyncRobotDispatch:
         # Check epoch/flush BEFORE any motion or approach grip change.
         self._check_interrupt_or_stop(state=cur_state)
 
-        # Optional `grip=` opening on approach (matching Fast-RUA `goto(..., grip='open')`).
-        if grip_norm is not None:
+        # Optional `grip=` pre-motion opening/narrowing (matching Fast-RUA `goto(..., grip=...)`).
+        if grip_norm is not None and grip_norm > 0.05:
             desired_w = grip_norm * self.finger_stroke_m
-            if grip_norm > 0.05 and cur_state.gripper_width < desired_w - 0.01:
-                self._rpc_gripper(grip_norm)
+            if abs(cur_state.gripper_width - desired_w) > 0.008:
+                if self.dual_arm:
+                    self._rpc_gripper(arm, grip_norm)
+                else:
+                    self._rpc_gripper(grip_norm)
 
         yaw_rad = _wrap_rad(math.radians(target_angles[1]))
         cmd_args: dict[str, Any] = {
@@ -958,10 +994,14 @@ class AsyncRobotDispatch:
             stop_on_force_n=8.0,
             rationale="sandbox_goto",
         )
+        sim_steps_before = self._hal_sim_steps()
         res, elapsed_s = self._dispatch_and_wait(cmd)
 
         if grip_norm is not None and grip_norm <= 0.05:
-            self._rpc_gripper(grip_norm)
+            if self.dual_arm:
+                self._rpc_gripper(arm, grip_norm)
+            else:
+                self._rpc_gripper(grip_norm)
 
         post_state = self.hal.get_state()
         post_pos = np.asarray(post_state.eef_pose[:3], dtype=np.float64)
@@ -971,7 +1011,7 @@ class AsyncRobotDispatch:
 
         err_m = float(np.linalg.norm(post_pos - target))
         err_deg = abs(_wrap_deg(post_yaw - target_angles[1]))
-        steps_used = max(1, int(round(elapsed_s / self.step_s)))
+        steps_used = self._compute_steps_used(sim_steps_before, elapsed_s)
         self._steps_used += steps_used
         self._asked_angles = target_angles
 
@@ -1095,6 +1135,7 @@ class AsyncRobotDispatch:
                 rationale=f"sandbox_gripper({norm_opening:.3f})",
             )
 
+        sim_steps_before = self._hal_sim_steps()
         _, elapsed_s = self._dispatch_and_wait(cmd)
         # Allow PD-damped fingers to finish settling to their commanded width (up to 0.25 s),
         # polling epoch & safety every 10 ms so `Grip.width_m` reflects the true settled gap.
@@ -1120,7 +1161,7 @@ class AsyncRobotDispatch:
 
         self._grip_goal = norm_opening
         self._holding = holding
-        steps_used = max(1, int(round(elapsed_s / self.step_s)))
+        steps_used = self._compute_steps_used(sim_steps_before, elapsed_s)
         self._steps_used += steps_used
 
         if self.dual_arm:
@@ -1382,7 +1423,8 @@ class AsyncRobotDispatch:
         cx, cy, cz = (float(obj.pos_xyz[0]), float(obj.pos_xyz[1]), float(obj.pos_xyz[2]))
         bx, by, bz = (float(obj.bbox_xyz[0]), float(obj.bbox_xyz[1]), float(obj.bbox_xyz[2]))
         top_z = round(cz + 0.5 * bz, 4)
-        bottom_z = round(max(self.table_z, cz - 0.5 * bz), 4)
+        # Do NOT clamp upward to table_z=0.0: LIBERO tables can sit at negative arm-frame z (e.g. -0.011 m).
+        bottom_z = round(cz - 0.5 * bz, 4)
         length = round(max(bx, by), 4)
         width = round(min(bx, by), 4)
         height = round(bz, 4)

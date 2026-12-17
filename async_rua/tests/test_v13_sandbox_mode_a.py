@@ -964,3 +964,285 @@ print("DUAL_OK", mv.arm, mv.dry_run, mv.reached, g.arm, round(st.right.at[0], 2)
         out_over = session.run_cell_sync("robot.goto('right', [0.45, 0.0, 0.15])", epoch_id=1)
         assert out_over.stopped is True
 
+
+# ---------------------------------------------------------------------------
+# 7. Verifier Regressions: LIBERO Yaw (No Gimbal Lock), Negative on_z,
+#    Stale-Epoch Race, HTTP Error Guard, Narrowing grip=, & sim_step_count
+# ---------------------------------------------------------------------------
+
+
+def _rot_to_quat_xyzw(R: np.ndarray) -> list[float]:
+    tr = float(R[0, 0] + R[1, 1] + R[2, 2])
+    if tr > 0.0:
+        s = 2.0 * np.sqrt(tr + 1.0)
+        return [
+            float((R[2, 1] - R[1, 2]) / s),
+            float((R[0, 2] - R[2, 0]) / s),
+            float((R[1, 0] - R[0, 1]) / s),
+            float(0.25 * s),
+        ]
+    if R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+        s = 2.0 * np.sqrt(1.0 + float(R[0, 0] - R[1, 1] - R[2, 2]))
+        return [
+            float(0.25 * s),
+            float((R[0, 1] + R[1, 0]) / s),
+            float((R[0, 2] + R[2, 0]) / s),
+            float((R[2, 1] - R[1, 2]) / s),
+        ]
+    if R[1, 1] > R[2, 2]:
+        s = 2.0 * np.sqrt(1.0 + float(R[1, 1] - R[0, 0] - R[2, 2]))
+        return [
+            float((R[0, 1] + R[1, 0]) / s),
+            float(0.25 * s),
+            float((R[1, 2] + R[2, 1]) / s),
+            float((R[0, 2] - R[2, 0]) / s),
+        ]
+    s = 2.0 * np.sqrt(1.0 + float(R[2, 2] - R[0, 0] - R[1, 1]))
+    return [
+        float((R[0, 2] + R[2, 0]) / s),
+        float((R[1, 2] + R[2, 1]) / s),
+        float(0.25 * s),
+        float((R[1, 0] - R[0, 1]) / s),
+    ]
+
+
+def test_verifier_regressions_libero_yaw_negative_on_z_grip_and_sim_steps() -> None:
+    from async_rua.scheduler.kernel_bridge import _quat_xyzw_to_yaw_deg
+    from rua_harness.benches.pose import rotation_of
+
+    # 1. Zero gimbal lock on LIBERO top-down Rz(yaw) @ Ry(90°) for every yaw angle!
+    for yaw_deg in (-135.0, -90.0, -45.0, 0.0, 30.0, 60.0, 90.0, 135.0):
+        q_libero = _rot_to_quat_xyzw(rotation_of(90.0, yaw_deg, 0.0))
+        assert _quat_xyzw_to_yaw_deg(q_libero) == pytest.approx(yaw_deg, abs=0.2)
+        q_mujoco = [np.cos(0.5 * np.radians(yaw_deg)), np.sin(0.5 * np.radians(yaw_deg)), 0.0, 0.0]
+        assert _quat_xyzw_to_yaw_deg(q_mujoco) == pytest.approx(yaw_deg, abs=0.2)
+
+    # 2. Negative LIBERO on_z/bottom, narrowing `goto(xyz, grip=0.5)`, & `sim_step_count` delta!
+    class _LiberoLikeMockHAL(MockRobotHAL):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sim_step_count = 100
+            self.eef_pose = [0.45, 0.0, 0.25, *_rot_to_quat_xyzw(rotation_of(90.0, 60.0, 0.0))]
+            self.gripper_width = 0.08
+
+        def send_motion(self, cmd):
+            res = super().send_motion(cmd)
+            if cmd.name == "move_to":
+                self.sim_step_count += 17
+            elif cmd.name in ("grasp", "release"):
+                self.sim_step_count += 9
+                if "width_m" in cmd.args:
+                    self.gripper_width = float(cmd.args["width_m"])
+            return res
+
+    hal = _LiberoLikeMockHAL()
+    perc = MockPerceptionSource(
+        objects=[
+            # LIBERO bowl resting on a negative-z table (`cz - 0.5*bz = 0.014 - 0.025 = -0.011`)!
+            _make_scene_obj("black bowl", (0.55, 0.05, 0.014), bbox=(0.12, 0.12, 0.050), obj_id="lib_bowl"),
+        ]
+    )
+    guard = EpochFlushGuard(
+        hal=hal,
+        initial_epoch=1,
+        workspace_bounds=((0.05, 0.90), (-0.55, 0.55), (-0.05, 0.80)),
+    )
+    dispatch = AsyncRobotDispatch(hal=hal, perception=perc, flush_guard=guard)
+
+    with AsyncKernelSession(dispatch) as session:
+        out = session.run_cell_sync(
+            """
+st = robot.state()
+assert abs(st.angles[1] - 60.0) < 0.5, f"LIBERO yaw gimbal lock: {st.angles}"
+
+bowl = robot.measure("black bowl")
+assert abs(bowl.on_z - (-0.011)) < 1e-4, f"on_z clamped: {bowl.on_z}"
+assert abs(bowl.bottom - (-0.011)) < 1e-4, f"bottom clamped: {bowl.bottom}"
+
+# Narrowing grip=0.5 from open (0.08 m -> 0.04 m) must execute gripper adjustment!
+mv = robot.goto([0.50, 0.05, 0.20], grip=0.5)
+assert mv.steps == 17, f"Expected exact sim_step_count delta 17, got {mv.steps}"
+g = robot.gripper("open")
+assert g.steps == 9, f"Expected exact sim_step_count delta 9, got {g.steps}"
+print("REGRESSIONS_OK", st.angles[1], bowl.on_z, mv.steps, g.steps)
+""",
+            epoch_id=1,
+        )
+        assert out.error is None, out.error
+        assert "REGRESSIONS_OK 60.0 -0.011 17 9" in out.output
+        assert any(
+            c.name in ("grasp", "release") and c.args.get("width_m") == pytest.approx(0.04, abs=1e-3)
+            for c in hal.dispatched
+        ), f"Narrowing grip=0.5 was skipped! Dispatched: {[ (c.name, c.args) for c in hal.dispatched ]}"
+
+
+def test_verifier_regressions_stale_epoch_race_http_error_and_truncation_cap() -> None:
+    async def _run() -> None:
+        # Case A: Stale-epoch race right before `generate_raw()` returns (non-aborted reply on old epoch).
+        hal_a = MockRobotHAL()
+        perc_a = MockPerceptionSource(objects=[_make_scene_obj("red_cube", (0.45, 0.0, 0.03))])
+        guard_a = EpochFlushGuard(hal=hal_a, initial_epoch=1)
+
+        class _RacingClient:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def abort_all(self, reason: str = "epoch_changed") -> int:
+                return 0
+
+            async def generate_raw(
+                self,
+                messages: list[dict[str, Any]],
+                *,
+                epoch_id: int,
+                request_id: str,
+                tools: Any = None,
+                max_tokens: Any = None,
+            ) -> RawInferenceReply:
+                del messages, tools, max_tokens
+                self.calls += 1
+                if self.calls == 1:
+                    # Simulate a flush landing JUST as the final token arrives (before abort_all cancels)!
+                    guard_a.trigger_flush("L1_SOFT_HOLD", "late_race_flush", hal_a.get_state())
+                    return RawInferenceReply(
+                        request_id=request_id,
+                        epoch_id=epoch_id,
+                        content="Stale plan that must NOT execute!",
+                        raw_tool_calls=[
+                            {
+                                "id": "call_stale_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "python",
+                                    "arguments": '{"code": "robot.goto([0.55, 0.1, 0.2])"}',
+                                },
+                            }
+                        ],
+                        finish_reason="tool_calls",
+                        aborted=False,
+                    )
+                return RawInferenceReply(
+                    request_id=request_id,
+                    epoch_id=epoch_id,
+                    content="Replanning on new epoch.",
+                    raw_tool_calls=[
+                        {
+                            "id": "call_fresh_2",
+                            "type": "function",
+                            "function": {
+                                "name": "finish",
+                                "arguments": '{"status": "keep_partial", "summary": "replanned cleanly"}',
+                            },
+                        }
+                    ],
+                    finish_reason="tool_calls",
+                    aborted=False,
+                )
+
+        runner_a = FastRUASandboxRunner(
+            hal=hal_a,
+            perception=perc_a,
+            flush_guard=guard_a,
+            vllm_client=_RacingClient(),  # type: ignore[arg-type]
+            config=FastRUASessionConfig(max_turns=5, timeout_s=10.0),
+        )
+        spec = TaskSpec(task_id="race_test", instruction="Pick red_cube.", objects=[], goal={})
+        res_a = await runner_a.run_episode(spec)
+        assert res_a.aborted_inferences == 1
+        assert res_a.total_commands == 0, "Stale-epoch racing reply must NOT execute!"
+        assert len(hal_a.dispatched) == 0
+        assert res_a.details["end_reason"] == "finish"
+        _assert_valid_openai_multiturn_messages(runner_a.last_messages)
+        # Stale assistant message must never have been appended to conversation history.
+        assert not any(
+            "Stale plan that must NOT execute!" in str(m.get("content", ""))
+            for m in runner_a.last_messages
+        )
+
+        # Case B: HTTP 500 gateway error -> records `inference_error`, calls `hal.soft_hold()`, clean exit.
+        async def handle_500(request: web.Request) -> web.Response:
+            return web.Response(status=500, text="Internal Server Error")
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", handle_500)
+        web_runner = web.AppRunner(app)
+        await web_runner.setup()
+        site = web.TCPSite(web_runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+        hal_b = MockRobotHAL()
+        guard_b = EpochFlushGuard(hal=hal_b, initial_epoch=1)
+        rec_b = TimelineRecorder()
+        client_b = PreemptableVLLMClient(
+            base_url=f"http://127.0.0.1:{port}/v1",
+            model="fast-rua-qwen27b",
+            protocol_mode="fast_rua_python",
+        )
+        try:
+            runner_b = FastRUASandboxRunner(
+                hal=hal_b,
+                perception=perc_a,
+                flush_guard=guard_b,
+                vllm_client=client_b,
+                recorder=rec_b,
+                config=FastRUASessionConfig(max_turns=5, timeout_s=10.0),
+            )
+            res_b = await runner_b.run_episode(spec)
+            assert res_b.details["end_reason"] == "gateway_error"
+            assert res_b.details["gateway_error"] is not None
+            assert hal_b.motion_mode == "soft_hold"
+            assert any(
+                e.stream == "inference" and e.event_type == "inference_error"
+                for e in rec_b.get_events()
+            )
+        finally:
+            await client_b.aclose()
+            await web_runner.cleanup()
+
+        # Case C: `finish_reason="length"` with tool calls enforces `max_truncation_retries` cap!
+        class _LengthCapClient:
+            async def abort_all(self, reason: str = "epoch_changed") -> int:
+                return 0
+
+            async def generate_raw(
+                self,
+                messages: list[dict[str, Any]],
+                *,
+                epoch_id: int,
+                request_id: str,
+                tools: Any = None,
+                max_tokens: Any = None,
+            ) -> RawInferenceReply:
+                del messages, tools, max_tokens
+                return RawInferenceReply(
+                    request_id=request_id,
+                    epoch_id=epoch_id,
+                    content="",
+                    raw_tool_calls=[
+                        {
+                            "id": f"call_{request_id}",
+                            "type": "function",
+                            "function": {"name": "python", "arguments": '{"code": "print(1)"}'},
+                        }
+                    ],
+                    finish_reason="length",
+                    aborted=False,
+                )
+
+        hal_c = MockRobotHAL()
+        guard_c = EpochFlushGuard(hal=hal_c, initial_epoch=1)
+        runner_c = FastRUASandboxRunner(
+            hal=hal_c,
+            perception=perc_a,
+            flush_guard=guard_c,
+            vllm_client=_LengthCapClient(),  # type: ignore[arg-type]
+            config=FastRUASessionConfig(max_turns=10, max_truncation_retries=2, timeout_s=10.0),
+        )
+        res_c = await runner_c.run_episode(spec)
+        assert res_c.details["end_reason"] == "truncation_limit"
+        assert res_c.details["truncation_count"] == 3
+
+    asyncio.run(_run())
+
+

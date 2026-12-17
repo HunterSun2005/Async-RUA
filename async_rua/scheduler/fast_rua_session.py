@@ -35,6 +35,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Optional, Sequence
 
+import httpx
+
 from async_rua.contracts.interfaces import (
     EventRecorder,
     FlushController,
@@ -677,6 +679,7 @@ class FastRUASandboxRunner:
         truncation_count = 0
         nudges_left = int(cfg.nudges)
         finish_info: Optional[dict[str, str]] = None
+        gateway_error: Optional[str] = None
         end_reason = "unknown"
         goal_ok = False
         goal_info: dict[str, Any] = {}
@@ -765,21 +768,45 @@ class FastRUASandboxRunner:
                         "epoch_id": turn_epoch,
                     },
                 )
-                reply: RawInferenceReply = await self.vllm_client.generate_raw(
-                    wire_msgs,
-                    epoch_id=turn_epoch,
-                    request_id=req_id,
-                    tools=FAST_RUA_PYTHON_TOOLS,
-                )
+                try:
+                    reply: RawInferenceReply = await self.vllm_client.generate_raw(
+                        wire_msgs,
+                        epoch_id=turn_epoch,
+                        request_id=req_id,
+                        tools=FAST_RUA_PYTHON_TOOLS,
+                    )
+                except (httpx.HTTPError, asyncio.TimeoutError, OSError) as exc:
+                    gateway_error = f"{type(exc).__name__}: {exc}"
+                    self._record(
+                        "inference",
+                        "inference_error",
+                        {
+                            "request_id": req_id,
+                            "turn": turns + 1,
+                            "epoch_id": turn_epoch,
+                            "error": gateway_error,
+                        },
+                    )
+                    try:
+                        self.hal.soft_hold(reason=f"inference_error:{type(exc).__name__}")
+                    except Exception:
+                        logger.exception("HAL soft_hold failed after inference error")
+                    end_reason = "gateway_error"
+                    break
 
-                if reply.aborted:
+                if reply.aborted or int(self.flush_guard.epoch_id) != turn_epoch:
                     aborted_inferences += 1
+                    abort_reason = (
+                        reply.abort_reason
+                        if reply.aborted
+                        else f"stale_epoch_after_inference({turn_epoch}->{self.flush_guard.epoch_id})"
+                    )
                     self._record(
                         "inference",
                         "inference_aborted",
                         {
                             "request_id": req_id,
-                            "reason": reply.abort_reason,
+                            "reason": abort_reason,
                             "latency_ms": round(reply.latency_ms, 2),
                         },
                     )
@@ -958,13 +985,7 @@ class FastRUASandboxRunner:
 
                 # Follow-up multimodal `user` message for `robot.look()` pictures, flush recovery, or truncation
                 cur_epoch = int(self.flush_guard.epoch_id)
-                if truncated_args_this_turn:
-                    truncation_count += 1
-                    conv.add_user(TRUNCATION_NOTICE)
-                    if truncation_count > cfg.max_truncation_retries:
-                        end_reason = "truncation_limit"
-                        break
-                elif turn_pictures:
+                if turn_pictures:
                     kept_pics = turn_pictures[-cfg.pictures_per_turn :]
                     kept_caps = turn_captions[-cfg.pictures_per_turn :]
                     skipped = len(turn_pictures) - len(kept_pics)
@@ -986,6 +1007,14 @@ class FastRUASandboxRunner:
                             include_scene_table=cfg.include_scene_table_summary,
                         )
                     )
+                    if cell_flushed_this_turn:
+                        user_text += "\n\n" + self._format_flush_update(
+                            cell_flush_event_this_turn or latest_flush_event,
+                            epoch_id=cur_epoch,
+                            state=cur_state,
+                            objects=objs_now,
+                            include_scene_table=False,
+                        )
                     conv.add_user(user_text, kept_pics, captions=kept_caps, pinned=False)
                 elif cell_flushed_this_turn:
                     cur_state = self.hal.get_state()
@@ -1005,9 +1034,18 @@ class FastRUASandboxRunner:
                             flush_pics.append((cname, snap_now.rgb_frames[cname]))
                             flush_caps.append(f"{cname} after flush")
                     conv.add_user(flush_text, flush_pics, captions=flush_caps, pinned=False)
-                elif reply.finish_reason == "length":
+
+                if truncated_args_this_turn or reply.finish_reason == "length":
                     truncation_count += 1
+                    self._record(
+                        "scheduler",
+                        "reply_truncated",
+                        {"turn": turns, "truncation_count": truncation_count},
+                    )
                     conv.add_user(TRUNCATION_NOTICE)
+                    if truncation_count > cfg.max_truncation_retries:
+                        end_reason = "truncation_limit"
+                        break
         finally:
             unsub = getattr(self.flush_guard, "unsubscribe_flush", None)
             if callable(unsub):
@@ -1076,6 +1114,7 @@ class FastRUASandboxRunner:
                 "cells": cells_run,
                 "end_reason": end_reason,
                 "finish": finish_info,
+                "gateway_error": gateway_error,
                 "prompt_tokens": total_prompt_tokens,
                 "cached_tokens": total_cached_tokens,
                 "completion_tokens": total_completion_tokens,
