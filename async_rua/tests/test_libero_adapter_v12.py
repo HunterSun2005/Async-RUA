@@ -601,12 +601,22 @@ def test_from_libero_task_wires_real_libero_sim_and_control_robot_signatures(
         camera_config="native",
     )
     assert isinstance(adapter, RobotHAL)
-    assert constructed["sim_init"]["task"] == "libero_spatial_t3"
-    assert constructed["sim_init"]["size"] == 256
-    assert constructed["sim_init"]["embodiment"] == "panda"
-    assert constructed["sim_init"]["camera_config"] == "native"
-    assert constructed["reset_seed"] == 11
-    assert constructed["robot_sim"] is adapter._sim
+    # Construction is strictly deferred to the background wall-clock thread for EGL affinity.
+    assert "sim_init" not in constructed
+    assert adapter.sim is None
+    assert adapter.robot is None
+
+    with adapter:
+        assert constructed["sim_init"]["task"] == "libero_spatial_t3"
+        assert constructed["sim_init"]["size"] == 256
+        assert constructed["sim_init"]["embodiment"] == "panda"
+        assert constructed["sim_init"]["camera_config"] == "native"
+        assert constructed["reset_seed"] == 11
+        assert constructed["robot_sim"] is adapter._sim
+        assert adapter._sim.env.closed is False
+
+    # Exiting the wall-clock thread closes the owned sim on that exact same thread.
+    assert adapter._sim.env.closed is True
     adapter.close()
     assert adapter._sim.env.closed is True
 

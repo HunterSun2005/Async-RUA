@@ -620,6 +620,7 @@ class LiberoRuaHarnessAdapter:
         robot: Any = None,
         *,
         arm: Any = None,
+        sim_factory: Optional[Callable[[], tuple[Any, Any]]] = None,
         robot_factory: Optional[Callable[[Any], Any]] = None,
         view_provider: Optional[Callable[[], dict[str, Any]]] = None,
         camera_names: tuple[str, ...] = ("agentview", "wrist"),
@@ -631,6 +632,9 @@ class LiberoRuaHarnessAdapter:
         use_standard_trapezoid: bool = True,
         owns_sim: bool = False,
         clock_mode: ClockMode = "wallclock_realtime",
+        task_instruction: Optional[str] = None,
+        task_spec: Optional[TaskSpec] = None,
+        task_horizon: Optional[int] = None,
     ) -> None:
         if clock_mode not in ("wallclock_realtime", "eval_pause_idle"):
             raise ValueError(
@@ -643,6 +647,7 @@ class LiberoRuaHarnessAdapter:
 
         self._sim = sim
         self._robot = robot
+        self._sim_factory = sim_factory
         self._robot_factory = robot_factory
         self._view_provider = view_provider
         self._camera_names = tuple(camera_names)
@@ -655,7 +660,15 @@ class LiberoRuaHarnessAdapter:
         self.sync_step_wait_mode: bool = bool(sync_step_wait_mode)
         self._use_standard_trapezoid: bool = bool(use_standard_trapezoid)
         self._owns_sim = bool(owns_sim)
+        self._sim_closed: bool = False
         self._clock_mode: ClockMode = clock_mode
+        self._task_spec: Optional[TaskSpec] = task_spec
+        self._task_instruction: Optional[str] = (
+            str(task_instruction)
+            if task_instruction is not None
+            else (str(task_spec.instruction) if task_spec is not None and task_spec.instruction else None)
+        )
+        self._task_horizon: Optional[int] = int(task_horizon) if task_horizon is not None else None
 
         # Concurrency & thread lifecycle
         self._lock = threading.RLock()
@@ -670,6 +683,7 @@ class LiberoRuaHarnessAdapter:
 
         # Thread-affine reset & FT tare handoff (so sim calls stay strictly on the sim thread)
         self._reset_req_lock = threading.Lock()
+        self._pending_init_reset_seed: Optional[int] = None
         self._pending_reset_requested: bool = False
         self._pending_reset_seed: int = 0
         self._pending_reset_done: Optional[threading.Event] = None
@@ -845,27 +859,58 @@ class LiberoRuaHarnessAdapter:
         if camera_seed is not None:
             options["camera_seed"] = int(camera_seed)
 
-        try:
-            sim = LiberoSim(
-                task=task_str,
-                size=int(options["size"]),
-                embodiment=options.get("embodiment"),
-                profile=options.get("profile"),
-                camera_config=options.get("camera_config"),
-                camera_view=options.get("camera_view"),
-                camera_seed=options.get("camera_seed"),
-            )
-            sim.reset(int(seed))
-            robot = Robot(sim)
-        except ImportError as exc:
-            raise ImportError(
-                "LIBERO / robosuite runtime packages are required to instantiate "
-                f"LiberoSim({task_str!r}): {exc}"
-            ) from exc
+        task_horizon: Optional[int] = None
+        if hasattr(libero_protocol, "official_steps") and callable(libero_protocol.official_steps):
+            try:
+                task_horizon = int(libero_protocol.official_steps(task_str))
+            except Exception:
+                task_horizon = None
+
+        init_seed = int(seed)
+        sim_kwargs: dict[str, Any] = {
+            "task": task_str,
+            "size": int(options["size"]),
+            "embodiment": options.get("embodiment"),
+            "profile": options.get("profile"),
+            "camera_config": options.get("camera_config"),
+            "camera_view": options.get("camera_view"),
+            "camera_seed": options.get("camera_seed"),
+        }
+
+        def _factory() -> tuple[Any, Any]:
+            # Construct LiberoSim + OffScreenRenderEnv + Robot strictly on the wall-clock
+            # thread so EGL context creation, rendering, stepping, and close() share one thread.
+            try:
+                sim = LiberoSim(**sim_kwargs)
+                try:
+                    sim.reset(init_seed)
+                    robot = Robot(sim)
+                except BaseException:
+                    if hasattr(sim, "close"):
+                        try:
+                            sim.close()
+                        except Exception:
+                            pass
+                    raise
+            except ImportError as exc:
+                raise ImportError(
+                    "LIBERO / robosuite runtime packages are required to instantiate "
+                    f"LiberoSim({task_str!r}): {exc}"
+                ) from exc
+            return sim, robot
+
+        init_spec = TaskSpec(
+            task_id=task_str,
+            instruction="",
+            objects=[],
+            goal={"type": "libero_env"},
+            seed=init_seed,
+        )
 
         return cls(
-            sim=sim,
-            robot=robot,
+            sim=None,
+            robot=None,
+            sim_factory=_factory,
             robot_factory=Robot,
             camera_names=camera_names,
             jpeg_quality=jpeg_quality,
@@ -873,11 +918,56 @@ class LiberoRuaHarnessAdapter:
             render_every_n_steps=render_every_n_steps,
             owns_sim=True,
             clock_mode=clock_mode,
+            task_spec=init_spec,
+            task_horizon=task_horizon,
         )
 
     # ------------------------------------------------------------------
     # Properties & Epoch Controls (v1.1 Atomic Safety Semantics)
     # ------------------------------------------------------------------
+    @property
+    def sim(self) -> Any:
+        return self._sim
+
+    @property
+    def robot(self) -> Any:
+        return self._robot
+
+    @property
+    def task_spec(self) -> Optional[TaskSpec]:
+        return self._task_spec
+
+    @property
+    def instruction(self) -> str:
+        sim = self._sim
+        if sim is not None:
+            facts = getattr(sim, "facts", None)
+            if isinstance(facts, dict) and facts.get("instruction"):
+                return str(facts["instruction"])
+            info = getattr(sim, "info", None)
+            if info is not None and getattr(info, "language", None):
+                return str(info.language).strip()
+        if self._task_instruction:
+            return self._task_instruction
+        if self._task_spec is not None and self._task_spec.instruction:
+            return str(self._task_spec.instruction)
+        return ""
+
+    @property
+    def horizon(self) -> int:
+        sim = self._sim
+        if sim is not None:
+            facts = getattr(sim, "facts", None)
+            if isinstance(facts, dict):
+                raw_h = facts.get("horizon")
+                if isinstance(raw_h, (int, float)) and raw_h > 0:
+                    return int(raw_h)
+            raw_h = getattr(sim, "horizon", None)
+            if isinstance(raw_h, (int, float)) and raw_h > 0:
+                return int(raw_h)
+        if self._task_horizon is not None:
+            return int(self._task_horizon)
+        return 0
     @property
     def is_running(self) -> bool:
         return self._running and self._thread is not None and self._thread.is_alive()
@@ -966,6 +1056,10 @@ class LiberoRuaHarnessAdapter:
         """Start the independent 20 Hz wall-clock LIBERO control & rendering thread."""
         if self.is_running:
             return
+        if self._sim_closed and self._sim_factory is not None:
+            self._sim = None
+            self._robot = None
+            self._sim_closed = False
         self._stop_event.clear()
         self._wake_event.clear()
         self._started_event.clear()
@@ -979,7 +1073,8 @@ class LiberoRuaHarnessAdapter:
             daemon=True,
         )
         self._thread.start()
-        if not self._started_event.wait(timeout=15.0):
+        startup_timeout = 60.0 if self._sim_factory is not None else 15.0
+        if not self._started_event.wait(timeout=startup_timeout):
             raise RuntimeError("Timed out waiting for LiberoRuaHarnessAdapter 20 Hz thread startup")
         if self._startup_error is not None:
             err = self._startup_error
@@ -1013,11 +1108,17 @@ class LiberoRuaHarnessAdapter:
     def close(self) -> None:
         """Stop the background thread and close an owned ``LiberoSim`` instance."""
         self.stop()
-        if self._owns_sim and self._sim is not None and hasattr(self._sim, "close"):
+        if (
+            self._owns_sim
+            and self._sim is not None
+            and not self._sim_closed
+            and hasattr(self._sim, "close")
+        ):
             try:
                 self._sim.close()
             except Exception:
                 pass
+            self._sim_closed = True
 
     def reset(
         self,
@@ -1027,9 +1128,13 @@ class LiberoRuaHarnessAdapter:
     ) -> RobotState:
         """Reset robot & LIBERO environment for a new episode (thread-affine with sim thread)."""
         seed = int(task_spec.seed) if task_spec is not None else 0
-        if use_standard_trapezoid is not None:
-            with self._lock:
+        with self._lock:
+            if use_standard_trapezoid is not None:
                 self._use_standard_trapezoid = bool(use_standard_trapezoid)
+            if task_spec is not None:
+                self._task_spec = task_spec
+                if task_spec.instruction:
+                    self._task_instruction = str(task_spec.instruction)
 
         if self.is_running:
             done_evt = threading.Event()
@@ -1039,12 +1144,40 @@ class LiberoRuaHarnessAdapter:
                 self._pending_reset_done = done_evt
                 self._pending_reset_error = None
             self._wake_event.set()
-            if not done_evt.wait(timeout=15.0):
+            if not done_evt.wait(timeout=30.0):
                 raise RuntimeError("Timed out waiting for background thread reset")
             with self._reset_req_lock:
                 err = self._pending_reset_error
             if err is not None:
                 raise RuntimeError(f"LIBERO reset failed on sim thread: {err}") from err
+            return self.get_state()
+
+        if self._sim is None and self._sim_factory is not None:
+            with self._lock:
+                self._pending_init_reset_seed = seed
+                self._abort_queued_blend_locked("environment reset")
+                if self._active_exec is not None:
+                    self._finish_active_cmd_locked("aborted", "environment reset", launch_queued=False)
+                self._last_blend_handoff_gap_ms = None
+                self._retract_traj = None
+                self._retract_settle_steps = 0
+                self._preempt_clear_integral = False
+                self._soft_hold_brake_steps = 0
+                self._motion_mode = "idle"
+                self._min_epoch_id = 1
+                self._sim_step_count = 0
+                self._sim_time_s = 0.0
+                self._sim_over = False
+                self._goal_success = False
+                self._is_holding = False
+                self._target_grip_opening = 1.0
+                self._injected_wrench_6d[:] = 0.0
+                self._injected_wrench_until_ns = 0
+                self._raw_ft_wrench_6d[:] = 0.0
+                self._ft_bias_6d[:] = 0.0
+                self._cmd_events.clear()
+                self._cmd_results.clear()
+                self._latest_state = self._build_robot_state_locked(now_ns())
             return self.get_state()
 
         self._perform_reset_on_sim_thread(seed)
@@ -1096,6 +1229,19 @@ class LiberoRuaHarnessAdapter:
                         except Exception:
                             pass
 
+        sim = self._sim
+        if sim is not None:
+            facts = getattr(sim, "facts", None)
+            if isinstance(facts, dict):
+                if facts.get("instruction") and not self._task_instruction:
+                    self._task_instruction = str(facts["instruction"])
+                raw_h = facts.get("horizon")
+                if isinstance(raw_h, (int, float)) and raw_h > 0:
+                    self._task_horizon = int(raw_h)
+            if not self._task_horizon:
+                raw_h = getattr(sim, "horizon", None)
+                if isinstance(raw_h, (int, float)) and raw_h > 0:
+                    self._task_horizon = int(raw_h)
         self._drain_robot_history_on_sim_thread(force=True)
         self._sync_proprio_from_sim_thread(reset_prev=True, tare=True)
         with self._lock:
@@ -1205,15 +1351,53 @@ class LiberoRuaHarnessAdapter:
     # ------------------------------------------------------------------
     def _wallclock_loop(self) -> None:
         try:
-            self._sync_proprio_from_sim_thread(reset_prev=True, tare=True)
-            with self._lock:
-                self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
-                self._latest_state = self._build_robot_state_locked(now_ns())
-            if self._enable_rendering:
-                self._capture_observations_on_sim_thread()
+            if self._sim is None and self._sim_factory is not None:
+                sim, robot = self._sim_factory()
+                self._sim = sim
+                self._robot = robot
+                self._sim_closed = False
+                pending_seed = self._pending_init_reset_seed
+                self._pending_init_reset_seed = None
+                if pending_seed is not None:
+                    self._perform_reset_on_sim_thread(pending_seed)
+                else:
+                    facts = getattr(sim, "facts", None)
+                    if isinstance(facts, dict):
+                        if facts.get("instruction") and not self._task_instruction:
+                            self._task_instruction = str(facts["instruction"])
+                        raw_h = facts.get("horizon")
+                        if isinstance(raw_h, (int, float)) and raw_h > 0:
+                            self._task_horizon = int(raw_h)
+                    self._drain_robot_history_on_sim_thread(force=True)
+                    self._sync_proprio_from_sim_thread(reset_prev=True, tare=True)
+                    with self._lock:
+                        self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
+                        self._latest_state = self._build_robot_state_locked(now_ns())
+                    if self._enable_rendering:
+                        self._capture_observations_on_sim_thread()
+            else:
+                self._sync_proprio_from_sim_thread(reset_prev=True, tare=True)
+                with self._lock:
+                    self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
+                    self._latest_state = self._build_robot_state_locked(now_ns())
+                if self._enable_rendering:
+                    self._capture_observations_on_sim_thread()
         except BaseException as exc:
+            with self._lock:
+                self._thread_error = exc
+                self._running = False
             self._startup_error = exc
-            self._running = False
+            if (
+                self._owns_sim
+                and self._sim is not None
+                and not self._sim_closed
+                and hasattr(self._sim, "close")
+            ):
+                try:
+                    self._sim.close()
+                except Exception:
+                    pass
+                self._sim_closed = True
             self._started_event.set()
             return
 
@@ -1302,6 +1486,17 @@ class LiberoRuaHarnessAdapter:
                 self._wait_until_tick_or_req(next_tick_ns)
         finally:
             self._running = False
+            if (
+                self._owns_sim
+                and self._sim is not None
+                and not self._sim_closed
+                and hasattr(self._sim, "close")
+            ):
+                try:
+                    self._sim.close()
+                except Exception:
+                    pass
+                self._sim_closed = True
 
     # ------------------------------------------------------------------
     # Single-Step Control & Simulator Execution (Sim Thread ONLY!)

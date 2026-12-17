@@ -206,7 +206,8 @@ def test_from_libero_task_defaults_image_size_512_and_eval_pause_idle(
 
     adapter = LiberoRuaHarnessAdapter.from_libero_task("libero_spatial", 0, seed=0)
     try:
-        assert captured["size"] == 512
+        # LiberoSim construction is deferred until start() so EGL stays thread-affine.
+        assert "size" not in captured
         assert adapter.clock_mode == "eval_pause_idle"
         assert LIBERO_WORKSPACE_BOUNDS == {
             "x": (0.05, 0.90),
@@ -214,6 +215,7 @@ def test_from_libero_task_defaults_image_size_512_and_eval_pause_idle(
             "z": (-0.05, 0.80),
         }
         with adapter:
+            assert captured["size"] == 512
             time.sleep(0.10)
             frames = adapter.get_rgbd_frames()
             assert frames["agentview"].rgb.shape == (48, 64, 3)
@@ -1312,6 +1314,8 @@ def test_from_libero_task_resolves_libero_profile_native_512_and_honors_override
 
     # 1. Default profile="libero" -> native 512x512 LIBERO view (NOT calibrated FR3 1280x720!)
     a_default = LiberoRuaHarnessAdapter.from_libero_task("libero_spatial", 0, seed=0)
+    with a_default:
+        pass
     a_default.close()
     assert captured_calls[-1] == {
         "task": "libero_spatial_t0",
@@ -1325,6 +1329,8 @@ def test_from_libero_task_resolves_libero_profile_native_512_and_honors_override
 
     # 2. Explicit image_size override honored while retaining native camera config/view.
     a_img = LiberoRuaHarnessAdapter.from_libero_task("libero_spatial", 0, seed=0, image_size=256)
+    with a_img:
+        pass
     a_img.close()
     assert captured_calls[-1]["size"] == 256
     assert captured_calls[-1]["camera_config"] == "native"
@@ -1334,6 +1340,8 @@ def test_from_libero_task_resolves_libero_profile_native_512_and_honors_override
     a_cal = LiberoRuaHarnessAdapter.from_libero_task(
         "libero_spatial", 0, seed=0, camera_config="/tmp/custom.cameras.json"
     )
+    with a_cal:
+        pass
     a_cal.close()
     assert captured_calls[-1]["camera_config"] == "/tmp/custom.cameras.json"
     assert captured_calls[-1]["camera_view"] is None
@@ -1342,6 +1350,8 @@ def test_from_libero_task_resolves_libero_profile_native_512_and_honors_override
     a_cal_view = LiberoRuaHarnessAdapter.from_libero_task(
         "libero_spatial", 0, seed=0, camera_config="/tmp/custom.cameras.json", camera_view="front"
     )
+    with a_cal_view:
+        pass
     a_cal_view.close()
     assert captured_calls[-1]["camera_config"] == "/tmp/custom.cameras.json"
     assert captured_calls[-1]["camera_view"] == "front"
@@ -1350,6 +1360,8 @@ def test_from_libero_task_resolves_libero_profile_native_512_and_honors_override
     a_rob = LiberoRuaHarnessAdapter.from_libero_task(
         "libero_spatial", 0, seed=0, profile="libero_robotiq"
     )
+    with a_rob:
+        pass
     a_rob.close()
     assert captured_calls[-1]["profile"] == "libero_robotiq"
     assert captured_calls[-1]["camera_config"] != "native"
@@ -1566,4 +1578,191 @@ def test_vllm_client_metrics_prefix_cache_fallback_when_usage_details_null() -> 
             await runner.cleanup()
 
     asyncio.run(_run())
+
+
+def test_sim_factory_enforces_strict_sim_thread_egl_affinity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression (#64): EGL context creation, observe, step, reset, and close stay on ONE sim thread."""
+    main_tid = threading.get_ident()
+    op_tids: dict[str, list[int]] = {
+        "init": [],
+        "observe": [],
+        "step": [],
+        "reset": [],
+        "close": [],
+    }
+
+    class _ThreadRecordingSim(FakeLiberoSim):
+        def __init__(
+            self,
+            task: str = "libero_spatial_t0",
+            size: int = 512,
+            embodiment: Optional[str] = None,
+            profile: Any = None,
+            camera_config: Any = None,
+            camera_view: Any = None,
+            camera_seed: Any = None,
+        ) -> None:
+            del size, embodiment, profile, camera_config, camera_view, camera_seed
+            super().__init__(task=task, img_w=64, img_h=48)
+            tid = threading.get_ident()
+            op_tids["init"].append(tid)
+            self.bind_owner_thread(tid)
+
+        def observe(self, cams: Optional[list[str]] = None, robot_mask: bool = True) -> dict[str, Any]:
+            op_tids["observe"].append(threading.get_ident())
+            return super().observe(cams=cams, robot_mask=robot_mask)
+
+        def step(self, action: np.ndarray) -> bool:
+            op_tids["step"].append(threading.get_ident())
+            return super().step(action)
+
+        def reset(self, seed: int = 0) -> dict[str, Any]:
+            op_tids["reset"].append(threading.get_ident())
+            return super().reset(seed)
+
+        def close(self) -> None:
+            op_tids["close"].append(threading.get_ident())
+            self._assert_thread("close")
+            super().close()
+
+    # 1. Direct sim_factory path: init, observe, step, reset, and close ALL run on ONE background thread.
+    def _factory() -> tuple[_ThreadRecordingSim, FakeLiberoRobot]:
+        s = _ThreadRecordingSim()
+        s.reset(0)
+        return s, FakeLiberoRobot(s)
+
+    adapter = LiberoRuaHarnessAdapter(
+        sim=None,
+        robot=None,
+        sim_factory=_factory,
+        robot_factory=FakeLiberoRobot,
+        owns_sim=True,
+        clock_mode="eval_pause_idle",
+        task_instruction="deferred instruction",
+        task_horizon=220,
+    )
+    # Properties remain safe before start(), and factory has NOT run on the main thread.
+    assert adapter.sim is None
+    assert adapter.robot is None
+    assert adapter.instruction == "deferred instruction"
+    assert adapter.horizon == 220
+    assert adapter.is_episode_over() is False
+    assert op_tids["init"] == []
+
+    # Calling reset() before start() defers the seed cleanly without constructing sim on the main thread.
+    adapter.reset(
+        TaskSpec(
+            task_id="libero_spatial_t0",
+            instruction="pre-start reset instruction",
+            objects=[],
+            goal={},
+            seed=9,
+        )
+    )
+    assert adapter.sim is None
+    assert op_tids["init"] == []
+    assert op_tids["reset"] == []
+
+    adapter.start()
+    try:
+        assert adapter._thread is not None and adapter._thread.ident is not None
+        sim_tid = adapter._thread.ident
+        assert sim_tid != main_tid
+        assert adapter.sim is not None and adapter.robot is not None
+        assert adapter.sim.facts["seed"] == 9
+        assert adapter.instruction == "pick up the black bowl and place it on the plate"
+        assert adapter.horizon == 400
+
+        frames = adapter.get_rgbd_frames()
+        assert set(frames.keys()) == {"agentview", "wrist"}
+
+        res = adapter.execute_sync(
+            make_command("move_to", 1, {"target_xyz": [0.40, 0.0, 0.24], "speed_mps": 0.22}),
+            timeout_s=4.0,
+        )
+        assert res.status == "completed"
+
+        adapter.reset(
+            TaskSpec(
+                task_id="libero_spatial_t0",
+                instruction="hot reset",
+                objects=[],
+                goal={},
+                seed=13,
+            )
+        )
+        assert adapter.sim.facts["seed"] == 13
+    finally:
+        adapter.stop()
+
+    # Calling close() after stop() must NOT re-close on the main thread!
+    adapter.close()
+
+    for op in ("init", "observe", "step", "reset", "close"):
+        assert len(op_tids[op]) >= 1, f"Expected >= 1 call for {op}, got {op_tids}"
+        assert set(op_tids[op]) == {sim_tid}, f"{op} ran on wrong thread(s): {op_tids[op]} != {sim_tid}"
+    assert len(op_tids["close"]) == 1
+    assert adapter.sim.cross_thread_violations == []
+
+    # 2. sim_factory failure during start() captures thread_error and re-raises cleanly in start().
+    def _failing_factory() -> tuple[Any, Any]:
+        raise RuntimeError("egl_init_boom")
+
+    bad_adapter = LiberoRuaHarnessAdapter(sim_factory=_failing_factory, owns_sim=True)
+    with pytest.raises(RuntimeError, match="egl_init_boom"):
+        bad_adapter.start()
+    assert isinstance(bad_adapter.thread_error, RuntimeError)
+    assert bad_adapter.is_running is False
+
+    # 3. from_libero_task defers LiberoSim construction until start(), while eagerly validating imports!
+    from_task_tids: list[int] = []
+
+    class _FromTaskSim(_ThreadRecordingSim):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            from_task_tids.append(threading.get_ident())
+            super().__init__(*args, **kwargs)
+
+    mod_pkg = types.ModuleType("rua_harness")
+    mod_benches = types.ModuleType("rua_harness.benches")
+    mod_libero = types.ModuleType("rua_harness.benches.libero")
+    mod_proto = types.ModuleType("rua_harness.benches.libero.protocol")
+    mod_sim = types.ModuleType("rua_harness.benches.libero.sim")
+    mod_ctrl = types.ModuleType("rua_harness.benches.libero.control")
+    mod_proto.task_name = lambda suite, idx: f"{suite}_t{int(idx)}"  # type: ignore[attr-defined]
+    mod_proto.parse_task = lambda task: (task.rsplit("_t", 1)[0], int(task.rsplit("_t", 1)[1]))  # type: ignore[attr-defined]
+    mod_proto.official_steps = lambda task: 220  # type: ignore[attr-defined]
+    mod_sim.LiberoSim = _FromTaskSim  # type: ignore[attr-defined]
+    mod_ctrl.Robot = FakeLiberoRobot  # type: ignore[attr-defined]
+    mod_libero.protocol = mod_proto  # type: ignore[attr-defined]
+    mod_libero.sim = mod_sim  # type: ignore[attr-defined]
+    mod_libero.control = mod_ctrl  # type: ignore[attr-defined]
+
+    for name, mod in (
+        ("rua_harness", mod_pkg),
+        ("rua_harness.benches", mod_benches),
+        ("rua_harness.benches.libero", mod_libero),
+        ("rua_harness.benches.libero.protocol", mod_proto),
+        ("rua_harness.benches.libero.sim", mod_sim),
+        ("rua_harness.benches.libero.control", mod_ctrl),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    deferred_adapter = LiberoRuaHarnessAdapter.from_libero_task("libero_spatial", 0, seed=2)
+    assert from_task_tids == [], "from_libero_task must NOT construct LiberoSim on the main thread!"
+    assert deferred_adapter.sim is None
+    assert deferred_adapter.horizon == 220
+    with deferred_adapter:
+        assert deferred_adapter._thread is not None
+        assert from_task_tids == [deferred_adapter._thread.ident]
+        assert from_task_tids[0] != main_tid
+        assert deferred_adapter.sim is not None
+        assert deferred_adapter.sim.facts["seed"] == 2
+    assert deferred_adapter.sim.env.closed is True
+
+    # Eager ImportError validation still fires immediately at from_libero_task() call time!
+    monkeypatch.setitem(sys.modules, "rua_harness.benches.libero.sim", None)  # type: ignore[arg-type]
+    with pytest.raises(ImportError, match="LIBERO"):
+        LiberoRuaHarnessAdapter.from_libero_task("libero_spatial", 0, seed=0)
 
