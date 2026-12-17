@@ -1202,6 +1202,233 @@ class Sam3Segmenter:
                 break
         return prepared
 
+    def _post_segment_with_reupload(
+        self,
+        rgb: np.ndarray,
+        key: str,
+        body: dict[str, Any],
+    ) -> dict[str, Any]:
+        if self.cancel_event.is_set():
+            raise _Sam3Cancelled()
+        if not self._has(key):
+            self._upload(rgb, key)
+        status, data = self._post("/segment", body)
+        if status == 404 and data.get("error") == "unknown image":
+            if self.cancel_event.is_set():
+                raise _Sam3Cancelled()
+            self._forget(key)
+            self._upload(rgb, key)
+            status, data = self._post("/segment", body)
+        if status != 200:
+            raise RuntimeError(
+                f"SAM3 /segment failed ({status}): {data.get('error', data)}"
+            )
+        return data
+
+    def _decode_and_filter_masks(
+        self,
+        raw_entries: Sequence[dict[str, Any]],
+        *,
+        rgb: np.ndarray,
+        label: str,
+        rm: Optional[np.ndarray],
+        min_score: float,
+        max_results: Optional[int] = None,
+    ) -> list[Detection2D]:
+        h, w = rgb.shape[:2]
+        max_pixels = int(self.max_picture_share * h * w)
+        sorted_entries = sorted(
+            raw_entries,
+            key=lambda e: -float(e.get("score", 0.0)),
+        )
+        kept_masks: list[np.ndarray] = []
+        detections: list[Detection2D] = []
+        for entry in sorted_entries:
+            score = float(entry.get("score", 0.0))
+            if score < min_score:
+                continue
+            raw_mask = self._decode_mask(entry["png_b64"], h, w)
+            raw_area = int(np.count_nonzero(raw_mask))
+            if raw_area < self.min_pixels or raw_area > max_pixels:
+                continue
+            if rm is not None:
+                robot_overlap = int(np.count_nonzero(raw_mask & rm))
+                if (
+                    robot_overlap >= self.on_robot_threshold * raw_area
+                    and score < self.robot_score_threshold
+                ):
+                    continue
+                mask = raw_mask & ~rm
+                area = int(np.count_nonzero(mask))
+                if area < self.min_pixels or area > max_pixels:
+                    continue
+            else:
+                mask = raw_mask
+                area = raw_area
+            if any(_mask_iou(mask, prev) > SAME_OUTLINE_IOU for prev in kept_masks):
+                continue
+            kept_masks.append(mask)
+            raw_box = entry.get("box")
+            if rm is not None and area != raw_area:
+                bbox_2d = _mask_bbox(mask)
+            elif raw_box is not None and len(raw_box) == 4:
+                bbox_2d = (
+                    int(raw_box[0]),
+                    int(raw_box[1]),
+                    int(raw_box[2]),
+                    int(raw_box[3]),
+                )
+            else:
+                bbox_2d = _mask_bbox(mask)
+            detections.append(
+                Detection2D(
+                    label=label,
+                    mask=mask,
+                    score=score,
+                    color_rgb=_median_rgb_norm(rgb, mask),
+                    bbox_2d=bbox_2d,
+                    area=area,
+                )
+            )
+            if max_results is not None and len(detections) >= max_results:
+                break
+        return detections
+
+    def segment_prompt(
+        self,
+        frame: RGBDFrame,
+        *,
+        text: Optional[str] = None,
+        points: Optional[list[tuple[float, float]]] = None,
+        labels: Optional[list[int]] = None,
+        box: Optional[tuple[float, float, float, float]] = None,
+        min_score: float = 0.25,
+        max_results: int = 8,
+        robot_mask: Optional[np.ndarray] = None,
+        multimask: Optional[bool] = None,
+    ) -> list[Detection2D]:
+        """Run an on-demand SAM3 `/segment` prompt (text, points/labels, and/or box) on `frame`.
+
+        Matches `rua_harness/vision/sam3_client.py` and `services/sam3_server.py`:
+        - Uploads `frame.rgb` via the cached `/image` helper (auto-reuploading on 404).
+        - Sends `text`, or `points`+`labels` and/or `box` with `max_masks` and `min_score`.
+        - Filters out robot masks via `ON_ROBOT` / `ROBOT_SCORE` and strips `robot_mask` pixels.
+        - Returns real 2D `Detection2D` masks sorted by score descending.
+        """
+        if self.cancel_event.is_set():
+            return []
+        rgb = np.ascontiguousarray(np.asarray(frame.rgb, dtype=np.uint8))
+        if rgb.ndim != 3 or rgb.shape[2] != 3:
+            raise ValueError(f"Expected (H, W, 3) uint8 RGB image, got {rgb.shape}")
+        h, w = rgb.shape[:2]
+
+        eff_robot_mask = robot_mask if robot_mask is not None else frame.robot_mask
+        rm: Optional[np.ndarray] = None
+        if eff_robot_mask is not None:
+            rm = np.asarray(eff_robot_mask, dtype=bool)
+            if rm.shape != (h, w):
+                raise ValueError(f"robot_mask shape {rm.shape} != frame shape {(h, w)}")
+
+        eff_max_results = max(1, min(64, int(max_results)))
+        eff_min_score = max(0.0, min(1.0, float(min_score)))
+
+        key = sam3_image_id(rgb)
+        body: dict[str, Any] = {
+            "image_id": key,
+            "max_masks": eff_max_results,
+            "min_score": eff_min_score,
+        }
+
+        det_label: str
+        if text is not None:
+            if points is not None or labels is not None or box is not None:
+                raise ValueError("give either text, or points and/or box - not both")
+            text_clean = str(text).strip()
+            if not text_clean:
+                raise ValueError("text must be a non-empty string")
+            body["text"] = text_clean
+            det_label = text_clean
+        else:
+            if points is None and box is None:
+                raise ValueError("give text=, points=, or box=")
+            label_parts: list[str] = []
+            if points is not None:
+                try:
+                    pts_arr = np.asarray(points, dtype=np.float64)
+                except (TypeError, ValueError):
+                    pts_arr = np.zeros((0,), dtype=np.float64)
+                if pts_arr.shape == (2,):
+                    pts_arr = pts_arr[None, :]
+                if (
+                    pts_arr.ndim != 2
+                    or pts_arr.shape[1] != 2
+                    or len(pts_arr) == 0
+                    or not bool(np.all(np.isfinite(pts_arr)))
+                ):
+                    raise ValueError(f"points must be a non-empty list of (x, y), got {points!r}")
+                clamped_pts = [
+                    [
+                        min(max(float(p[0]), 0.0), float(w - 1)),
+                        min(max(float(p[1]), 0.0), float(h - 1)),
+                    ]
+                    for p in pts_arr
+                ]
+                if labels is not None:
+                    lbl_list = [int(v) for v in labels]
+                    if len(lbl_list) != len(clamped_pts) or any(v not in (0, 1) for v in lbl_list):
+                        raise ValueError(
+                            "labels must be a list of 1 (on the object) or 0 (not on it), one per point"
+                        )
+                else:
+                    lbl_list = [1] * len(clamped_pts)
+                if box is None and 1 not in lbl_list:
+                    raise ValueError(
+                        "at least one point must be positive (label 1) when there is no box"
+                    )
+                body["points"] = clamped_pts
+                body["labels"] = lbl_list
+                pos_pts = [p for p, v in zip(clamped_pts, lbl_list) if v == 1]
+                if len(clamped_pts) == 1 and pos_pts:
+                    label_parts.append(f"at ({pos_pts[0][0]:.0f}, {pos_pts[0][1]:.0f})")
+                else:
+                    label_parts.append(f"{len(pos_pts)}+/{len(clamped_pts) - len(pos_pts)}- points")
+            elif labels is not None:
+                raise ValueError("labels need points")
+
+            if box is not None:
+                try:
+                    b_arr = np.asarray(box, dtype=np.float64).reshape(-1)
+                except (TypeError, ValueError):
+                    b_arr = np.zeros((0,), dtype=np.float64)
+                if b_arr.size != 4 or not bool(np.all(np.isfinite(b_arr))):
+                    raise ValueError(f"box must be (x0, y0, x1, y1), got {box!r}")
+                x0, y0, x1, y1 = (float(b_arr[i]) for i in range(4))
+                if x1 <= x0 or y1 <= y0:
+                    raise ValueError(f"box must have x1 > x0 and y1 > y0, got {box!r}")
+                body["box"] = [x0, y0, x1, y1]
+                label_parts.append(
+                    f"box ({int(round(x0))}, {int(round(y0))})-({int(round(x1))}, {int(round(y1))})"
+                )
+
+            if multimask is not None:
+                body["multimask"] = bool(multimask)
+
+            det_label = " + ".join(label_parts)
+
+        try:
+            data = self._post_segment_with_reupload(rgb, key, body)
+        except _Sam3Cancelled:
+            return []
+
+        return self._decode_and_filter_masks(
+            data.get("masks", []),
+            rgb=rgb,
+            label=det_label,
+            rm=rm,
+            min_score=eff_min_score,
+            max_results=eff_max_results,
+        )
+
     def segment(
         self,
         frame: RGBDFrame,
@@ -1222,7 +1449,6 @@ class Sam3Segmenter:
             if rm.shape != (h, w):
                 raise ValueError(f"robot_mask shape {rm.shape} != frame shape {(h, w)}")
 
-        max_pixels = int(self.max_picture_share * h * w)
         raw_prompts = list(expected_labels) if expected_labels else list(self.default_prompts)
         prompts = self._prepare_prompts(raw_prompts)
         if not prompts:
@@ -1245,70 +1471,17 @@ class Sam3Segmenter:
                     "max_masks": self.max_masks_per_prompt,
                     "min_score": self.min_score,
                 }
-                status, data = self._post("/segment", body)
-                if status == 404 and data.get("error") == "unknown image":
-                    if self.cancel_event.is_set():
-                        return []
-                    self._forget(key)
-                    self._upload(rgb, key)
-                    status, data = self._post("/segment", body)
-                if status != 200:
-                    raise RuntimeError(
-                        f"SAM3 /segment failed ({status}): {data.get('error', data)}"
+                data = self._post_segment_with_reupload(rgb, key, body)
+                detections.extend(
+                    self._decode_and_filter_masks(
+                        data.get("masks", []),
+                        rgb=rgb,
+                        label=label,
+                        rm=rm,
+                        min_score=self.min_score,
+                        max_results=None,
                     )
-
-                raw_entries = sorted(
-                    data.get("masks", []),
-                    key=lambda e: -float(e.get("score", 0.0)),
                 )
-                kept_prompt_masks: list[np.ndarray] = []
-                for entry in raw_entries:
-                    score = float(entry.get("score", 0.0))
-                    if score < self.min_score:
-                        continue
-                    raw_mask = self._decode_mask(entry["png_b64"], h, w)
-                    raw_area = int(np.count_nonzero(raw_mask))
-                    if raw_area < self.min_pixels or raw_area > max_pixels:
-                        continue
-                    if rm is not None:
-                        robot_overlap = int(np.count_nonzero(raw_mask & rm))
-                        if (
-                            robot_overlap >= self.on_robot_threshold * raw_area
-                            and score < self.robot_score_threshold
-                        ):
-                            continue
-                        mask = raw_mask & ~rm
-                        area = int(np.count_nonzero(mask))
-                        if area < self.min_pixels or area > max_pixels:
-                            continue
-                    else:
-                        mask = raw_mask
-                        area = raw_area
-                    if any(_mask_iou(mask, prev) > SAME_OUTLINE_IOU for prev in kept_prompt_masks):
-                        continue
-                    kept_prompt_masks.append(mask)
-                    raw_box = entry.get("box")
-                    if rm is not None and area != raw_area:
-                        bbox_2d = _mask_bbox(mask)
-                    elif raw_box is not None and len(raw_box) == 4:
-                        bbox_2d = (
-                            int(raw_box[0]),
-                            int(raw_box[1]),
-                            int(raw_box[2]),
-                            int(raw_box[3]),
-                        )
-                    else:
-                        bbox_2d = _mask_bbox(mask)
-                    detections.append(
-                        Detection2D(
-                            label=label,
-                            mask=mask,
-                            score=score,
-                            color_rgb=_median_rgb_norm(rgb, mask),
-                            bbox_2d=bbox_2d,
-                            area=area,
-                        )
-                    )
         except _Sam3Cancelled:
             return []
 

@@ -32,6 +32,8 @@ import sys
 import tempfile
 import threading
 import time
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
@@ -58,6 +60,16 @@ from async_rua.contracts.types import (
     now_ns,
 )
 from async_rua.flush_guard.epoch_guard import DEFAULT_WORKSPACE_BOUNDS
+from async_rua.perception_daemon.geometry_3d import (
+    FusedObservation3D,
+    LOW_Q,
+    ROUND_RATIO,
+    ViewDetection3D,
+    back_project_mask,
+    estimate_3d_box_and_centroid,
+    estimate_surrounding_ring_z,
+    fuse_multiview_detections,
+)
 from async_rua.primitives.library import PRIMITIVE_REGISTRY
 
 logger = logging.getLogger(__name__)
@@ -75,6 +87,7 @@ def ensure_rua_harness_on_path() -> Path:
 
 ensure_rua_harness_on_path()
 
+from rua_harness.benches import pose as rua_pose  # noqa: E402
 from rua_harness.benches import results as BR  # noqa: E402
 from rua_harness.kernel.host import CallFailed, CellResult, Kernel, Stop  # noqa: E402
 from rua_harness.robot import results as RR  # noqa: E402
@@ -96,6 +109,8 @@ MAX_SPEED_MPS: float = 0.25
 MAX_WAIT_STEPS: int = 400
 #: Maximum single `wait` primitive chunk accepted by `PRIMITIVE_REGISTRY["wait"]`.
 _MAX_WAIT_PRIMITIVE_S: float = 10.0
+#: Maximum cached `(Mask, RGBDFrame)` records retained per episode (matching `rgbd.py:KEEP_MASKS`).
+_KEEP_MASKS: int = 400
 
 _GRIP_WORDS: dict[str, float] = {"open": 1.0, "close": 0.0, "closed": 0.0}
 _CAM_ALIASES: dict[str, str] = {
@@ -130,37 +145,50 @@ def _wrap_deg(deg: float) -> float:
     return math.degrees(_wrap_rad(math.radians(deg)))
 
 
-_VERTICAL_SIN_THRESH: float = math.sin(math.radians(1.0))
-
-
-def _quat_xyzw_to_yaw_deg(quat_xyzw: Sequence[float], fallback_yaw_deg: float = 0.0) -> float:
-    """Extract tool yaw (deg) from `[qx, qy, qz, qw]` without gimbal lock on LIBERO pitch=90°.
-
-    Converts `[qx, qy, qz, qw]` to the 3x3 rotation matrix ``R`` and follows
-    ``rua_harness/benches/pose.py:34-42``:
-    - When approach axis ``R[:, 0]`` is vertical (e.g. LIBERO top-down ``Rz(yaw) @ Ry(90°)``),
-      extract yaw from finger axis ``R[:, 1] = [-sin(yaw), cos(yaw), 0]`` via ``atan2(-R[0, 1], R[1, 1])``.
-    - Otherwise (tilted LIBERO poses and MuJoCoWallClockHAL ``[cos(yaw/2), sin(yaw/2), 0, 0]``),
-      extract yaw directly from ``atan2(R[1, 0], R[0, 0])``.
-    """
+def _quat_xyzw_to_rot(quat_xyzw: Sequence[float]) -> Optional[np.ndarray]:
+    """Convert unit quaternion ``[qx, qy, qz, qw]`` to a 3x3 rotation matrix."""
     if len(quat_xyzw) < 4:
-        return fallback_yaw_deg
+        return None
     qx, qy, qz, qw = (float(quat_xyzw[i]) for i in range(4))
     norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
     if norm < 1e-8:
-        return fallback_yaw_deg
+        return None
     qx, qy, qz, qw = qx / norm, qy / norm, qz / norm, qw / norm
+    return np.array(
+        [
+            [
+                1.0 - 2.0 * (qy * qy + qz * qz),
+                2.0 * (qx * qy - qw * qz),
+                2.0 * (qx * qz + qw * qy),
+            ],
+            [
+                2.0 * (qx * qy + qw * qz),
+                1.0 - 2.0 * (qx * qx + qz * qz),
+                2.0 * (qy * qz - qw * qx),
+            ],
+            [
+                2.0 * (qx * qz - qw * qy),
+                2.0 * (qy * qz + qw * qx),
+                1.0 - 2.0 * (qx * qx + qy * qy),
+            ],
+        ],
+        dtype=np.float64,
+    )
 
-    r00 = 1.0 - 2.0 * (qy * qy + qz * qz)
-    r10 = 2.0 * (qx * qy + qz * qw)
-    r01 = 2.0 * (qx * qy - qz * qw)
-    r11 = 1.0 - 2.0 * (qx * qx + qz * qz)
 
-    if math.hypot(r00, r10) < _VERTICAL_SIN_THRESH:
-        yaw = math.degrees(math.atan2(-r01, r11))
-    else:
-        yaw = math.degrees(math.atan2(r10, r00))
-    return round(_wrap_deg(yaw), 1)
+def _quat_xyzw_to_yaw_deg(quat_xyzw: Sequence[float], fallback_yaw_deg: float = 0.0) -> float:
+    """Extract tool yaw (deg) from `[qx, qy, qz, qw]` using `pose.shown_angles` (`FOLD_DEG=10°`).
+
+    Delegates to ``rua_harness.benches.pose.shown_angles(rot)`` so orientations within
+    ``FOLD_DEG = 10.0°`` of vertical fold roll into yaw (avoiding ±180° yaw jumps from
+    small 1-2° tilts off pitch=90°), while preserving exact yaw for non-vertical LIBERO
+    and MuJoCo poses (including ``[cos(yaw/2), sin(yaw/2), 0, 0]``).
+    """
+    rot = _quat_xyzw_to_rot(quat_xyzw)
+    if rot is None:
+        return fallback_yaw_deg
+    _, yaw_deg, _ = rua_pose.shown_angles(rot)
+    return round(_wrap_deg(float(yaw_deg)), 1)
 
 
 def _normalize_text(text: str) -> str:
@@ -472,6 +500,7 @@ class AsyncRobotDispatch:
         self._next_thing_id: int = 1
         self._next_mask_id: int = 1
         self._masks_by_id: dict[int, RR.Mask] = {}
+        self._mask_records: OrderedDict[int, tuple[RR.Mask, Optional[RGBDFrame]]] = OrderedDict()
 
         # Per-cell transient state (reset in `begin_cell`)
         self._cell_epoch: int = int(self.flush_guard.epoch_id)
@@ -609,6 +638,19 @@ class AsyncRobotDispatch:
                 self._cell_stop_reason = msg
                 raise Stop(msg)
             raise CallFailed("Blocked", msg)
+
+    def _default_stop_on_force_n(self) -> float:
+        """Read the flush guard's configured L2 force limit (defaulting to 8.0 N)."""
+        for attr in ("l2_force_limit_n", "_default_l2_force_limit_n", "_l2_force_limit_n"):
+            val = getattr(self.flush_guard, attr, None)
+            if (
+                isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and math.isfinite(val)
+                and val > 0.0
+            ):
+                return float(val)
+        return 8.0
 
     def _get_workspace_bounds(
         self,
@@ -991,7 +1033,7 @@ class AsyncRobotDispatch:
             name="move_to",
             args=cmd_args,
             blend_radius_m=0.0,
-            stop_on_force_n=8.0,
+            stop_on_force_n=self._default_stop_on_force_n(),
             rationale="sandbox_goto",
         )
         sim_steps_before = self._hal_sim_steps()
@@ -1111,6 +1153,7 @@ class AsyncRobotDispatch:
             or target_width_m < 0.02
             or (norm_opening < 0.5 and target_width_m < state.gripper_width - 0.002)
         )
+        force_limit_n = self._default_stop_on_force_n()
         if is_closing:
             cmd = ActionCommand(
                 cmd_id=make_id("cmd"),
@@ -1119,7 +1162,7 @@ class AsyncRobotDispatch:
                 name="grasp",
                 args={"width_m": float(target_width_m)},
                 blend_radius_m=0.0,
-                stop_on_force_n=7.0,
+                stop_on_force_n=force_limit_n,
                 rationale=f"sandbox_gripper({norm_opening:.3f})",
             )
         else:
@@ -1131,7 +1174,7 @@ class AsyncRobotDispatch:
                 name="release",
                 args={"width_m": float(open_w)},
                 blend_radius_m=0.0,
-                stop_on_force_n=8.0,
+                stop_on_force_n=force_limit_n,
                 rationale=f"sandbox_gripper({norm_opening:.3f})",
             )
 
@@ -1211,7 +1254,7 @@ class AsyncRobotDispatch:
                 name="wait",
                 args={"duration_s": float(chunk_s)},
                 blend_radius_m=0.0,
-                stop_on_force_n=8.0,
+                stop_on_force_n=self._default_stop_on_force_n(),
                 rationale=f"sandbox_wait({steps})",
             )
             t0 = time.monotonic()
@@ -1278,12 +1321,591 @@ class AsyncRobotDispatch:
     # Camera & Perception Helpers (STRICTLY ZERO GT!)
     # ------------------------------------------------------------------
 
+    def _get_sam3_segmenter(self) -> Optional[Any]:
+        """Return the active SAM3-capable segmenter (`segment_prompt`) attached to `perception`, if any."""
+        for attr in ("segmenter", "_segmenter"):
+            seg = getattr(self.perception, attr, None)
+            if seg is not None and callable(getattr(seg, "segment_prompt", None)):
+                return seg
+        return None
+
     def _get_rgbd_frames_safe(self) -> dict[str, RGBDFrame]:
         try:
             frames = self.hal.get_rgbd_frames()
-            return dict(frames) if frames else {}
+            if frames:
+                return dict(frames)
         except Exception:
-            return {}
+            pass
+        # Fallback to PerceptionDaemon's buffered RGB-D frames if HAL returned none.
+        bufs = getattr(self.perception, "_frame_buffers", None)
+        if isinstance(bufs, dict) and bufs:
+            lock = getattr(self.perception, "_lock", None)
+            try:
+                if lock is not None:
+                    with lock:
+                        return {cam: dq[-1][1] for cam, dq in bufs.items() if dq}
+                return {cam: dq[-1][1] for cam, dq in bufs.items() if dq}
+            except Exception:
+                pass
+        return {}
+
+    def _resolve_measure_cams(self, cams: Any, frames: dict[str, RGBDFrame]) -> list[str]:
+        available = list(frames.keys())
+        if cams in ("auto", "all", None):
+            preferred = [c for c in ("agentview", "wrist") if c in available]
+            return preferred + [c for c in available if c not in preferred]
+        if isinstance(cams, str):
+            return [self._resolve_cam_name(cams, available)] if available else [cams]
+        if isinstance(cams, (list, tuple)):
+            out: list[str] = []
+            for c in cams:
+                name = self._resolve_cam_name(c, available) if available else str(c)
+                if name not in out:
+                    out.append(name)
+            if not out:
+                raise CallFailed("ValueError", "measure: cams must name at least one camera")
+            return out
+        raise CallFailed("ValueError", "measure: cams must be 'auto', a camera name, or a list of camera names")
+
+    @staticmethod
+    def _missing_thing(label: str, why_missing: str, *, thing_id: int = 0) -> RR.Thing:
+        missing = RR.Thing(
+            id=int(thing_id),
+            label=label,
+            found=False,
+            why_missing=why_missing,
+        )
+        missing.pos = None
+        missing.bottom = None
+        missing.bbox = None
+        return missing
+
+    @staticmethod
+    def _grip_yaw_from_box(
+        bbox_xyz: Sequence[float],
+        quat_xyzw: Sequence[float],
+    ) -> tuple[bool, Optional[float]]:
+        bx, by = float(bbox_xyz[0]), float(bbox_xyz[1])
+        length = max(bx, by)
+        width = min(bx, by)
+        is_round = (width > 0.0 and (length / max(width, 1e-6)) < ROUND_RATIO) or abs(bx - by) < 0.012
+        if is_round:
+            return True, None
+        qz = float(quat_xyzw[2]) if len(quat_xyzw) >= 4 else 0.0
+        qw = float(quat_xyzw[3]) if len(quat_xyzw) >= 4 else 1.0
+        yaw_local_deg = math.degrees(2.0 * math.atan2(qz, qw))
+        closing_yaw = yaw_local_deg if bx >= by else yaw_local_deg + 90.0
+        while closing_yaw <= -90.0:
+            closing_yaw += 180.0
+        while closing_yaw > 90.0:
+            closing_yaw -= 180.0
+        return False, round(closing_yaw, 1)
+
+    def _register_mask(
+        self,
+        *,
+        cam_name: str,
+        label: str,
+        score: float,
+        pixels: np.ndarray,
+        frame: Optional[RGBDFrame],
+        box: Optional[tuple[int, int, int, int]] = None,
+        centroid: Optional[tuple[float, float]] = None,
+        prompt: Optional[dict[str, Any]] = None,
+    ) -> RR.Mask:
+        mask_bool = np.asarray(pixels, dtype=bool)
+        area = int(np.count_nonzero(mask_bool))
+        ys, xs = np.nonzero(mask_bool)
+        if len(xs) > 0:
+            calc_box = (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max()))
+            calc_centroid = (round(float(xs.mean()), 1), round(float(ys.mean()), 1))
+        else:
+            calc_box = (0, 0, 0, 0)
+            calc_centroid = (0.0, 0.0)
+        eff_box = (
+            (int(box[0]), int(box[1]), int(box[2]), int(box[3]))
+            if (box is not None and len(box) == 4)
+            else calc_box
+        )
+        eff_centroid = (
+            (round(float(centroid[0]), 1), round(float(centroid[1]), 1))
+            if (centroid is not None and len(centroid) == 2)
+            else calc_centroid
+        )
+        robot_share = 0.0
+        if frame is not None and frame.robot_mask is not None and area > 0:
+            rm = np.asarray(frame.robot_mask, dtype=bool)
+            if rm.shape == mask_bool.shape:
+                robot_share = round(float(np.count_nonzero(mask_bool & rm)) / float(area), 3)
+
+        mask_id = self._next_mask_id
+        self._next_mask_id += 1
+        mask = RR.Mask(
+            id=mask_id,
+            cam=cam_name,
+            label=label,
+            score=round(float(score), 3),
+            pixels=mask_bool,
+            box=eff_box,
+            centroid=eff_centroid,
+            area=area,
+            seq=self._steps_used,
+            robot_share=robot_share,
+            prompt=dict(prompt or {}),
+        )
+        # Convenience alias matching Async-RUA callers (survives HostUnpickler).
+        mask.bbox = eff_box
+        self._masks_by_id[mask_id] = mask
+        self._mask_records[mask_id] = (mask, frame)
+        while len(self._mask_records) > _KEEP_MASKS:
+            old_id, _ = self._mask_records.popitem(last=False)
+            self._masks_by_id.pop(old_id, None)
+        return mask
+
+    def _build_thing_from_3d(
+        self,
+        *,
+        label: str,
+        pos_xyz: Sequence[float],
+        bbox_xyz: Sequence[float],
+        quat_xyzw: Sequence[float],
+        masks_map: dict[str, RR.Mask],
+        views: Sequence[str],
+        other_candidates: Sequence[str] = (),
+        warning: Optional[str] = None,
+        notes: Sequence[str] = (),
+        keep_id: Optional[int] = None,
+    ) -> RR.Thing:
+        cx, cy, cz = (float(pos_xyz[0]), float(pos_xyz[1]), float(pos_xyz[2]))
+        bx, by, bz = (float(bbox_xyz[0]), float(bbox_xyz[1]), float(bbox_xyz[2]))
+        top_z = round(cz + 0.5 * bz, 4)
+        bottom_z = round(cz - 0.5 * bz, 4)
+        length = round(max(bx, by), 4)
+        width = round(min(bx, by), 4)
+        height = round(bz, 4)
+        is_round, grip_yaw = self._grip_yaw_from_box((bx, by, bz), quat_xyzw)
+
+        if keep_id is not None and int(keep_id) > 0:
+            thing_id = int(keep_id)
+        else:
+            thing_id = self._next_thing_id
+            self._next_thing_id += 1
+
+        center_xyz = (round(cx, 4), round(cy, 4), round(cz, 4))
+        view_list = list(views) if views else list(masks_map.keys())
+        thing = RR.Thing(
+            id=thing_id,
+            label=label,
+            found=True,
+            center_xyz=center_xyz,
+            top=top_z,
+            size=(length, width, height),
+            grip_yaw=grip_yaw,
+            on="table" if abs(bottom_z - self.table_z) < 0.015 else f"z {bottom_z:.3f}",
+            on_z=bottom_z,
+            views=view_list,
+            warning=warning,
+            candidates=list(other_candidates[:4]),
+            masks=RR.Views(masks_map),
+            seq=self._steps_used,
+            round=is_round,
+            notes=list(notes),
+            step=self._steps_used,
+        )
+        thing.pos = center_xyz
+        thing.bottom = bottom_z
+        thing.bbox = (round(bx, 4), round(by, 4), round(bz, 4))
+        self._things_by_id[thing_id] = thing
+        return thing
+
+    def _sort_fused_by_hint(
+        self,
+        fused: list[FusedObservation3D],
+        pos_hint: Optional[str],
+        near_xyz: Optional[Sequence[float]] = None,
+    ) -> list[FusedObservation3D]:
+        if len(fused) <= 1:
+            return fused
+        ordered = list(fused)
+        if near_xyz is not None:
+            ref = (float(near_xyz[0]), float(near_xyz[1]), float(near_xyz[2]))
+            ordered.sort(key=lambda o: (math.dist(o.pos_xyz, ref), -o.conf))
+            return ordered
+        if pos_hint is not None:
+            if pos_hint == "left":
+                ordered.sort(key=lambda o: (float(o.pos_xyz[1]), -o.conf))
+            elif pos_hint == "right":
+                ordered.sort(key=lambda o: (-float(o.pos_xyz[1]), -o.conf))
+            elif pos_hint in ("front", "near"):
+                ordered.sort(key=lambda o: (-float(o.pos_xyz[0]), -o.conf))
+            elif pos_hint in ("back", "far", "rear"):
+                ordered.sort(key=lambda o: (float(o.pos_xyz[0]), -o.conf))
+            elif pos_hint in ("top", "upper"):
+                ordered.sort(key=lambda o: (-float(o.pos_xyz[2]), -o.conf))
+            elif pos_hint in ("bottom", "lower"):
+                ordered.sort(key=lambda o: (float(o.pos_xyz[2]), -o.conf))
+            elif pos_hint in ("nearest", "closest"):
+                eef = self.hal.get_state().eef_pose[:3]
+                eef_pt = (float(eef[0]), float(eef[1]), float(eef[2]))
+                ordered.sort(key=lambda o: (math.dist(o.pos_xyz, eef_pt), -o.conf))
+            else:
+                ordered.sort(key=lambda o: (-o.conf, -len(o.views), -o.num_points))
+            return ordered
+        ordered.sort(key=lambda o: (-o.conf, -len(o.views), -o.num_points))
+        return ordered
+
+    def _resolve_mask_entry(
+        self,
+        item: Any,
+        frames: dict[str, RGBDFrame],
+    ) -> tuple[
+        Optional[RR.Mask],
+        Optional[np.ndarray],
+        str,
+        Optional[RGBDFrame],
+        str,
+        float,
+    ]:
+        cached_mask: Optional[RR.Mask] = None
+        cached_frame: Optional[RGBDFrame] = None
+        mask_obj: Optional[RR.Mask] = None
+        pixels: Optional[np.ndarray] = None
+        cam_name = "agentview"
+        label = "mask"
+        score = 1.0
+
+        if isinstance(item, RR.Mask):
+            mask_obj = item
+            rec = self._mask_records.get(int(item.id))
+            if rec is not None:
+                cached_mask, cached_frame = rec
+            if item.pixels is not None:
+                pixels = np.asarray(item.pixels, dtype=bool)
+            elif cached_mask is not None and cached_mask.pixels is not None:
+                pixels = np.asarray(cached_mask.pixels, dtype=bool)
+            cam_name = item.cam or (cached_mask.cam if cached_mask is not None else "agentview")
+            label = item.label or (cached_mask.label if cached_mask is not None else f"mask#{item.id}")
+            score = float(item.score)
+        elif isinstance(item, dict):
+            raw_id = item.get("mask_id", item.get("id"))
+            if raw_id is not None and not isinstance(raw_id, bool):
+                try:
+                    rec = self._mask_records.get(int(raw_id))
+                    if rec is not None:
+                        cached_mask, cached_frame = rec
+                except (TypeError, ValueError):
+                    pass
+            if item.get("pixels") is not None:
+                pixels = np.asarray(item["pixels"], dtype=bool)
+            elif cached_mask is not None and cached_mask.pixels is not None:
+                pixels = np.asarray(cached_mask.pixels, dtype=bool)
+            cam_name = str(item.get("cam") or (cached_mask.cam if cached_mask is not None else "agentview"))
+            label = str(item.get("label") or (cached_mask.label if cached_mask is not None else f"mask#{raw_id}"))
+            score = float(item.get("score", cached_mask.score if cached_mask is not None else 1.0))
+            mask_obj = cached_mask
+        elif isinstance(item, (int, np.integer)) and not isinstance(item, bool):
+            rec = self._mask_records.get(int(item))
+            if rec is None:
+                raise CallFailed("ValueError", f"measure: unknown mask_id {int(item)}")
+            cached_mask, cached_frame = rec
+            mask_obj = cached_mask
+            pixels = np.asarray(cached_mask.pixels, dtype=bool) if cached_mask.pixels is not None else None
+            cam_name = cached_mask.cam
+            label = cached_mask.label
+            score = float(cached_mask.score)
+
+        frame = cached_frame
+        if frame is None and frames:
+            if cam_name in frames:
+                frame = frames[cam_name]
+            else:
+                mapped = _CAM_ALIASES.get(cam_name.strip().lower(), cam_name.strip().lower())
+                if mapped in frames:
+                    cam_name = mapped
+                    frame = frames[mapped]
+        return mask_obj, pixels, cam_name, frame, label, score
+
+    def _measure_mask_items(
+        self,
+        items: Sequence[Any],
+        frames: dict[str, RGBDFrame],
+        objects: Sequence[SceneObject],
+        *,
+        cams: Any = "auto",
+        keep_id: Optional[int] = None,
+    ) -> RR.Thing:
+        resolved = [self._resolve_mask_entry(it, frames) for it in items]
+        if not resolved:
+            return self._missing_thing("mask", "empty mask list", thing_id=keep_id or 0)
+
+        # If multiple masks share a camera (e.g. a MaskList returned by `find(cam, ...)`),
+        # measure the top-ranked mask rather than merging distinct objects from one view.
+        if len(resolved) > 1:
+            seen_cams = {entry[2] for entry in resolved}
+            if len(seen_cams) < len(resolved):
+                resolved = resolved[:1]
+
+        primary_label = resolved[0][4]
+        clouds: list[np.ndarray] = []
+        cam_origins: list[np.ndarray] = []
+        ring_zs: list[float] = []
+        masks_map: dict[str, RR.Mask] = {}
+        had_depth_frame = False
+
+        for mask_obj, pixels, cam_name, frame, label, score in resolved:
+            if frame is not None and frame.depth is not None and pixels is not None:
+                if pixels.ndim == 2 and pixels.shape == tuple(frame.depth.shape[:2]):
+                    had_depth_frame = True
+                    pts = back_project_mask(
+                        pixels,
+                        frame.depth,
+                        frame.calibration,
+                        robot_mask=frame.robot_mask,
+                    )
+                    if len(pts) > 0:
+                        clouds.append(pts)
+                        cam_origins.append(
+                            np.asarray(frame.calibration.extrinsic_c2w, dtype=np.float64)[:3, 3]
+                        )
+                        rz = estimate_surrounding_ring_z(
+                            pixels,
+                            frame.depth,
+                            frame.calibration,
+                            robot_mask=frame.robot_mask,
+                        )
+                        if rz is not None and math.isfinite(rz):
+                            ring_zs.append(float(rz))
+                        if mask_obj is not None:
+                            masks_map[cam_name] = mask_obj
+                        else:
+                            masks_map[cam_name] = self._register_mask(
+                                cam_name=cam_name,
+                                label=label,
+                                score=score,
+                                pixels=pixels,
+                                frame=frame,
+                            )
+
+        if clouds:
+            all_pts = np.concatenate(clouds, axis=0)
+            z_lo_raw = float(np.percentile(all_pts[:, 2], LOW_Q))
+            eff_table_z = self.table_z
+            if ring_zs:
+                eff_table_z = min(eff_table_z, min(ring_zs))
+            elif z_lo_raw < eff_table_z:
+                eff_table_z = z_lo_raw
+
+            is_holding = False
+            gripper_xy: Optional[tuple[float, float]] = None
+            try:
+                st = self.hal.get_state()
+                is_holding = bool(st.is_holding_object)
+                if len(st.eef_pose) >= 2:
+                    gripper_xy = (float(st.eef_pose[0]), float(st.eef_pose[1]))
+            except Exception:
+                pass
+
+            pos_xyz, bbox_xyz, quat_xyzw = estimate_3d_box_and_centroid(
+                all_pts,
+                camera_origins=cam_origins,
+                ring_zs=ring_zs,
+                table_z=eff_table_z,
+                is_flat_hint=primary_label.endswith(("_zone", "_pad")),
+                is_holding_object=is_holding,
+                gripper_xy=gripper_xy,
+            )
+            warning = (
+                f"only {len(all_pts)} depth points: measure again closer or from another camera"
+                if len(all_pts) < 30
+                else None
+            )
+            return self._build_thing_from_3d(
+                label=primary_label,
+                pos_xyz=pos_xyz,
+                bbox_xyz=bbox_xyz,
+                quat_xyzw=quat_xyzw,
+                masks_map=masks_map,
+                views=list(masks_map.keys()),
+                warning=warning,
+                keep_id=keep_id,
+            )
+
+        if had_depth_frame:
+            return self._missing_thing(
+                primary_label,
+                "the outline has no valid depth readings off the robot",
+                thing_id=keep_id or 0,
+            )
+
+        # Pure mock fallback (only when NO RGB-D frame/depth exists at all).
+        matches = self._match_scene_objects(primary_label, objects)
+        if matches:
+            return self._scene_object_to_thing(matches[0], frames, matches[1:], cams=cams)
+        return self._missing_thing(
+            primary_label,
+            f"no tracked object or depth frame matching mask '{primary_label}'",
+            thing_id=keep_id or 0,
+        )
+
+    def _measure_text_with_sam3(
+        self,
+        query: str,
+        sam3: Any,
+        frames: dict[str, RGBDFrame],
+        objects: Sequence[SceneObject],
+        *,
+        cams: Any = "auto",
+        near_xyz: Optional[Sequence[float]] = None,
+        keep_id: Optional[int] = None,
+    ) -> RR.Thing:
+        cam_names = self._resolve_measure_cams(cams, frames)
+        cam_frames = [(c, frames[c]) for c in cam_names if c in frames and frames[c].depth is not None]
+        if not cam_frames:
+            return self._missing_thing(
+                query,
+                "no live RGB-D frames available for on-demand SAM3 measurement",
+                thing_id=keep_id or 0,
+            )
+
+        sem_tokens, pos_hint = _parse_query_tokens(query)
+        robot_state: Optional[RobotState] = None
+        try:
+            robot_state = self.hal.get_state()
+        except Exception:
+            pass
+
+        def _run_prompt(
+            prompt_text: str,
+        ) -> tuple[list[FusedObservation3D], list[tuple[str, RGBDFrame, Any, np.ndarray]]]:
+            def _seg_one(cam_name: str, frame: RGBDFrame) -> tuple[str, RGBDFrame, list[Any]]:
+                dets = sam3.segment_prompt(
+                    frame,
+                    text=prompt_text,
+                    min_score=0.25,
+                    max_results=8,
+                )
+                return cam_name, frame, dets
+
+            per_cam_results: list[tuple[str, RGBDFrame, list[Any]]] = []
+            try:
+                if len(cam_frames) > 1:
+                    with ThreadPoolExecutor(max_workers=len(cam_frames)) as pool:
+                        futs = [pool.submit(_seg_one, c, fr) for c, fr in cam_frames]
+                        for fut in futs:
+                            per_cam_results.append(fut.result())
+                else:
+                    per_cam_results.append(_seg_one(cam_frames[0][0], cam_frames[0][1]))
+            except (ConnectionError, RuntimeError) as exc:
+                raise CallFailed("RobotError", f"SAM3 measure failed: {exc}") from None
+
+            view_dets: list[ViewDetection3D] = []
+            raw_entries: list[tuple[str, RGBDFrame, Any, np.ndarray]] = []
+            for cam_name, frame, dets in per_cam_results:
+                cam_origin = np.asarray(frame.calibration.extrinsic_c2w, dtype=np.float64)[:3, 3]
+                for det in dets:
+                    pts = back_project_mask(
+                        det.mask,
+                        frame.depth,
+                        frame.calibration,
+                        robot_mask=frame.robot_mask,
+                    )
+                    if len(pts) == 0:
+                        continue
+                    ring_z = estimate_surrounding_ring_z(
+                        det.mask,
+                        frame.depth,
+                        frame.calibration,
+                        robot_mask=frame.robot_mask,
+                    )
+                    view_dets.append(
+                        ViewDetection3D(
+                            cam_name=cam_name,
+                            label=query.strip(),
+                            score=det.score,
+                            color_rgb=det.color_rgb,
+                            points_world=pts,
+                            camera_origin=cam_origin,
+                            ring_z=ring_z,
+                            area_px=det.area,
+                        )
+                    )
+                    raw_entries.append((cam_name, frame, det, np.median(pts, axis=0)))
+
+            if not view_dets:
+                return [], []
+
+            ring_vals = [
+                float(d.ring_z)
+                for d in view_dets
+                if d.ring_z is not None and math.isfinite(d.ring_z)
+            ]
+            if ring_vals:
+                eff_table_z = min(self.table_z, min(ring_vals))
+            else:
+                z_los = [float(np.percentile(d.points_world[:, 2], LOW_Q)) for d in view_dets]
+                eff_table_z = min(self.table_z, min(z_los))
+
+            fused = fuse_multiview_detections(
+                view_dets,
+                table_z=eff_table_z,
+                robot_state=robot_state,
+                existing_objects=objects,
+            )
+            return fused, raw_entries
+
+        prompt_used = query.strip()
+        fused, raw_entries = _run_prompt(prompt_used)
+        if not fused and pos_hint is not None:
+            sem_query = " ".join(sem_tokens).strip()
+            if sem_query and sem_query.lower() != prompt_used.lower():
+                prompt_used = sem_query
+                fused, raw_entries = _run_prompt(prompt_used)
+
+        if not fused:
+            return self._missing_thing(
+                query.strip(),
+                f"SAM3 outlined no '{query.strip()}' in {', '.join(c for c, _ in cam_frames)}",
+                thing_id=keep_id or 0,
+            )
+
+        ordered = self._sort_fused_by_hint(fused, pos_hint, near_xyz=near_xyz)
+        chosen = ordered[0]
+        others = ordered[1:]
+
+        masks_map: dict[str, RR.Mask] = {}
+        chosen_pos = np.asarray(chosen.pos_xyz, dtype=np.float64)
+        for cname in chosen.views:
+            cam_cands = [e for e in raw_entries if e[0] == cname]
+            if not cam_cands:
+                continue
+            _, fr, det, _ = min(
+                cam_cands,
+                key=lambda e: float(np.linalg.norm(e[3] - chosen_pos)),
+            )
+            masks_map[cname] = self._register_mask(
+                cam_name=cname,
+                label=query.strip(),
+                score=det.score,
+                pixels=det.mask,
+                frame=fr,
+                box=det.bbox_2d,
+                prompt={"text": prompt_used},
+            )
+
+        cand_lines = [
+            f"'{c.label}' at ({c.pos_xyz[0]:.3f}, {c.pos_xyz[1]:.3f}, {c.pos_xyz[2]:.3f})"
+            for c in others[:4]
+        ]
+        return self._build_thing_from_3d(
+            label=query.strip(),
+            pos_xyz=chosen.pos_xyz,
+            bbox_xyz=chosen.bbox_xyz,
+            quat_xyzw=chosen.quat_xyzw,
+            masks_map=masks_map,
+            views=list(chosen.views),
+            other_candidates=cand_lines,
+            keep_id=keep_id,
+        )
 
     def _resolve_cam_name(self, cam: Any, available: Sequence[str]) -> str:
         if not isinstance(cam, str) or not cam.strip():
@@ -1395,23 +2017,15 @@ class AsyncRobotDispatch:
         x1 = max(x0, min(w - 1, x1))
         y1 = max(y0, min(h - 1, y1))
         mask_bool[y0 : y1 + 1, x0 : x1 + 1] = True
-        area = int(mask_bool.sum())
-
-        mask_id = self._next_mask_id
-        self._next_mask_id += 1
-        mask = RR.Mask(
-            id=mask_id,
-            cam=cam_name,
+        return self._register_mask(
+            cam_name=cam_name,
             label=obj.label,
-            score=round(float(obj.conf), 3),
+            score=float(obj.conf),
             pixels=mask_bool,
+            frame=frame,
             box=(x0, y0, x1, y1),
-            centroid=(round(float(cx), 1), round(float(cy), 1)),
-            area=area,
-            seq=self._steps_used,
+            centroid=(float(cx), float(cy)),
         )
-        self._masks_by_id[mask_id] = mask
-        return mask
 
     def _scene_object_to_thing(
         self,
@@ -1616,44 +2230,107 @@ class AsyncRobotDispatch:
     def _rpc_measure(self, target: Any, *, cams: Any = "auto") -> RR.Thing:
         objects, _ = self.perception.get_scene_objects()
         frames = self._get_rgbd_frames_safe()
+        sam3 = self._get_sam3_segmenter()
 
         # Case 1: Re-measuring a previously measured Thing.
         if isinstance(target, RR.Thing):
+            if sam3 is not None and frames:
+                lbl = (target.label or "").strip()
+                is_semantic = bool(
+                    lbl
+                    and not lbl.startswith(("at (", "box (", "point@"))
+                    and "+/" not in lbl
+                )
+                if is_semantic:
+                    return self._measure_text_with_sam3(
+                        lbl,
+                        sam3,
+                        frames,
+                        objects,
+                        cams=cams,
+                        near_xyz=target.center_xyz,
+                        keep_id=target.id,
+                    )
+                if target.center_xyz is not None:
+                    cam_names = self._resolve_measure_cams(cams, frames)
+                    click_masks: list[RR.Mask] = []
+                    for cname in cam_names:
+                        fr = frames.get(cname)
+                        if fr is None or fr.depth is None:
+                            continue
+                        px = _project_world_point(target.center_xyz, fr.calibration)
+                        if px is None:
+                            continue
+                        try:
+                            dets = sam3.segment_prompt(
+                                fr,
+                                points=[px],
+                                labels=[1],
+                                min_score=0.0,
+                                max_results=3,
+                            )
+                        except (ConnectionError, RuntimeError) as exc:
+                            raise CallFailed("RobotError", f"SAM3 measure failed: {exc}") from None
+                        if not dets:
+                            continue
+                        h, w = fr.rgb.shape[:2]
+                        xi = min(max(int(round(px[0])), 0), w - 1)
+                        yi = min(max(int(round(px[1])), 0), h - 1)
+                        covering = [d for d in dets if bool(d.mask[yi, xi])]
+                        chosen_det = covering[0] if covering else dets[0]
+                        click_masks.append(
+                            self._register_mask(
+                                cam_name=cname,
+                                label=target.label,
+                                score=chosen_det.score,
+                                pixels=chosen_det.mask,
+                                frame=fr,
+                                box=chosen_det.bbox_2d,
+                                prompt={"points": [px], "labels": [1]},
+                            )
+                        )
+                    if click_masks:
+                        return self._measure_mask_items(
+                            click_masks,
+                            frames,
+                            objects,
+                            cams=cams,
+                            keep_id=target.id,
+                        )
+                    return self._missing_thing(
+                        target.label,
+                        f"nothing outlined where Thing#{target.id} was",
+                        thing_id=target.id,
+                    )
+
             matches = self._match_scene_objects(target.label, objects)
             if matches and target.center_xyz is not None:
                 prev = target.center_xyz
                 matches.sort(key=lambda o: math.dist(o.pos_xyz, prev))
             if matches:
                 return self._scene_object_to_thing(matches[0], frames, matches[1:], cams=cams)
-            missing = RR.Thing(
-                id=target.id,
-                label=target.label,
-                found=False,
-                why_missing=f"no tracked object matching '{target.label}'",
+            return self._missing_thing(
+                target.label,
+                f"no tracked object matching '{target.label}'",
+                thing_id=target.id,
             )
-            missing.pos = None
-            missing.bottom = None
-            missing.bbox = None
-            return missing
 
-        # Case 2: Measuring a Mask (or list of Masks).
+        # Case 2: Measuring a Mask, mask_id, mask dict, or sequence of Masks — ALWAYS back-project real pixels!
         if isinstance(target, RR.Mask):
-            matches = self._match_scene_objects(target.label, objects)
-            if matches:
-                return self._scene_object_to_thing(matches[0], frames, matches[1:], cams=cams)
-            missing = RR.Thing(
-                id=0,
-                label=target.label,
-                found=False,
-                why_missing=f"no tracked object matching mask '{target.label}'",
-            )
-            missing.pos = None
-            missing.bottom = None
-            missing.bbox = None
-            return missing
+            return self._measure_mask_items([target], frames, objects, cams=cams)
 
-        if isinstance(target, (list, tuple)) and target and isinstance(target[0], RR.Mask):
-            return self._rpc_measure(target[0], cams=cams)
+        if isinstance(target, dict) and any(k in target for k in ("pixels", "mask_id", "id")):
+            return self._measure_mask_items([target], frames, objects, cams=cams)
+
+        if isinstance(target, (int, np.integer)) and not isinstance(target, bool):
+            return self._measure_mask_items([int(target)], frames, objects, cams=cams)
+
+        if isinstance(target, (list, tuple)) and target and all(
+            isinstance(m, RR.Mask)
+            or (isinstance(m, dict) and any(k in m for k in ("pixels", "mask_id", "id")))
+            for m in target
+        ):
+            return self._measure_mask_items(target, frames, objects, cams=cams)
 
         # Case 3: Measuring by pixel `(cam, (x, y))`.
         if (
@@ -1663,6 +2340,50 @@ class AsyncRobotDispatch:
             and isinstance(target[1], (list, tuple))
             and len(target[1]) == 2
         ):
+            if sam3 is not None and frames:
+                cam_name = self._resolve_cam_name(target[0], list(frames.keys()))
+                frame = frames[cam_name]
+                try:
+                    px_x, px_y = float(target[1][0]), float(target[1][1])
+                except (TypeError, ValueError, IndexError):
+                    raise CallFailed(
+                        "ValueError", "measure((cam, (x, y))): (x, y) must be two numbers"
+                    ) from None
+                if not (math.isfinite(px_x) and math.isfinite(px_y)):
+                    raise CallFailed(
+                        "ValueError", "measure((cam, (x, y))): (x, y) must be finite numbers"
+                    )
+                try:
+                    dets = sam3.segment_prompt(
+                        frame,
+                        points=[(px_x, px_y)],
+                        labels=[1],
+                        min_score=0.0,
+                        max_results=3,
+                    )
+                except (ConnectionError, RuntimeError) as exc:
+                    raise CallFailed("RobotError", f"SAM3 measure failed: {exc}") from None
+                if dets:
+                    h, w = frame.rgb.shape[:2]
+                    xi = min(max(int(round(px_x)), 0), w - 1)
+                    yi = min(max(int(round(px_y)), 0), h - 1)
+                    covering = [d for d in dets if bool(d.mask[yi, xi])]
+                    chosen_det = covering[0] if covering else dets[0]
+                    mask_obj = self._register_mask(
+                        cam_name=cam_name,
+                        label=chosen_det.label,
+                        score=chosen_det.score,
+                        pixels=chosen_det.mask,
+                        frame=frame,
+                        box=chosen_det.bbox_2d,
+                        prompt={"points": [(px_x, px_y)], "labels": [1]},
+                    )
+                    return self._measure_mask_items([mask_obj], frames, objects, cams=cams)
+                return self._missing_thing(
+                    f"at ({px_x:.0f}, {px_y:.0f})",
+                    f"SAM3 outlines no object at ({px_x:.0f}, {px_y:.0f}) in {cam_name}",
+                )
+
             spot = self._rpc_to_world(target[0], target[1])
             if spot.xyz is not None and objects:
                 nearest = min(objects, key=lambda o: math.dist(o.pos_xyz, spot.xyz))
@@ -1689,29 +2410,39 @@ class AsyncRobotDispatch:
                 thing.bbox = (0.04, 0.04, 0.04)
                 self._things_by_id[thing_id] = thing
                 return thing
-            missing = RR.Thing(id=0, label=str(target), found=False, why_missing="depth unavailable at pixel")
-            missing.pos = None
-            missing.bottom = None
-            missing.bbox = None
-            return missing
+            return self._missing_thing(str(target), "depth unavailable at pixel")
 
         # Case 4: Semantic string query.
         if not isinstance(target, str) or not target.strip():
-            raise CallFailed("ValueError", "measure(target): target must be a description, Mask, Thing, or (cam, (x, y))")
+            raise CallFailed(
+                "ValueError",
+                "measure(target): target must be a description, Mask, Thing, or (cam, (x, y))",
+            )
+
+        if sam3 is not None and frames:
+            raw_norm = _normalize_text(target)
+            sem_tokens, pos_hint = _parse_query_tokens(target)
+            cur_ns = now_ns()
+            fresh_exact = [
+                obj
+                for obj in objects
+                if obj.status == "tracked"
+                and float(obj.conf) >= 0.5
+                and int(obj.age_ms) <= 2000
+                and (int(obj.last_seen_ns) == 0 or (cur_ns - int(obj.last_seen_ns)) <= 2_500_000_000)
+                and _score_label_match(sem_tokens, raw_norm, obj.label) >= 98.0
+            ]
+            if len(fresh_exact) == 1 and pos_hint is None:
+                return self._scene_object_to_thing(fresh_exact[0], frames, cams=cams)
+            return self._measure_text_with_sam3(target, sam3, frames, objects, cams=cams)
 
         matches = self._match_scene_objects(target, objects)
         if not matches:
             avail = ", ".join(sorted({o.label for o in objects})) or "none"
-            missing = RR.Thing(
-                id=0,
-                label=target,
-                found=False,
-                why_missing=f"no perceived object matching '{target}' (currently visible: {avail})",
+            return self._missing_thing(
+                target,
+                f"no perceived object matching '{target}' (currently visible: {avail})",
             )
-            missing.pos = None
-            missing.bottom = None
-            missing.bbox = None
-            return missing
 
         return self._scene_object_to_thing(matches[0], frames, matches[1:], cams=cams)
 
@@ -1725,12 +2456,11 @@ class AsyncRobotDispatch:
         labels: Any = None,
         box: Any = None,
     ) -> RR.MaskList:
-        del points, labels
         frames = self._get_rgbd_frames_safe()
         available = list(frames.keys()) or ["agentview"]
 
         # Convenience: allow `robot.find("red_cube")` if first arg isn't a camera name.
-        if text is None and at is None and box is None and isinstance(cam, str):
+        if text is None and at is None and points is None and box is None and isinstance(cam, str):
             low = cam.strip().lower()
             if cam not in available and low not in _CAM_ALIASES:
                 text = cam
@@ -1738,13 +2468,148 @@ class AsyncRobotDispatch:
 
         cam_name = self._resolve_cam_name(cam, available)
         frame = frames.get(cam_name)
+        sam3 = self._get_sam3_segmenter()
+
+        # On-demand SAM3 segmentation directly on the live rendered RGB frame!
+        if sam3 is not None and frame is not None:
+            if text is not None and any(v is not None for v in (at, points, labels, box)):
+                raise CallFailed(
+                    "ValueError",
+                    "find: give text, or at= / points= / box= (not text together with them)",
+                )
+            text_arg: Optional[str] = None
+            pts_arg: Optional[list[tuple[float, float]]] = None
+            lbls_arg: Optional[list[int]] = None
+            box_arg: Optional[tuple[float, float, float, float]] = None
+            prompt_meta: dict[str, Any] = {}
+
+            if text is not None:
+                if not isinstance(text, str) or not text.strip():
+                    raise CallFailed("ValueError", "find: text must be a non-empty string")
+                text_arg = text.strip()
+                prompt_meta["text"] = text_arg
+            else:
+                if at is not None:
+                    if points is not None:
+                        raise CallFailed("ValueError", "find: give at= or points=, not both")
+                    try:
+                        ax, ay = float(at[0]), float(at[1])
+                    except (TypeError, ValueError, IndexError):
+                        raise CallFailed("ValueError", "find: at=(x, y) must be two pixel numbers") from None
+                    if not (math.isfinite(ax) and math.isfinite(ay)):
+                        raise CallFailed("ValueError", "find: at=(x, y) must be finite numbers")
+                    pts_arg = [(ax, ay)]
+                    lbls_arg = [1]
+                elif points is not None:
+                    try:
+                        pts_arr = np.asarray(points, dtype=np.float64)
+                    except (TypeError, ValueError):
+                        pts_arr = np.zeros((0,), dtype=np.float64)
+                    if pts_arr.shape == (2,):
+                        pts_arr = pts_arr[None, :]
+                    if (
+                        pts_arr.ndim != 2
+                        or pts_arr.shape[1] != 2
+                        or len(pts_arr) == 0
+                        or not bool(np.all(np.isfinite(pts_arr)))
+                    ):
+                        raise CallFailed("ValueError", "find: points must be [(x, y), ...] pixel coordinates")
+                    pts_arg = [(float(p[0]), float(p[1])) for p in pts_arr]
+                    if labels is not None:
+                        try:
+                            lbls_arg = [int(v) for v in labels]
+                        except (TypeError, ValueError):
+                            raise CallFailed("ValueError", "find: labels must be 1 or 0 per point") from None
+                        if len(lbls_arg) != len(pts_arg) or any(v not in (0, 1) for v in lbls_arg):
+                            raise CallFailed(
+                                "ValueError",
+                                "find: labels are one 1 (on the object) or 0 (not on it) per point",
+                            )
+                    else:
+                        lbls_arg = [1] * len(pts_arg)
+                elif labels is not None:
+                    raise CallFailed("ValueError", "find: labels require points")
+
+                if box is not None:
+                    try:
+                        b_arr = np.asarray(box, dtype=np.float64).reshape(-1)
+                    except (TypeError, ValueError):
+                        b_arr = np.zeros((0,), dtype=np.float64)
+                    if (
+                        b_arr.size != 4
+                        or not bool(np.all(np.isfinite(b_arr)))
+                        or float(b_arr[2]) <= float(b_arr[0])
+                        or float(b_arr[3]) <= float(b_arr[1])
+                    ):
+                        raise CallFailed(
+                            "ValueError", "find: box must be (x0, y0, x1, y1) with x1 > x0 and y1 > y0"
+                        )
+                    box_arg = (float(b_arr[0]), float(b_arr[1]), float(b_arr[2]), float(b_arr[3]))
+
+                if pts_arg is None and box_arg is None:
+                    raise CallFailed(
+                        "ValueError",
+                        "find: give text, at=(x, y), points=[(x, y), ...] or box=(x0, y0, x1, y1)",
+                    )
+                if pts_arg is not None:
+                    prompt_meta["points"] = pts_arg
+                    prompt_meta["labels"] = lbls_arg
+                if box_arg is not None:
+                    prompt_meta["box"] = box_arg
+
+            try:
+                dets = sam3.segment_prompt(
+                    frame,
+                    text=text_arg,
+                    points=pts_arg,
+                    labels=lbls_arg,
+                    box=box_arg,
+                    min_score=0.25 if text_arg is not None else 0.0,
+                    max_results=8,
+                )
+            except ValueError as exc:
+                raise CallFailed("ValueError", str(exc)) from None
+            except (ConnectionError, RuntimeError) as exc:
+                raise CallFailed("RobotError", f"SAM3 find failed: {exc}") from None
+
+            masks = [
+                self._register_mask(
+                    cam_name=cam_name,
+                    label=det.label,
+                    score=det.score,
+                    pixels=det.mask,
+                    frame=frame,
+                    box=det.bbox_2d,
+                    prompt=prompt_meta,
+                )
+                for det in dets
+            ]
+            return RR.MaskList(masks)
+
+        # Fallback (no Sam3Segmenter active, e.g. ColorDepthSegmenter or MockPerceptionSource).
         objects, _ = self.perception.get_scene_objects()
+        eff_at = at
+        if eff_at is None and points is not None:
+            try:
+                pts_arr = np.asarray(points, dtype=np.float64)
+                if pts_arr.shape == (2,):
+                    eff_at = (float(pts_arr[0]), float(pts_arr[1]))
+                elif pts_arr.ndim == 2 and pts_arr.shape[1] == 2 and len(pts_arr) > 0:
+                    pos_idx = 0
+                    if labels is not None:
+                        for i, v in enumerate(labels):
+                            if int(v) == 1:
+                                pos_idx = i
+                                break
+                    eff_at = (float(pts_arr[pos_idx, 0]), float(pts_arr[pos_idx, 1]))
+            except (TypeError, ValueError):
+                pass
 
         matched: list[SceneObject]
         if isinstance(text, str) and text.strip():
             matched = self._match_scene_objects(text, objects)
-        elif at is not None and frame is not None:
-            spot = self._rpc_to_world(cam_name, at)
+        elif eff_at is not None and frame is not None:
+            spot = self._rpc_to_world(cam_name, eff_at)
             if spot.xyz is not None and objects:
                 matched = sorted(objects, key=lambda o: math.dist(o.pos_xyz, spot.xyz))[:1]
             else:
@@ -1752,7 +2617,7 @@ class AsyncRobotDispatch:
         else:
             matched = list(objects)
 
-        masks: list[RR.Mask] = []
+        masks = []
         for obj in matched:
             m = self._build_mask_for_object(obj, cam_name, frame)
             if box is not None and len(box) == 4:
