@@ -7,6 +7,10 @@
 # - Non-thinking mode (`enable_thinking=false`)
 # - Optional FP8 quantization: `FP8_QUANT=0` (off, default), `fp8` (upstream),
 #   or `fp8_per_tensor` (local patched vLLM)
+# - CUDA Graphs enabled by default (`ENFORCE_EAGER=0`) with compact low-VRAM
+#   capture sizes (`CUDAGRAPH_CAPTURE_SIZES=1,2,4,8`) when `SPEC_METHOD != dflash`
+#   so 27B FP8 + SAM3 fit comfortably in 48 GB VRAM; set `ENFORCE_EAGER=1` to
+#   force eager mode.
 # - Does NOT touch or disturb any other repository or running services on the host.
 set -euo pipefail
 
@@ -61,10 +65,31 @@ case "$FP8_QUANT" in
     EXTRA_FLAGS+=(--quantization fp8)
     ;;
   fp8_per_tensor|1)
-    EXTRA_FLAGS+=(--quantization fp8_per_tensor --enforce-eager)
+    EXTRA_FLAGS+=(--quantization fp8_per_tensor)
     ;;
   *)
     echo "Error: unknown FP8_QUANT='$FP8_QUANT' (expected: 0 | fp8 | fp8_per_tensor)" >&2
+    exit 1
+    ;;
+esac
+
+ENFORCE_EAGER="${ENFORCE_EAGER:-0}"
+CUDAGRAPH_CAPTURE_SIZES="${CUDAGRAPH_CAPTURE_SIZES:-1,2,4,8}"
+case "$ENFORCE_EAGER" in
+  1|true|yes|on)
+    EXTRA_FLAGS+=(--enforce-eager)
+    ;;
+  0|""|false|no|off)
+    if [[ "$SPEC_METHOD" != "dflash" ]]; then
+      _CG_SIZES="${CUDAGRAPH_CAPTURE_SIZES#[}"
+      _CG_SIZES="${_CG_SIZES%]}"
+      EXTRA_FLAGS+=(
+        --compilation-config "{\"cudagraph_mode\":\"FULL_AND_PIECEWISE\",\"cudagraph_capture_sizes\":[${_CG_SIZES}]}"
+      )
+    fi
+    ;;
+  *)
+    echo "Error: unknown ENFORCE_EAGER='$ENFORCE_EAGER' (expected: 0 | 1)" >&2
     exit 1
     ;;
 esac

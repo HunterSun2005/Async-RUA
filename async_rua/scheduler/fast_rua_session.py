@@ -410,6 +410,7 @@ class FastRUASessionConfig:
     jpeg_quality: int = 88
     table_z: float = 0.0
     poll_interval_s: float = 0.01
+    pause_perception_during_inference: Optional[bool] = None
 
 
 class FastRUASandboxRunner:
@@ -471,6 +472,12 @@ class FastRUASandboxRunner:
             return self.perception.get_snapshot(epoch_id)
         except Exception:
             return None
+
+    def _should_pause_perception_during_inference(self) -> bool:
+        """Determine whether to pause background perception during LLM inference."""
+        if self.config.pause_perception_during_inference is not None:
+            return bool(self.config.pause_perception_during_inference)
+        return getattr(self.hal, "clock_mode", None) == "eval_pause_idle"
 
     def _build_task_card(
         self,
@@ -684,6 +691,13 @@ class FastRUASandboxRunner:
         goal_ok = False
         goal_info: dict[str, Any] = {}
         abort_tasks: set[asyncio.Task[Any]] = set()
+        pause_perception_enabled = self._should_pause_perception_during_inference()
+        can_pause_perception = bool(
+            pause_perception_enabled
+            and hasattr(self.perception, "pause")
+            and callable(getattr(self.perception, "pause", None))
+            and callable(getattr(self.perception, "resume", None))
+        )
 
         def _schedule_abort(reason: str) -> None:
             def _launch() -> None:
@@ -768,7 +782,11 @@ class FastRUASandboxRunner:
                         "epoch_id": turn_epoch,
                     },
                 )
+                did_pause_perception = False
                 try:
+                    if can_pause_perception:
+                        self.perception.pause()  # type: ignore[attr-defined]
+                        did_pause_perception = True
                     reply: RawInferenceReply = await self.vllm_client.generate_raw(
                         wire_msgs,
                         epoch_id=turn_epoch,
@@ -793,6 +811,12 @@ class FastRUASandboxRunner:
                         logger.exception("HAL soft_hold failed after inference error")
                     end_reason = "gateway_error"
                     break
+                finally:
+                    if did_pause_perception:
+                        try:
+                            self.perception.resume()  # type: ignore[attr-defined]
+                        except Exception:
+                            logger.exception("Perception resume() failed after inference")
 
                 if reply.aborted or int(self.flush_guard.epoch_id) != turn_epoch:
                     aborted_inferences += 1
@@ -1094,6 +1118,35 @@ class FastRUASandboxRunner:
             except Exception:
                 pass
 
+        details: dict[str, Any] = {
+            "runtime": "fast_rua_sandbox_mode_a",
+            "turns": turns,
+            "cells": cells_run,
+            "end_reason": end_reason,
+            "finish": finish_info,
+            "gateway_error": gateway_error,
+            "prompt_tokens": total_prompt_tokens,
+            "cached_tokens": total_cached_tokens,
+            "completion_tokens": total_completion_tokens,
+            "truncation_count": truncation_count,
+            "pictures_shown": len(conv.pictures),
+            "pictures_dropped": conv.dropped_count,
+            "sandbox_note": kernel_session.sandbox_note,
+            "system_prompt_source": prompt_source,
+            "goal_info": goal_info,
+            "estop_latched": bool(estop_seen or self._is_estop_latched()),
+            "perception_paused_during_inference": bool(can_pause_perception),
+            "conversation_roles": [m["role"] for m in self.last_messages],
+        }
+        get_stats_fn = getattr(self.perception, "get_stats", None)
+        if callable(get_stats_fn):
+            try:
+                p_stats = get_stats_fn()
+                if isinstance(p_stats, dict) and "ticks" in p_stats:
+                    details["sam3_ticks_total"] = int(p_stats["ticks"])
+            except Exception:
+                pass
+
         return TaskEvalResult(
             task_id=task_spec.task_id,
             mode=cfg.mode,
@@ -1108,23 +1161,5 @@ class FastRUASandboxRunner:
             aborted_inferences=aborted_inferences,
             prefix_cache_hit_rate=hit_rate,
             record_path=str(rec_path) if rec_path is not None else None,
-            details={
-                "runtime": "fast_rua_sandbox_mode_a",
-                "turns": turns,
-                "cells": cells_run,
-                "end_reason": end_reason,
-                "finish": finish_info,
-                "gateway_error": gateway_error,
-                "prompt_tokens": total_prompt_tokens,
-                "cached_tokens": total_cached_tokens,
-                "completion_tokens": total_completion_tokens,
-                "truncation_count": truncation_count,
-                "pictures_shown": len(conv.pictures),
-                "pictures_dropped": conv.dropped_count,
-                "sandbox_note": kernel_session.sandbox_note,
-                "system_prompt_source": prompt_source,
-                "goal_info": goal_info,
-                "estop_latched": bool(estop_seen or self._is_estop_latched()),
-                "conversation_roles": [m["role"] for m in self.last_messages],
-            },
+            details=details,
         )

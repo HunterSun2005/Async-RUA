@@ -1751,4 +1751,276 @@ def test_live_fix_near_vertical_yaw_fold_and_force_limit_passthrough() -> None:
         )
 
 
+def test_fast_rua_sandbox_runner_pauses_perception_during_inference() -> None:
+    """FastRUASandboxRunner pauses PerceptionDaemon during LLM thinking in eval_pause_idle mode,
+    keeps it running in wallclock_realtime mode, honors explicit overrides, and resumes cleanly
+    on inference error or mid-inference flush abort.
+    """
+    from async_rua.contracts import CameraCalibration, RGBDFrame
+    from async_rua.perception_daemon.segmenters import Detection2D
+
+    class _ClockModeHAL(MockRobotHAL):
+        def __init__(self, clock_mode: str) -> None:
+            super().__init__()
+            self._clock_mode = clock_mode
+            self._cal = CameraCalibration(
+                name="agentview",
+                width=32,
+                height=24,
+                fx=32.0,
+                fy=32.0,
+                cx=15.5,
+                cy=11.5,
+                extrinsic_c2w=np.eye(4, dtype=np.float64).tolist(),
+            )
+            self._rgb = np.full((24, 32, 3), 180, dtype=np.uint8)
+            self._depth = np.ones((24, 32), dtype=np.float32)
+
+        @property
+        def clock_mode(self) -> str:
+            return self._clock_mode
+
+        def get_rgbd_frames(self) -> dict[str, RGBDFrame]:
+            return {
+                "agentview": RGBDFrame(
+                    cam_name="agentview",
+                    monotonic_ns=now_ns(),
+                    rgb=self._rgb,
+                    depth=self._depth,
+                    rgb_jpeg=b"\xff\xd8\xff\xe0TEST\xff\xd9",
+                    calibration=self._cal,
+                )
+            }
+
+    class _CountingSegmenter:
+        thread_safe = True
+
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self.calls = 0
+
+        def segment(
+            self,
+            frame: RGBDFrame,
+            expected_labels: Optional[list[str]] = None,
+            robot_mask: Optional[np.ndarray] = None,
+        ) -> list[Detection2D]:
+            with self._lock:
+                self.calls += 1
+            return []
+
+    async def _run_case(
+        *,
+        clock_mode: str,
+        pause_override: Optional[bool],
+        scenario: str = "normal",
+    ) -> tuple[Any, list[bool], list[int], bool, int]:
+        hal = _ClockModeHAL(clock_mode)
+        seg = _CountingSegmenter()
+        guard = EpochFlushGuard(hal=hal, initial_epoch=1)
+        perc = PerceptionDaemon(hal, rate_hz=30.0, segmenter=seg)
+        perc.start()
+
+        # Wait for at least 2 initial ticks before starting episode.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and perc.get_stats()["ticks"] < 2:
+            await asyncio.sleep(0.02)
+        assert perc.get_stats()["ticks"] >= 2
+
+        paused_during_inference: list[bool] = []
+        seg_deltas_during_inference: list[int] = []
+        req_count = {"n": 0}
+        stream_started = asyncio.Event()
+
+        async def handle_completions(request: web.Request) -> web.StreamResponse:
+            await request.json()
+            req_count["n"] += 1
+            turn_i = req_count["n"]
+
+            paused_during_inference.append(perc.is_paused)
+            await asyncio.sleep(0.03)
+            with seg._lock:
+                calls_before = seg.calls
+
+            if scenario == "error":
+                await asyncio.sleep(0.08)
+                return web.Response(status=500, text="simulated gateway 500")
+
+            resp = web.StreamResponse(
+                status=200,
+                headers={"Content-Type": "text/event-stream; charset=utf-8"},
+            )
+            await resp.prepare(request)
+
+            if scenario == "flush_abort" and turn_i == 1:
+                stream_started.set()
+                try:
+                    for i in range(60):
+                        ev = {"choices": [{"index": 0, "delta": {"content": f"tok{i} "}, "finish_reason": None}]}
+                        await resp.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+                        await asyncio.sleep(0.015)
+                except (ConnectionResetError, asyncio.CancelledError, OSError):
+                    with seg._lock:
+                        seg_deltas_during_inference.append(seg.calls - calls_before)
+                    return resp
+
+            # Simulate LLM thinking window (~0.18s) so background perception either stays silent or ticks.
+            await asyncio.sleep(0.18)
+            with seg._lock:
+                seg_deltas_during_inference.append(seg.calls - calls_before)
+
+            if scenario == "normal" and turn_i == 1:
+                tc_args = json.dumps({"code": "print('CELL_OK')"})
+                fn_name = "python"
+                call_id = "call_py_1"
+            else:
+                tc_args = json.dumps({"status": "keep_partial", "summary": "done"})
+                fn_name = "finish"
+                call_id = f"call_fin_{turn_i}"
+
+            ev = {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": call_id,
+                                    "type": "function",
+                                    "function": {"name": fn_name, "arguments": tc_args},
+                                }
+                            ]
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {"prompt_tokens": 200, "completion_tokens": 12, "cached_tokens": 100},
+            }
+            await resp.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+            await resp.write(b"data: [DONE]\n\n")
+            await resp.write_eof()
+            return resp
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", handle_completions)
+        web_runner = web.AppRunner(app)
+        await web_runner.setup()
+        site = web.TCPSite(web_runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+        client = PreemptableVLLMClient(
+            base_url=f"http://127.0.0.1:{port}/v1",
+            model="fast-rua-qwen27b",
+            protocol_mode="fast_rua_python",
+        )
+        runner = FastRUASandboxRunner(
+            hal=hal,
+            perception=perc,
+            flush_guard=guard,
+            vllm_client=client,
+            config=FastRUASessionConfig(
+                max_turns=5,
+                timeout_s=15.0,
+                pause_perception_during_inference=pause_override,
+            ),
+        )
+        spec = TaskSpec(task_id=f"pause_test_{clock_mode}_{scenario}", instruction="Pick red_cube.", objects=[], goal={})
+
+        async def _trigger_mid_stream_flush() -> None:
+            await stream_started.wait()
+            await asyncio.sleep(0.06)
+            guard.trigger_flush("L1_SOFT_HOLD", "mid_inference_test_flush", hal.get_state())
+
+        flush_task: Optional[asyncio.Task[Any]] = None
+        try:
+            if scenario == "flush_abort":
+                flush_task = asyncio.create_task(_trigger_mid_stream_flush())
+            result = await runner.run_episode(spec)
+            if flush_task is not None:
+                await flush_task
+            paused_after = perc.is_paused
+            skipped = int(perc.get_stats()["paused_skipped_ticks"])
+            return result, paused_during_inference, seg_deltas_during_inference, paused_after, skipped
+        finally:
+            if flush_task is not None and not flush_task.done():
+                flush_task.cancel()
+            await client.aclose()
+            perc.close()
+            await web_runner.cleanup()
+
+    async def _run_all() -> None:
+        # 1. eval_pause_idle + default None -> auto-pauses during generate_raw(), zero background calls!
+        res_idle, paused_idle, deltas_idle, after_idle, skipped_idle = await _run_case(
+            clock_mode="eval_pause_idle",
+            pause_override=None,
+            scenario="normal",
+        )
+        assert paused_idle == [True, True], f"Expected paused on all turns, got {paused_idle}"
+        assert deltas_idle == [0, 0], f"Expected 0 background segmenter calls while thinking, got {deltas_idle}"
+        assert after_idle is False, "PerceptionDaemon remained paused after episode ended!"
+        assert skipped_idle >= 2
+        assert res_idle.details["perception_paused_during_inference"] is True
+        assert isinstance(res_idle.details["sam3_ticks_total"], int)
+        assert res_idle.details["sam3_ticks_total"] >= 2
+
+        # 2. wallclock_realtime + default None -> stays running during generate_raw()!
+        res_rt, paused_rt, deltas_rt, after_rt, skipped_rt = await _run_case(
+            clock_mode="wallclock_realtime",
+            pause_override=None,
+            scenario="normal",
+        )
+        assert paused_rt == [False, False], f"Expected unpaused in wallclock_realtime, got {paused_rt}"
+        assert all(d >= 1 for d in deltas_rt), f"Expected background ticks during wallclock_realtime thinking, got {deltas_rt}"
+        assert after_rt is False
+        assert skipped_rt == 0
+        assert res_rt.details["perception_paused_during_inference"] is False
+        assert res_rt.details["sam3_ticks_total"] >= 3
+
+        # 3. Explicit caller overrides honored strictly in both directions
+        res_ov_true, paused_ov_true, deltas_ov_true, after_ov_true, _ = await _run_case(
+            clock_mode="wallclock_realtime",
+            pause_override=True,
+            scenario="normal",
+        )
+        assert paused_ov_true == [True, True]
+        assert deltas_ov_true == [0, 0]
+        assert after_ov_true is False
+        assert res_ov_true.details["perception_paused_during_inference"] is True
+
+        res_ov_false, paused_ov_false, deltas_ov_false, after_ov_false, _ = await _run_case(
+            clock_mode="eval_pause_idle",
+            pause_override=False,
+            scenario="normal",
+        )
+        assert paused_ov_false == [False, False]
+        assert all(d >= 1 for d in deltas_ov_false)
+        assert after_ov_false is False
+        assert res_ov_false.details["perception_paused_during_inference"] is False
+
+        # 4. Resumes cleanly on HTTP gateway error
+        res_err, paused_err, _, after_err, _ = await _run_case(
+            clock_mode="eval_pause_idle",
+            pause_override=None,
+            scenario="error",
+        )
+        assert res_err.details["end_reason"] == "gateway_error"
+        assert paused_err == [True]
+        assert after_err is False, "PerceptionDaemon remained paused after gateway_error!"
+
+        # 5. Resumes cleanly on mid-inference flush abort and subsequent turn
+        res_abort, paused_abort, _, after_abort, _ = await _run_case(
+            clock_mode="eval_pause_idle",
+            pause_override=None,
+            scenario="flush_abort",
+        )
+        assert res_abort.aborted_inferences >= 1
+        assert paused_abort == [True, True]
+        assert after_abort is False, "PerceptionDaemon remained paused after flush abort!"
+
+    asyncio.run(_run_all())
+
+
+
 

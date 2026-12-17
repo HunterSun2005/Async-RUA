@@ -29,6 +29,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Callable, Optional
 
 import numpy as np
+import pytest
 from PIL import Image
 
 from async_rua.contracts import CameraCalibration, RGBDFrame, now_ns
@@ -963,3 +964,135 @@ def test_surrounding_ring_z_anchoring_on_raised_shelf_and_plate() -> None:
     )
     assert abs(pos_fb[2] - 0.025) < 0.005
     assert abs(bbox_fb[2] - 0.050) < 0.005
+
+
+# ---------------------------------------------------------------------------
+# 5. Background perception pause() / resume() / paused() without blocking on-demand
+# ---------------------------------------------------------------------------
+
+
+def test_perception_daemon_pause_resume_and_context_manager() -> None:
+    """`pause()` / `resume()` / `paused()` halt background SAM3 polling while keeping snapshots & on-demand working."""
+    cube = _SceneBox("red_cube", (0.45, 0.00, 0.025), (0.05, 0.05, 0.05), (230, 25, 25))
+    hal = _MultiCamSceneHAL([cube])
+    hal.start()
+
+    masks_by_img: dict[str, tuple[str, list[int], int]] = {}
+    for cal in (hal.agentview_cal, hal.wrist_cal):
+        fr, box_masks = _render_scene_with_masks([cube], cal)
+        masks_by_img[sam3_image_id(fr.rgb)] = (
+            _encode_mask_png_b64(box_masks["red_cube"]),
+            _mask_box(box_masks["red_cube"]),
+            int(np.count_nonzero(box_masks["red_cube"])),
+        )
+
+    def handle_segment(body: dict[str, Any], _rgb: np.ndarray) -> tuple[int, dict[str, Any]]:
+        entry = masks_by_img.get(body["image_id"])
+        if entry is None:
+            return 200, {"masks": []}
+        png_b64, box, area = entry
+        return 200, {"masks": [{"png_b64": png_b64, "score": 0.94, "box": box, "area": area}]}
+
+    try:
+        with _LocalMockSam3Server(handle_segment) as srv:
+            daemon = PerceptionDaemon(
+                hal,
+                rate_hz=30.0,
+                segmenter_backend="sam3",
+                sam3_url=srv.url,
+                expected_labels=["red_cube"],
+            )
+            daemon.start()
+            try:
+                assert daemon.is_paused is False
+
+                # Wait until background loop completes >= 2 ticks and tracks red_cube.
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if daemon.get_stats()["ticks"] >= 2:
+                        objs, _ = daemon.get_scene_objects()
+                        if any(o.label == "red_cube" for o in objs):
+                            break
+                    time.sleep(0.02)
+                assert daemon.get_stats()["ticks"] >= 2
+
+                # 1. pause(): stops background segmenter calls cleanly (0 calls while paused).
+                daemon.pause()
+                assert daemon.is_paused is True
+                # Allow any single pre-pause in-flight HTTP call to finish cleanly.
+                time.sleep(0.04)
+                with srv._lock:
+                    calls_at_pause = len(srv.segment_prompts)
+                ticks_at_pause = daemon.get_stats()["ticks"]
+
+                time.sleep(0.25)
+
+                with srv._lock:
+                    calls_while_paused = len(srv.segment_prompts)
+                stats_paused = daemon.get_stats()
+                assert calls_while_paused == calls_at_pause, (
+                    f"Background SAM3 calls occurred while paused: {calls_while_paused} != {calls_at_pause}"
+                )
+                assert stats_paused["ticks"] == ticks_at_pause
+                assert stats_paused["paused_skipped_ticks"] >= 2
+
+                # 2. get_snapshot() still returns the latest aligned snapshot immediately while paused
+                #    WITHOUT triggering any background SAM3 calls!
+                snap = daemon.get_snapshot(epoch_id=7)
+                assert snap.epoch_id == 7
+                assert set(snap.rgb_frames.keys()) == {"agentview", "wrist"}
+                assert any(o.label == "red_cube" for o in snap.scene_objects)
+                with srv._lock:
+                    assert len(srv.segment_prompts) == calls_at_pause
+
+                # 3. On-demand Sam3Segmenter.segment_prompt() is NOT blocked while paused.
+                sam_seg = daemon._segmenter
+                assert isinstance(sam_seg, Sam3Segmenter)
+                fresh_frame = hal.get_rgbd_frames()["agentview"]
+                on_demand_dets = sam_seg.segment_prompt(fresh_frame, text="red cube")
+                assert len(on_demand_dets) == 1
+                assert on_demand_dets[0].label == "red cube"
+
+                # 4. resume(): background perception resumes smoothly.
+                daemon.resume()
+                assert daemon.is_paused is False
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if daemon.get_stats()["ticks"] >= ticks_at_pause + 2:
+                        break
+                    time.sleep(0.02)
+                assert daemon.get_stats()["ticks"] >= ticks_at_pause + 2
+
+                # 5. paused() context manager: pauses on enter, resumes on exit (including on exception).
+                with daemon.paused():
+                    assert daemon.is_paused is True
+                    time.sleep(0.04)
+                    with srv._lock:
+                        ctx_calls_before = len(srv.segment_prompts)
+                    ctx_ticks_before = daemon.get_stats()["ticks"]
+                    ctx_skipped_before = daemon.get_stats()["paused_skipped_ticks"]
+                    time.sleep(0.20)
+                    with srv._lock:
+                        assert len(srv.segment_prompts) == ctx_calls_before
+                    assert daemon.get_stats()["ticks"] == ctx_ticks_before
+                    assert daemon.get_stats()["paused_skipped_ticks"] > ctx_skipped_before
+
+                assert daemon.is_paused is False
+
+                with pytest.raises(RuntimeError, match="boom"):
+                    with daemon.paused():
+                        assert daemon.is_paused is True
+                        raise RuntimeError("boom")
+                assert daemon.is_paused is False
+
+                ticks_after_ctx = daemon.get_stats()["ticks"]
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if daemon.get_stats()["ticks"] >= ticks_after_ctx + 2:
+                        break
+                    time.sleep(0.02)
+                assert daemon.get_stats()["ticks"] >= ticks_after_ctx + 2
+            finally:
+                daemon.close()
+    finally:
+        hal.stop()

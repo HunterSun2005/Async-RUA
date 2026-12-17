@@ -15,8 +15,9 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable, Literal, Optional, Sequence
+from typing import Any, Callable, Iterator, Literal, Optional, Sequence
 
 import numpy as np
 
@@ -213,6 +214,7 @@ class PerceptionDaemon:
         self._lock = threading.RLock()
         self._tick_lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._paused = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._capture_thread: Optional[threading.Thread] = None
         self._camera_executor: Optional[ThreadPoolExecutor] = None
@@ -242,6 +244,7 @@ class PerceptionDaemon:
         # Lightweight runtime metrics
         self._stats: dict[str, Any] = {
             "ticks": 0,
+            "paused_skipped_ticks": 0,
             "dropped_frames": 0,
             "occluded_frames": 0,
             "occlusion_events": 0,
@@ -259,6 +262,30 @@ class PerceptionDaemon:
         t = self._thread
         c = self._capture_thread
         return bool((t is not None and t.is_alive()) or (c is not None and c.is_alive()))
+
+    @property
+    def is_paused(self) -> bool:
+        """Whether background capture & perception polling loops are currently paused."""
+        return bool(self._paused.is_set())
+
+    def pause(self) -> None:
+        """Pause background capture & perception loops without blocking on-demand queries."""
+        self._paused.set()
+
+    def resume(self) -> None:
+        """Resume background capture & perception loops."""
+        self._paused.clear()
+
+    @contextmanager
+    def paused(self) -> Iterator[None]:
+        """Context manager that pauses background perception on enter and resumes on exit."""
+        was_paused = self._paused.is_set()
+        self.pause()
+        try:
+            yield
+        finally:
+            if not was_paused:
+                self.resume()
 
     @property
     def dropped_frames_count(self) -> int:
@@ -620,6 +647,9 @@ class PerceptionDaemon:
         cap_hz = self.config.capture_rate_hz if self.config.capture_rate_hz is not None else self.config.rate_hz
         period_s = 1.0 / max(1.0, float(cap_hz))
         while not self._stop_event.is_set():
+            if self._paused.is_set():
+                self._stop_event.wait(0.05)
+                continue
             t0 = time.monotonic()
             try:
                 raw_frames = self._hal.get_rgbd_frames()
@@ -655,11 +685,21 @@ class PerceptionDaemon:
     def _run_loop(self) -> None:
         period_s = 1.0 / self.config.rate_hz
         while not self._stop_event.is_set():
+            if self._paused.is_set():
+                with self._lock:
+                    self._stats["paused_skipped_ticks"] += 1
+                self._stop_event.wait(0.05)
+                continue
             staged_frames, staged_state = self.frame_buffer.get_latest(
                 timeout_s=min(0.1, period_s)
             )
             if self._stop_event.is_set():
                 break
+            if self._paused.is_set():
+                with self._lock:
+                    self._stats["paused_skipped_ticks"] += 1
+                self._stop_event.wait(0.05)
+                continue
             if not staged_frames:
                 continue
             try:
@@ -667,6 +707,7 @@ class PerceptionDaemon:
                     staged_frames,
                     staged_state if staged_state is not None else self._hal.get_state(),
                     inject_delay=True,
+                    check_paused=True,
                 )
             except Exception as exc:
                 with self._lock:
@@ -742,6 +783,7 @@ class PerceptionDaemon:
         *,
         inject_delay: bool = True,
         expected_labels_override: Optional[list[str]] = None,
+        check_paused: bool = False,
     ) -> None:
         t0 = time.monotonic()
 
@@ -760,9 +802,18 @@ class PerceptionDaemon:
             if self._stop_event.wait(delay_ms / 1000.0):
                 return
 
+        if check_paused and self._paused.is_set():
+            with self._lock:
+                self._stats["paused_skipped_ticks"] += 1
+            return
+
         # Serialize all access to self._rng, self._segmenter, and self.registry so
         # concurrent get_snapshot() / measure_once() / _run_loop() calls never race.
         with self._tick_lock:
+            if check_paused and self._paused.is_set():
+                with self._lock:
+                    self._stats["paused_skipped_ticks"] += 1
+                return
             tick_now_ns = now_ns()
             active_frames: dict[str, RGBDFrame] = {}
             segmentable_frames: dict[str, RGBDFrame] = {}
@@ -824,7 +875,7 @@ class PerceptionDaemon:
             def _segment_camera_view(
                 cam_name: str, frame: RGBDFrame
             ) -> list[ViewDetection3D]:
-                if self._stop_event.is_set():
+                if self._stop_event.is_set() or (check_paused and self._paused.is_set()):
                     return []
                 rm = frame.robot_mask
                 dets_2d = self._segmenter.segment(
@@ -832,7 +883,7 @@ class PerceptionDaemon:
                     expected_labels=expected_labels,
                     robot_mask=rm,
                 )
-                if self._stop_event.is_set():
+                if self._stop_event.is_set() or (check_paused and self._paused.is_set()):
                     return []
                 cam_origin = np.asarray(frame.calibration.extrinsic_c2w, dtype=np.float64)[:3, 3]
                 cam_dets: list[ViewDetection3D] = []
@@ -888,11 +939,11 @@ class PerceptionDaemon:
                     view_detections.extend(cam_dets)
             else:
                 for cam_name, frame in segmentable_frames.items():
-                    if self._stop_event.is_set():
+                    if self._stop_event.is_set() or (check_paused and self._paused.is_set()):
                         return
                     view_detections.extend(_segment_camera_view(cam_name, frame))
 
-            if self._stop_event.is_set():
+            if self._stop_event.is_set() or (check_paused and self._paused.is_set()):
                 return
 
             existing_objects = self.registry.get_objects()
