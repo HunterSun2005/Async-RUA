@@ -1,10 +1,10 @@
-"""Preemptable Dual-Mode OpenAI-compatible vLLM / SGLang async SSE client (Async-RUA v1.2).
+"""Preemptable Dual-Mode OpenAI-compatible vLLM / SGLang async SSE client (Async-RUA v1.3).
 
 Defaults match Fast-RUA's non-thinking vLLM serving setup (`serving/serve_vllm.sh`):
 - `base_url="http://127.0.0.1:18080/v1"`
 - `model="fast-rua-qwen27b"`
 - `enable_thinking=False` via `extra_body={"chat_template_kwargs": {"enable_thinking": False}}`
-- `max_tokens=1024`
+- `max_tokens=4096`
 - `stream=True`, `stream_options={"include_usage": True}`
 - `send_abort_endpoint=False` (relies primarily on immediate TCP SSE stream closure
   + task cancellation without depending on non-existent upstream `POST /v1/abort`,
@@ -14,8 +14,10 @@ Protocol modes (`protocol_mode`):
 - `"native_json"` (default): Parses concise JSON primitive outputs, JSON `<tool_call>`,
   Qwen3 XML `<tool_call><function=...>`, and OpenAI SSE `delta.tool_calls`.
 - `"fast_rua_python"` (Mode A): Auto-attaches `FAST_RUA_PYTHON_TOOLS` (`python(code)`
-  and `finish(status, summary)`) and compiles cells safely via pure AST
-  (`python_compiler.compile_fast_rua_tool_call`).
+  and `finish(status, summary)`). For the v1.3 sandboxed Mode A runtime, call
+  `generate_raw(...)` to obtain `RawInferenceReply` (`content`, `raw_tool_calls`,
+  `finish_reason`, real token usage) without lossy AST lowering. Legacy `generate(...)`
+  callers continue compiling via `python_compiler.compile_fast_rua_tool_call`.
 - `"native_tools"` (Mode B): Auto-attaches `NATIVE_ASYNC_TOOLS` (all Tier 0/1/2
   primitives from `PRIMITIVE_REGISTRY`).
 """
@@ -26,6 +28,7 @@ import asyncio
 import json
 import re
 import time
+from dataclasses import dataclass, field
 from typing import Any, Literal, Optional, Sequence
 
 import httpx
@@ -213,6 +216,87 @@ def extract_qwen_xml_tool_calls(text: str) -> list[dict[str, Any]]:
             )
 
     return calls
+
+
+def strip_qwen_xml_tool_calls(text: str) -> str:
+    """Remove Qwen3/Qwen3.8 XML `<tool_call>` blocks from prose content."""
+    if not text:
+        return ""
+    cleaned = _TOOL_CALL_BLOCK_RE.sub("", text)
+    if cleaned == text and "<function=" in text:
+        cleaned = _QWEN_XML_FUNC_RE.sub("", text)
+    return cleaned.strip()
+
+
+def _normalize_raw_tool_calls(
+    calls: Sequence[dict[str, Any]],
+    request_id: str,
+) -> list[dict[str, Any]]:
+    """Return OpenAI-compliant tool_call dicts with non-empty ids and JSON string arguments."""
+    out: list[dict[str, Any]] = []
+    for idx, call in enumerate(calls):
+        fn = call.get("function") or {}
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        raw_args = fn.get("arguments")
+        if isinstance(raw_args, str):
+            args_str = raw_args
+        elif raw_args is None:
+            args_str = "{}"
+        else:
+            args_str = json.dumps(raw_args, ensure_ascii=False)
+        raw_id = call.get("id")
+        if isinstance(raw_id, str) and raw_id.strip() and not raw_id.startswith(("xml_call_", "json_call_")):
+            call_id = raw_id.strip()
+        else:
+            call_id = f"call_{request_id}_{idx}"
+        out.append(
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": args_str},
+            }
+        )
+    return out
+
+
+@dataclass(slots=True)
+class RawInferenceReply:
+    """Raw streaming/non-streaming LLM completion for multi-turn sandbox Mode A sessions."""
+
+    request_id: str
+    epoch_id: int
+    content: str
+    raw_tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    finish_reason: Optional[str] = None
+    raw_text: str = ""
+    latency_ms: float = 0.0
+    ttft_ms: float = 0.0
+    prompt_tokens: int = 0
+    cached_tokens: int = 0
+    completion_tokens: int = 0
+    aborted: bool = False
+    abort_reason: Optional[str] = None
+    reasoning: Optional[str] = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "request_id": self.request_id,
+            "epoch_id": int(self.epoch_id),
+            "content": self.content,
+            "raw_text": self.raw_text,
+            "raw_tool_calls": list(self.raw_tool_calls),
+            "finish_reason": self.finish_reason,
+            "latency_ms": round(float(self.latency_ms), 2),
+            "ttft_ms": round(float(self.ttft_ms), 2),
+            "prompt_tokens": int(self.prompt_tokens),
+            "cached_tokens": int(self.cached_tokens),
+            "completion_tokens": int(self.completion_tokens),
+            "aborted": bool(self.aborted),
+            "abort_reason": self.abort_reason,
+            "reasoning": self.reasoning,
+        }
 
 
 def _command_from_obj(obj: dict[str, Any], epoch_id: int) -> Optional[ActionCommand]:
@@ -414,6 +498,7 @@ class _StreamAccumulator:
     def __init__(self, start_t: float) -> None:
         self.start_t = start_t
         self.text_parts: list[str] = []
+        self.reasoning_parts: list[str] = []
         self.tool_calls: dict[int, dict[str, Any]] = {}
         self.ttft_ms: float = 0.0
         self.has_first_token: bool = False
@@ -444,6 +529,15 @@ class _StreamAccumulator:
             if (choice.get("index") or 0) != 0:
                 continue
             delta = choice.get("delta") or {}
+            reasoning = delta.get("reasoning_content")
+            if not isinstance(reasoning, str) or not reasoning:
+                reasoning = delta.get("reasoning")
+            if isinstance(reasoning, str) and reasoning:
+                if not self.has_first_token:
+                    self.has_first_token = True
+                    self.ttft_ms = (time.monotonic() - self.start_t) * 1000.0
+                self.reasoning_parts.append(reasoning)
+
             content = delta.get("content")
             if isinstance(content, str) and content:
                 if not self.has_first_token:
@@ -457,7 +551,7 @@ class _StreamAccumulator:
                     self.ttft_ms = (time.monotonic() - self.start_t) * 1000.0
                 self._merge_tool_call(piece)
 
-            if choice.get("finish_reason"):
+            if choice.get("finish_reason") is not None:
                 self.finish_reason = str(choice["finish_reason"])
 
     def _merge_tool_call(self, piece: dict[str, Any]) -> None:
@@ -496,6 +590,11 @@ class _StreamAccumulator:
         return "".join(self.text_parts)
 
     @property
+    def reasoning_text(self) -> Optional[str]:
+        joined = "".join(self.reasoning_parts)
+        return joined if joined else None
+
+    @property
     def ordered_tool_calls(self) -> list[dict[str, Any]]:
         return [self.tool_calls[i] for i in sorted(self.tool_calls)]
 
@@ -512,7 +611,7 @@ class PreemptableVLLMClient:
         enable_thinking: bool = False,
         temperature: float = 0.0,
         top_p: float = 1.0,
-        max_tokens: int = 1024,
+        max_tokens: int = 4096,
         timeout_s: float = 15.0,
         ema_alpha: float = 0.3,
         default_latency_ms: float = 350.0,
@@ -574,7 +673,13 @@ class PreemptableVLLMClient:
         self._abort_start_ts: dict[str, float] = {}
         self._last_abort_latency_ms: float = 0.0
         self._abort_latencies_ms: list[float] = []
+        self._last_finish_reason: Optional[str] = None
         self._http: Optional[httpx.AsyncClient] = None
+
+    @property
+    def last_finish_reason(self) -> Optional[str]:
+        """Finish reason reported by the server for the most recent request."""
+        return self._last_finish_reason
 
     @property
     def abort_latency_ms(self) -> float:
@@ -625,23 +730,160 @@ class PreemptableVLLMClient:
         """Alias for `aclose()` used by AsyncRUARunner cleanup."""
         await self.aclose()
 
-    def build_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+    def build_payload(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: Optional[list[dict[str, Any]]] = None,
+        max_tokens: Optional[int] = None,
+    ) -> dict[str, Any]:
         """Build OpenAI chat completions streaming payload with Fast-RUA defaults."""
+        effective_tools = self.tools if tools is None else tools
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "temperature": self.temperature,
             "top_p": self.top_p,
-            "max_tokens": self.max_tokens,
+            "max_tokens": self.max_tokens if max_tokens is None else int(max_tokens),
             "stream": True,
             "stream_options": {"include_usage": True},
         }
-        if self.tools:
-            payload["tools"] = self.tools
+        if effective_tools:
+            payload["tools"] = effective_tools
             payload["tool_choice"] = "auto"
         for k, v in self.extra_body.items():
             payload[k] = v
         return payload
+
+    async def _execute_stream(
+        self,
+        messages: list[dict[str, Any]],
+        request_id: str,
+        *,
+        tools: Optional[list[dict[str, Any]]] = None,
+        max_tokens: Optional[int] = None,
+    ) -> tuple[_StreamAccumulator, float, bool, Optional[str]]:
+        """Run one preemptable HTTP SSE stream and return `(acc, elapsed_ms, aborted, abort_reason)`."""
+        start_t = time.monotonic()
+        cancel_event = asyncio.Event()
+        acc = _StreamAccumulator(start_t)
+
+        # Handle the case where abort_request arrived right before generation started.
+        if request_id in self._abort_reasons:
+            reason = self._abort_reasons.pop(request_id)
+            self._finalize_abort_latency(request_id)
+            return acc, 0.0, True, reason
+
+        self._cancel_events[request_id] = cancel_event
+        stream_task = asyncio.create_task(
+            self._stream_request(
+                messages,
+                request_id,
+                cancel_event,
+                acc,
+                tools=tools,
+                max_tokens=max_tokens,
+            ),
+            name=f"vllm_stream_{request_id}",
+        )
+        self._active_tasks[request_id] = stream_task
+
+        try:
+            await stream_task
+        except asyncio.CancelledError:
+            elapsed_ms = (time.monotonic() - start_t) * 1000.0
+            if request_id in self._abort_reasons or cancel_event.is_set():
+                reason = self._abort_reasons.get(request_id, "aborted")
+                self._finalize_abort_latency(request_id)
+                return acc, elapsed_ms, True, reason
+            if not stream_task.done():
+                stream_task.cancel()
+            raise
+        except httpx.HTTPError:
+            if request_id in self._abort_reasons or cancel_event.is_set():
+                elapsed_ms = (time.monotonic() - start_t) * 1000.0
+                reason = self._abort_reasons.get(request_id, "aborted")
+                self._finalize_abort_latency(request_id)
+                return acc, elapsed_ms, True, reason
+            raise
+        finally:
+            self._active_tasks.pop(request_id, None)
+            self._cancel_events.pop(request_id, None)
+            self._abort_reasons.pop(request_id, None)
+            self._abort_start_ts.pop(request_id, None)
+
+        elapsed_ms = (time.monotonic() - start_t) * 1000.0
+        if cancel_event.is_set():
+            self._finalize_abort_latency(request_id)
+            return acc, elapsed_ms, True, self._abort_reasons.get(request_id, "aborted")
+
+        self._last_finish_reason = acc.finish_reason
+        self._update_ema(elapsed_ms)
+        return acc, elapsed_ms, False, None
+
+    async def generate_raw(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        epoch_id: int,
+        request_id: str,
+        tools: Optional[list[dict[str, Any]]] = None,
+        max_tokens: Optional[int] = None,
+    ) -> RawInferenceReply:
+        """Execute a preemptable streaming request returning raw content, tool calls, and finish_reason."""
+        acc, elapsed_ms, aborted, abort_reason = await self._execute_stream(
+            messages,
+            request_id,
+            tools=tools,
+            max_tokens=max_tokens,
+        )
+        if aborted:
+            return RawInferenceReply(
+                request_id=request_id,
+                epoch_id=epoch_id,
+                content=acc.raw_text,
+                raw_text=acc.raw_text,
+                raw_tool_calls=[],
+                finish_reason=acc.finish_reason,
+                latency_ms=elapsed_ms,
+                ttft_ms=acc.ttft_ms,
+                prompt_tokens=acc.prompt_tokens,
+                cached_tokens=acc.cached_tokens,
+                completion_tokens=acc.completion_tokens,
+                aborted=True,
+                abort_reason=abort_reason,
+                reasoning=acc.reasoning_text,
+            )
+
+        raw_text = acc.raw_text
+        if acc.ordered_tool_calls:
+            raw_tool_calls = _normalize_raw_tool_calls(acc.ordered_tool_calls, request_id)
+            content = raw_text
+        else:
+            extracted = extract_qwen_xml_tool_calls(raw_text) if raw_text else []
+            if extracted:
+                raw_tool_calls = _normalize_raw_tool_calls(extracted, request_id)
+                content = strip_qwen_xml_tool_calls(raw_text)
+            else:
+                raw_tool_calls = []
+                content = raw_text
+
+        return RawInferenceReply(
+            request_id=request_id,
+            epoch_id=epoch_id,
+            content=content,
+            raw_text=raw_text,
+            raw_tool_calls=raw_tool_calls,
+            finish_reason=acc.finish_reason,
+            latency_ms=elapsed_ms,
+            ttft_ms=acc.ttft_ms,
+            prompt_tokens=acc.prompt_tokens,
+            cached_tokens=acc.cached_tokens,
+            completion_tokens=acc.completion_tokens,
+            aborted=False,
+            abort_reason=None,
+            reasoning=acc.reasoning_text,
+        )
 
     async def generate(
         self,
@@ -657,82 +899,11 @@ class PreemptableVLLMClient:
         scene_objects: Sequence[SceneObject] = (
             snapshot.scene_objects if snapshot is not None else ()
         )
-        start_t = time.monotonic()
-        cancel_event = asyncio.Event()
-        acc = _StreamAccumulator(start_t)
-
-        # Handle the case where abort_request arrived right before generate started.
-        if request_id in self._abort_reasons:
-            reason = self._abort_reasons.pop(request_id)
-            self._finalize_abort_latency(request_id)
-            return InferenceResponse(
-                request_id=request_id,
-                epoch_id=epoch_id,
-                commands=[],
-                raw_text="",
-                latency_ms=0.0,
-                aborted=True,
-                abort_reason=reason,
-            )
-
-        self._cancel_events[request_id] = cancel_event
-        stream_task = asyncio.create_task(
-            self._stream_request(messages, request_id, cancel_event, acc),
-            name=f"vllm_stream_{request_id}",
+        acc, elapsed_ms, aborted, abort_reason = await self._execute_stream(
+            messages,
+            request_id,
         )
-        self._active_tasks[request_id] = stream_task
-
-        try:
-            await stream_task
-        except asyncio.CancelledError:
-            elapsed_ms = (time.monotonic() - start_t) * 1000.0
-            if request_id in self._abort_reasons or cancel_event.is_set():
-                reason = self._abort_reasons.get(request_id, "aborted")
-                self._finalize_abort_latency(request_id)
-                return InferenceResponse(
-                    request_id=request_id,
-                    epoch_id=epoch_id,
-                    commands=[],
-                    raw_text=acc.raw_text,
-                    latency_ms=elapsed_ms,
-                    ttft_ms=acc.ttft_ms,
-                    prompt_tokens=acc.prompt_tokens,
-                    cached_tokens=acc.cached_tokens,
-                    completion_tokens=acc.completion_tokens,
-                    aborted=True,
-                    abort_reason=reason,
-                )
-            if not stream_task.done():
-                stream_task.cancel()
-            raise
-        except httpx.HTTPError:
-            if request_id in self._abort_reasons or cancel_event.is_set():
-                elapsed_ms = (time.monotonic() - start_t) * 1000.0
-                reason = self._abort_reasons.get(request_id, "aborted")
-                self._finalize_abort_latency(request_id)
-                return InferenceResponse(
-                    request_id=request_id,
-                    epoch_id=epoch_id,
-                    commands=[],
-                    raw_text=acc.raw_text,
-                    latency_ms=elapsed_ms,
-                    ttft_ms=acc.ttft_ms,
-                    prompt_tokens=acc.prompt_tokens,
-                    cached_tokens=acc.cached_tokens,
-                    completion_tokens=acc.completion_tokens,
-                    aborted=True,
-                    abort_reason=reason,
-                )
-            raise
-        finally:
-            self._active_tasks.pop(request_id, None)
-            self._cancel_events.pop(request_id, None)
-            self._abort_reasons.pop(request_id, None)
-            self._abort_start_ts.pop(request_id, None)
-
-        elapsed_ms = (time.monotonic() - start_t) * 1000.0
-        if cancel_event.is_set():
-            self._finalize_abort_latency(request_id)
+        if aborted:
             return InferenceResponse(
                 request_id=request_id,
                 epoch_id=epoch_id,
@@ -744,7 +915,7 @@ class PreemptableVLLMClient:
                 cached_tokens=acc.cached_tokens,
                 completion_tokens=acc.completion_tokens,
                 aborted=True,
-                abort_reason=self._abort_reasons.get(request_id, "aborted"),
+                abort_reason=abort_reason,
             )
 
         commands = parse_action_commands(
@@ -755,7 +926,6 @@ class PreemptableVLLMClient:
             scene_objects=scene_objects,
             default_blend_radius_m=self.default_blend_radius_m,
         )
-        self._update_ema(elapsed_ms)
 
         return InferenceResponse(
             request_id=request_id,
@@ -777,9 +947,12 @@ class PreemptableVLLMClient:
         request_id: str,
         cancel_event: asyncio.Event,
         acc: _StreamAccumulator,
+        *,
+        tools: Optional[list[dict[str, Any]]] = None,
+        max_tokens: Optional[int] = None,
     ) -> None:
         client = self._get_http()
-        payload = self.build_payload(messages)
+        payload = self.build_payload(messages, tools=tools, max_tokens=max_tokens)
         req_headers = {"X-Request-Id": request_id}
 
         async with client.stream(
@@ -842,6 +1015,11 @@ class PreemptableVLLMClient:
         choices = data.get("choices") or []
         if choices:
             msg = choices[0].get("message") or {}
+            reasoning = msg.get("reasoning_content")
+            if not isinstance(reasoning, str) or not reasoning:
+                reasoning = msg.get("reasoning")
+            if isinstance(reasoning, str) and reasoning:
+                acc.reasoning_parts.append(reasoning)
             content = msg.get("content")
             if isinstance(content, str) and content:
                 acc.text_parts.append(content)
@@ -849,7 +1027,8 @@ class PreemptableVLLMClient:
                 call = dict(tc)
                 call.setdefault("index", idx)
                 acc._merge_tool_call(call)
-            acc.finish_reason = choices[0].get("finish_reason")
+            fr = choices[0].get("finish_reason")
+            acc.finish_reason = str(fr) if fr is not None else None
             acc.ttft_ms = (time.monotonic() - acc.start_t) * 1000.0
 
     async def abort_request(self, request_id: str, reason: str = "epoch_changed") -> bool:

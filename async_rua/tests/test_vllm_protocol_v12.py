@@ -756,7 +756,7 @@ def test_vllm_client_mode_a_fast_rua_python_openai_and_qwen38_xml() -> None:
             model="fast-rua-qwen27b",
             protocol_mode="fast_rua_python",
         )
-        assert client.max_tokens == 1024
+        assert client.max_tokens == 4096
         assert client.send_abort_endpoint is False
 
         ctx = ThreeSectionContextManager(include_images=False)
@@ -777,10 +777,10 @@ def test_vllm_client_mode_a_fast_rua_python_openai_and_qwen38_xml() -> None:
             assert r1.cached_tokens == 960
             assert r1.completion_tokens == 64
 
-            # Verify HTTP request sent FAST_RUA_PYTHON_TOOLS and max_tokens=1024.
+            # Verify HTTP request sent FAST_RUA_PYTHON_TOOLS and max_tokens=4096.
             assert captured_bodies[0]["tools"] == FAST_RUA_PYTHON_TOOLS
             assert captured_bodies[0]["tool_choice"] == "auto"
-            assert captured_bodies[0]["max_tokens"] == 1024
+            assert captured_bodies[0]["max_tokens"] == 4096
 
             ctx.record_vllm_usage(r1.prompt_tokens, r1.cached_tokens)
             assert ctx.get_real_prefix_cache_hit_rate() == pytest.approx(0.80)
