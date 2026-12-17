@@ -183,6 +183,12 @@ class EpochFlushGuard:
             return self._estop_latched
 
     @property
+    def workspace_bounds(self) -> WorkspaceBoundsTuple:
+        """Configured 3D workspace safety box ``((x_min, x_max), (y_min, y_max), (z_min, z_max))``."""
+        with self._lock:
+            return self._workspace_bounds
+
+    @property
     def flush_count(self) -> int:
         """Total number of non-coalesced FlushEvents emitted."""
         with self._lock:
@@ -405,6 +411,14 @@ class EpochFlushGuard:
         if target_xyz is not None:
             ws_target_ok, ws_target_reason = self._validate_target_xyz(target_xyz, args)
             if not ws_target_ok:
+                try:
+                    logged_target: Any = (
+                        [float(v) for v in target_xyz]
+                        if not isinstance(target_xyz, (str, bytes, bytearray, Mapping))
+                        else repr(target_xyz)
+                    )
+                except (TypeError, ValueError):
+                    logged_target = repr(target_xyz)
                 self._record(
                     recorder,
                     "workspace_target_rejected",
@@ -413,7 +427,7 @@ class EpochFlushGuard:
                         "cmd_id": cmd.cmd_id,
                         "cmd_name": cmd.name,
                         "cmd_tier": cmd.tier,
-                        "target_xyz": list(target_xyz) if isinstance(target_xyz, (list, tuple)) else repr(target_xyz),
+                        "target_xyz": logged_target,
                         "ok": False,
                         "reason": ws_target_reason,
                     },
@@ -732,12 +746,15 @@ class EpochFlushGuard:
         args: Mapping[str, Any],
     ) -> tuple[bool, str]:
         """Validate a command's ``target_xyz`` (and optional ``z_offset_m``) against workspace bounds."""
-        if not isinstance(target_xyz, (list, tuple)) or len(target_xyz) < 3:
+        if isinstance(target_xyz, (str, bytes, bytearray, Mapping)):
             return False, f"target_out_of_workspace: invalid target_xyz={target_xyz!r}"
         try:
+            n_coords = len(target_xyz)
+            if n_coords < 3:
+                return False, f"target_out_of_workspace: invalid target_xyz={target_xyz!r}"
             tx, ty, tz = float(target_xyz[0]), float(target_xyz[1]), float(target_xyz[2])
-        except (TypeError, ValueError):
-            return False, f"target_out_of_workspace: non-numeric target_xyz={target_xyz!r}"
+        except (TypeError, ValueError, IndexError):
+            return False, f"target_out_of_workspace: invalid target_xyz={target_xyz!r}"
 
         ok, ws_reason = self.check_workspace_bounds((tx, ty, tz))
         if not ok:

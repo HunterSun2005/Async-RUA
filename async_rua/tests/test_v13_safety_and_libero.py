@@ -546,11 +546,65 @@ def test_wait_and_keep_going_do_not_cancel_active_compliant_retract() -> None:
         assert adapter._motion_mode == "compliant_retract"
         assert adapter._retract_traj is not None
 
+        # A rejected T2_BARRIER command arriving during active compliant_retract MUST NOT cancel it!
+        res_t2 = adapter.send_motion(make_command("grasp", 2, {"width_m": 0.0}))
+        assert res_t2.status == "rejected_barrier"
+        assert adapter._motion_mode == "compliant_retract"
+        assert adapter._retract_traj is not None
+
         # Retract must proceed to completion (+z lift) uninterrupted
         time.sleep(0.55)
         st_after = adapter.get_state()
         assert st_after.motion_mode == "compliant_retract"
         assert st_after.eef_pose[2] >= z_before + 0.045
+        assert sim.cross_thread_violations == []
+
+
+def test_eval_pause_idle_soft_hold_escalated_to_retract_or_estop_never_leaks_steps() -> None:
+    """Regression: soft_hold -> compliant_retract / hard_estop must clear _soft_hold_brake_steps."""
+    sim = FakeLiberoSim(horizon=220)
+    robot = FakeLiberoRobot(sim)
+    with LiberoRuaHarnessAdapter(
+        sim=sim,
+        robot=robot,
+        enable_rendering=False,
+        clock_mode="eval_pause_idle",
+    ) as adapter:
+        sim.bind_owner_thread(adapter._thread.ident)  # type: ignore[union-attr]
+
+        # 1. Start moving -> soft_hold (sets _soft_hold_brake_steps=2) -> escalate to compliant_retract
+        assert adapter.send_motion(make_command("move_to", 1, {"target_xyz": [0.60, 0.20, 0.14]})).status == "accepted"
+        time.sleep(0.15)
+        adapter.soft_hold("l1_preempt", new_epoch=2)
+        assert adapter._soft_hold_brake_steps == 2
+
+        adapter.compliant_retract(distance_m=0.04, reason="l2_escalate", new_epoch=3)
+        assert adapter._soft_hold_brake_steps == 0
+
+        # Wait for retract trajectory to finish, then confirm stepping pauses completely!
+        time.sleep(0.45)
+        steps_after_retract = sim.steps
+        time.sleep(0.30)
+        assert sim.steps == steps_after_retract, (
+            f"Steps leaked after soft_hold->compliant_retract in eval_pause_idle: "
+            f"{steps_after_retract} -> {sim.steps}"
+        )
+
+        # 2. Start moving -> soft_hold (sets _soft_hold_brake_steps=2) -> escalate to hard_estop
+        assert adapter.send_motion(make_command("move_to", 3, {"target_xyz": [0.42, -0.18, 0.22]})).status == "accepted"
+        time.sleep(0.15)
+        adapter.soft_hold("l1_preempt_2", new_epoch=4)
+        assert adapter._soft_hold_brake_steps == 2
+
+        adapter.hard_estop("l3_escalate", new_epoch=5)
+        assert adapter._soft_hold_brake_steps == 0
+        time.sleep(0.08)
+        steps_at_estop = sim.steps
+        time.sleep(0.30)
+        assert sim.steps == steps_at_estop, (
+            f"Steps leaked after soft_hold->hard_estop in eval_pause_idle: "
+            f"{steps_at_estop} -> {sim.steps}"
+        )
         assert sim.cross_thread_violations == []
 
 
@@ -560,9 +614,17 @@ def test_wait_and_keep_going_do_not_cancel_active_compliant_retract() -> None:
 
 
 def test_epoch_guard_target_xyz_validation_and_for_libero_bounds() -> None:
-    default_guard = EpochFlushGuard()
-    libero_guard = EpochFlushGuard.for_libero()
+    recorder = MockEventRecorder()
+    default_guard = EpochFlushGuard(recorder=recorder)
+    libero_guard = EpochFlushGuard.for_libero(recorder=recorder)
     idle = _make_state(motion_mode="idle", eef_speed_mps=0.0)
+
+    # Public workspace_bounds property matches canonical LIBERO bounds
+    assert libero_guard.workspace_bounds == (
+        LIBERO_WORKSPACE_BOUNDS["x"],
+        LIBERO_WORKSPACE_BOUNDS["y"],
+        LIBERO_WORKSPACE_BOUNDS["z"],
+    )
 
     # Out-of-bounds target_xyz is rejected cleanly BEFORE dispatch (prevents L3 breach!)
     bad_x = ActionCommand(
@@ -575,6 +637,46 @@ def test_epoch_guard_target_xyz_validation_and_for_libero_bounds() -> None:
     ok, reason = default_guard.validate_command(bad_x, idle)
     assert not ok
     assert reason.startswith("target_out_of_workspace:")
+
+    # 3-element numpy arrays are accepted (valid inside bounds, rejected outside bounds)
+    ok_np, reason_np = libero_guard.validate_command(
+        ActionCommand(
+            cmd_id="cmd_np_ok",
+            epoch_id=1,
+            tier="T1_BLENDABLE",
+            name="move_to",
+            args={"target_xyz": np.array([0.45, 0.0, -0.04], dtype=np.float64)},
+        ),
+        idle,
+    )
+    assert ok_np, reason_np
+
+    ok_np_bad, reason_np_bad = libero_guard.validate_command(
+        ActionCommand(
+            cmd_id="cmd_np_bad",
+            epoch_id=1,
+            tier="T1_BLENDABLE",
+            name="move_to",
+            args={"target_xyz": np.array([1.50, 0.0, 0.10], dtype=np.float64)},
+        ),
+        idle,
+    )
+    assert not ok_np_bad
+    assert reason_np_bad.startswith("target_out_of_workspace:")
+
+    # Non-sequence / string target_xyz is cleanly rejected
+    ok_str, reason_str = libero_guard.validate_command(
+        ActionCommand(
+            cmd_id="cmd_str_bad",
+            epoch_id=1,
+            tier="T1_BLENDABLE",
+            name="move_to",
+            args={"target_xyz": "0.45,0.0,0.2"},
+        ),
+        idle,
+    )
+    assert not ok_str
+    assert reason_str.startswith("target_out_of_workspace:")
 
     bad_z_default = ActionCommand(
         cmd_id="cmd_low_z",

@@ -1276,7 +1276,7 @@ class LiberoRuaHarnessAdapter:
                 self._clock_mode == "eval_pause_idle"
                 and self._active_exec is None
                 and self._retract_traj is None
-                and self._soft_hold_brake_steps <= 0
+                and not (self._motion_mode == "soft_hold" and self._soft_hold_brake_steps > 0)
             )
         if pause_idle:
             self._sync_proprio_from_sim_thread(reset_prev=False)
@@ -2270,14 +2270,22 @@ class LiberoRuaHarnessAdapter:
                     monotonic_ns=ts,
                 )
 
-            # Clear non-estop hold/retract modes only when a new actuating motion arrives.
-            if self._motion_mode in ("soft_hold", "compliant_retract"):
-                self._retract_traj = None
-                self._soft_hold_brake_steps = 0
-                self._motion_mode = "idle"
-
-            # 3. Tier 2 Execution Barrier Check (0.03 m/s speed gate & non-overlapping barriers)
+            # 3. Tier 2 Execution Barrier Check (0.03 m/s speed gate, active retract, & non-overlapping barriers)
+            #    MUST run BEFORE clearing soft_hold/compliant_retract so a rejected T2 never cancels an active retract!
             if canonical_tier == "T2_BARRIER":
+                if self._motion_mode == "compliant_retract" and self._retract_traj is not None:
+                    res = CommandResult(
+                        cmd_id=cmd.cmd_id,
+                        epoch_id=cmd.epoch_id,
+                        status="rejected_barrier",
+                        message=(
+                            f"Tier 2 barrier rejected {cmd.name}: active compliant_retract in progress"
+                        ),
+                        actual_eef_pose=cur_pose,
+                        monotonic_ns=ts,
+                    )
+                    self._store_immediate_result_locked(res)
+                    return res
                 if cur_speed > TIER2_BARRIER_MAX_SPEED_MPS:
                     res = CommandResult(
                         cmd_id=cmd.cmd_id,
@@ -2306,6 +2314,12 @@ class LiberoRuaHarnessAdapter:
                     )
                     self._store_immediate_result_locked(res)
                     return res
+
+            # Clear non-estop hold/retract modes only after all gate checks pass for an accepted actuating motion.
+            if self._motion_mode in ("soft_hold", "compliant_retract"):
+                self._retract_traj = None
+                self._soft_hold_brake_steps = 0
+                self._motion_mode = "idle"
 
             # 4. Tier 1 Smooth Waypoint Retargeting & Corner Blending (zero stop!)
             if canonical_tier == "T1_BLENDABLE" and self._active_exec is not None:
@@ -2868,6 +2882,7 @@ class LiberoRuaHarnessAdapter:
             )
             self._retract_start_sim_s = self._sim_time_s
             self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
+            self._soft_hold_brake_steps = 0
             self._preempt_clear_integral = True
             self._motion_mode = "compliant_retract"
             self._latest_state = self._build_robot_state_locked(now_ns())
@@ -2884,6 +2899,7 @@ class LiberoRuaHarnessAdapter:
                     "aborted", f"L3 hard_estop: {reason}", launch_queued=False
                 )
             self._retract_traj = None
+            self._soft_hold_brake_steps = 0
             self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
             self._eef_vel = [0.0] * 6
             self._eef_speed_mps = 0.0

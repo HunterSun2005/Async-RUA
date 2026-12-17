@@ -1259,8 +1259,18 @@ class AsyncScheduler:
                                 if ok:
                                     _dispatch_command(cmd_ready)
                                 else:
+                                    self._record(
+                                        "execution",
+                                        "rejected",
+                                        cur_epoch,
+                                        {"cmd_id": cmd_ready.cmd_id, "cmd_epoch": cmd_ready.epoch_id, "reason": reason},
+                                    )
                                     pending_cmd_queue.clear()
-                                    pending_trigger = "interrupt_flush"
+                                    pending_trigger = (
+                                        "recovery"
+                                        if "target_out_of_workspace" in reason
+                                        else "interrupt_flush"
+                                    )
                     else:
                         ok, reason = self.flush_guard.validate_command(staged_cmd, state)
                         if ok:
@@ -1269,6 +1279,12 @@ class AsyncScheduler:
                             if not _dispatch_command(cmd_ready) and cmd_ready.epoch_id == self.flush_guard.epoch_id:
                                 staged_cmd = cmd_ready
                         elif "stale_epoch" in reason or "estop" in reason or "target_out_of_workspace" in reason:
+                            self._record(
+                                "execution",
+                                "rejected",
+                                cur_epoch,
+                                {"cmd_id": staged_cmd.cmd_id, "cmd_epoch": staged_cmd.epoch_id, "reason": reason},
+                            )
                             staged_cmd = None
                             pending_cmd_queue.clear()
                             pending_trigger = (
