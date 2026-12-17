@@ -86,6 +86,32 @@ def is_barrier_command(cmd: ActionCommand) -> bool:
     return cmd.tier == "T2_BARRIER" or cmd.name in T2_BARRIER_COMMANDS
 
 
+#: ``ActionCommand.stop_on_force_n`` default: a command carrying exactly this did not choose a limit.
+DEFAULT_CMD_STOP_ON_FORCE_N: float = 8.0
+
+#: LIBERO per-primitive L2 contact-force profiles (N). Grasping / pushing an arc / placing legitimately
+#: load the hand more than free-space moves; compliant insertion must stay gentle.
+LIBERO_PRIMITIVE_FORCE_LIMITS: dict[str, float] = {
+    "grasp": 16.0,
+    "arc": 18.0,
+    "push_arc": 18.0,
+    "place_on": 15.0,
+    "compliant_insert": 6.0,
+}
+
+
+def _normalize_primitive_force_limits(limits: Optional[Mapping[str, float]]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    if not limits:
+        return out
+    for name, val in limits.items():
+        lim = float(val)
+        if not math.isfinite(lim) or lim <= 0:
+            raise ValueError(f"primitive_force_limits[{name!r}] must be a positive finite force, got {val!r}")
+        out[str(name)] = lim
+    return out
+
+
 class EpochFlushGuard:
     """Global atomic `epoch_id` guard, L1/L2/L3 flush FSM, and Tier 2 Execution Barrier.
 
@@ -108,6 +134,7 @@ class EpochFlushGuard:
         barrier_max_speed_mps: float = TIER2_BARRIER_MAX_SPEED_MPS,
         barrier_max_remaining_ms: float = 40.0,
         clock_ns: Callable[[], int] = now_ns,
+        primitive_force_limits: Optional[Mapping[str, float]] = None,
     ) -> None:
         if initial_epoch < 0:
             raise ValueError("initial_epoch must be non-negative")
@@ -126,6 +153,9 @@ class EpochFlushGuard:
         self._clock_ns: Callable[[], int] = clock_ns
 
         self._default_l2_force_limit_n: float = float(default_l2_force_limit_n)
+        self._primitive_force_limits: dict[str, float] = _normalize_primitive_force_limits(
+            primitive_force_limits
+        )
         self._l3_force_limit_n: float = float(l3_force_limit_n)
         self._workspace_bounds: WorkspaceBoundsTuple = _normalize_workspace_bounds(workspace_bounds)
         self._retract_distance_m: float = float(retract_distance_m)
@@ -156,6 +186,7 @@ class EpochFlushGuard:
         recorder: Optional[EventRecorder] = None,
         *,
         default_l2_force_limit_n: float = 14.0,
+        primitive_force_limits: Optional[Mapping[str, float]] = None,
         **kwargs: Any,
     ) -> "EpochFlushGuard":
         """Create an `EpochFlushGuard` preconfigured with canonical LIBERO workspace bounds & L2 force limit.
@@ -163,14 +194,22 @@ class EpochFlushGuard:
         Uses `LIBERO_WORKSPACE_BOUNDS` (`x=(0.05, 0.90)`, `y=(-0.55, 0.55)`, `z=(-0.05, 0.80)`),
         matching `rua_harness/benches/libero/control.py` (`FLOOR_Z = -0.05`), and a 14.0 N default
         L2 force limit so gentle OSC bowl/object grazing does not trip L2 prematurely.
+
+        Adds primitive-aware L2 profiles (`LIBERO_PRIMITIVE_FORCE_LIMITS`: grasp 16 N, arc 18 N,
+        place_on 15 N, compliant_insert 6 N); entries in ``primitive_force_limits`` override them.
+        Explicit command tightening (``cmd.stop_on_force_n < 8.0``) always wins.
         """
         from async_rua.sim_wallclock.libero_adapter import LIBERO_WORKSPACE_BOUNDS
 
         kwargs.setdefault("workspace_bounds", LIBERO_WORKSPACE_BOUNDS)
+        limits = dict(LIBERO_PRIMITIVE_FORCE_LIMITS)
+        if primitive_force_limits:
+            limits.update({str(k): float(v) for k, v in primitive_force_limits.items()})
         return cls(
             hal=hal,
             recorder=recorder,
             default_l2_force_limit_n=default_l2_force_limit_n,
+            primitive_force_limits=limits,
             **kwargs,
         )
 
@@ -201,6 +240,44 @@ class EpochFlushGuard:
         """Configured default L2 compliant-abort contact force limit (Newtons)."""
         with self._lock:
             return self._default_l2_force_limit_n
+
+    @property
+    def primitive_force_limits(self) -> dict[str, float]:
+        """Per-primitive L2 contact force limits (Newtons) applied when a command keeps the default."""
+        with self._lock:
+            return dict(self._primitive_force_limits)
+
+    def l2_force_limit_for(
+        self,
+        active_cmd: Optional[ActionCommand],
+        state: Optional[RobotState] = None,
+    ) -> float:
+        """Effective L2 force limit (N) for ``active_cmd`` (or ``state.in_flight_cmd`` when watchdog-polled).
+
+        Precedence: explicit tightening (``stop_on_force_n < 8.0``, never looser than the primitive
+        profile) > primitive profile (command left the 8.0 N default) > explicit command value >
+        LIBERO default promotion (8.0 N default -> guard default for non-insert primitives) > default.
+        """
+        with self._lock:
+            default_l2_limit = self._default_l2_force_limit_n
+            prim_limits = self._primitive_force_limits
+            cmd_name: Optional[str] = None
+            if active_cmd is not None:
+                cmd_name = active_cmd.name
+            elif state is not None and state.in_flight_cmd is not None and state.in_flight_cmd.name:
+                cmd_name = state.in_flight_cmd.name
+            prim = prim_limits.get(cmd_name) if cmd_name is not None else None
+        if active_cmd is None or not (active_cmd.stop_on_force_n > 0):
+            return prim if prim is not None else default_l2_limit
+        cmd_limit = float(active_cmd.stop_on_force_n)
+        is_default = math.isclose(cmd_limit, DEFAULT_CMD_STOP_ON_FORCE_N, abs_tol=1e-6)
+        if cmd_limit < DEFAULT_CMD_STOP_ON_FORCE_N and not is_default:
+            return min(cmd_limit, prim) if prim is not None else cmd_limit
+        if is_default and prim is not None:
+            return prim
+        if default_l2_limit > DEFAULT_CMD_STOP_ON_FORCE_N and active_cmd.name != "compliant_insert" and is_default:
+            return max(cmd_limit, default_l2_limit)
+        return cmd_limit
 
     @property
     def flush_count(self) -> int:
@@ -689,16 +766,16 @@ class EpochFlushGuard:
                             else:
                                 hal_state = hal.soft_hold(reason=reason)
                         elif level == "L2_COMPLIANT_ABORT":
+                            retract_kwargs: dict[str, Any] = {
+                                "distance_m": retract_distance_m,
+                                "reason": reason,
+                            }
                             if _accepts_kwarg(hal.compliant_retract, "new_epoch"):
-                                hal_state = hal.compliant_retract(
-                                    distance_m=retract_distance_m,
-                                    reason=reason,
-                                    new_epoch=new_epoch,  # type: ignore[call-arg]
-                                )
-                            else:
-                                hal_state = hal.compliant_retract(
-                                    distance_m=retract_distance_m, reason=reason
-                                )
+                                retract_kwargs["new_epoch"] = new_epoch
+                            if _accepts_kwarg(hal.compliant_retract, "contact_wrench_6d"):
+                                # Wrench-normal directed retract: forward the measured contact wrench.
+                                retract_kwargs["contact_wrench_6d"] = [float(v) for v in state.wrench_6d]
+                            hal_state = hal.compliant_retract(**retract_kwargs)  # type: ignore[call-arg]
                         else:
                             if _accepts_kwarg(hal.hard_estop, "new_epoch"):
                                 hal_state = hal.hard_estop(
@@ -818,7 +895,6 @@ class EpochFlushGuard:
             if self._estop_latched:
                 return None
             l3_limit = self._l3_force_limit_n
-            default_l2_limit = self._default_l2_force_limit_n
 
         if active_cmd is not None:
             aborted_ids: Optional[list[str]] = [active_cmd.cmd_id]
@@ -849,18 +925,7 @@ class EpochFlushGuard:
                 aborted_cmd_ids=aborted_ids,
             )
 
-        if active_cmd is not None and active_cmd.stop_on_force_n > 0:
-            cmd_limit = float(active_cmd.stop_on_force_n)
-            if (
-                default_l2_limit > 8.0
-                and active_cmd.name != "compliant_insert"
-                and math.isclose(cmd_limit, 8.0, abs_tol=1e-6)
-            ):
-                l2_limit = max(cmd_limit, default_l2_limit)
-            else:
-                l2_limit = cmd_limit
-        else:
-            l2_limit = default_l2_limit
+        l2_limit = self.l2_force_limit_for(active_cmd, state=state)
         if force_n > l2_limit:
             # Suppress L2 re-trigger while the robot is already executing compliant_retract
             # (L3 critical force / workspace checks above still escalate immediately).
@@ -1440,15 +1505,19 @@ class GuardedRobotHAL:
         reason: str = "",
         *,
         new_epoch: Optional[int] = None,
+        contact_wrench_6d: Optional[list[float]] = None,
     ) -> RobotState:
         with self._guard._hal_flush_lock:
             if new_epoch is not None:
                 self.bump_min_epoch(new_epoch)
+            kwargs: dict[str, Any] = {"distance_m": distance_m, "reason": reason}
             if new_epoch is not None and _accepts_kwarg(self._hal.compliant_retract, "new_epoch"):
-                return self._hal.compliant_retract(
-                    distance_m=distance_m, reason=reason, new_epoch=new_epoch  # type: ignore[call-arg]
-                )
-            return self._hal.compliant_retract(distance_m=distance_m, reason=reason)
+                kwargs["new_epoch"] = new_epoch
+            if contact_wrench_6d is not None and _accepts_kwarg(
+                self._hal.compliant_retract, "contact_wrench_6d"
+            ):
+                kwargs["contact_wrench_6d"] = list(contact_wrench_6d)
+            return self._hal.compliant_retract(**kwargs)  # type: ignore[call-arg]
 
     def hard_estop(self, reason: str = "", *, new_epoch: Optional[int] = None) -> RobotState:
         with self._guard._hal_flush_lock:
