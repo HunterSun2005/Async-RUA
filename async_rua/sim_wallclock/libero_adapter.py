@@ -39,7 +39,7 @@ from __future__ import annotations
 import math
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Literal, Optional, Sequence
 
 import cv2
@@ -59,6 +59,7 @@ from async_rua.contracts import (
     now_ns,
 )
 from async_rua.primitives import infer_command_tier, validate_primitive_args
+from async_rua.primitives.local.motion import LocalMotion
 
 #: Official LIBERO / robosuite OSC_POSE control period (20 Hz).
 LIBERO_CONTROL_DT: float = 0.05
@@ -655,6 +656,8 @@ class _ActiveExecution:
     far_before: Optional[float] = None
     strain_steps: int = 0
     max_lag_m: float = 0.0
+    pending_target: Optional[np.ndarray] = None
+    local: Optional[LocalMotion] = None
 
 
 # ----------------------------------------------------------------------
@@ -2146,6 +2149,23 @@ class LiberoRuaHarnessAdapter:
             return h, h, h, None
 
         if active.phase == "traj" and active.traj is not None:
+            if active.pending_target is not None:
+                target = active.pending_target
+                active.pending_target = None
+                if active.cmd.epoch_id >= self._min_epoch_id:
+                    pose = self._tcp_pose_4x4
+                    active.traj = _SmoothPoseTrajectory(
+                        [pose[:3, 3].copy(), target], pose[:3, :3], active.traj.rot1,
+                        v0=self._eef_vel[:3], speed_mps=active.traj.speed_mps,
+                        blend_radius_m=active.cmd.blend_radius_m,
+                        standard_trapezoid=self._use_standard_trapezoid,
+                    )
+                    active.cmd = replace(active.cmd, args={**active.cmd.args, "target_xyz": target.tolist()})
+                    active.phase_start_sim_s = sim_t
+                    active.phase_duration_s = active.traj.duration_s
+                    active.planned_end_pose = _pose4x4_to_7d(active.traj.end_pose_4x4)
+                    active.settle_steps = 0
+                    active.far_before = None
             # Zero-stop Tier 1 corner handoff on the exact 20 Hz tick entering blend zone.
             if (
                 self._queued_blend_cmd is not None
@@ -2182,6 +2202,31 @@ class LiberoRuaHarnessAdapter:
             # v1.5 elbow-room slowdown: advance trajectory time by scale*dt per 20 Hz tick by
             # shifting phase_start (keeps every elapsed-time consumer consistent).
             speed_scale = self._update_elbow_speed_scale_locked()
+            if active.local is not None:
+                pose = self._tcp_pose_4x4.copy()
+                force = np.asarray(self._wrench_6d[:3])
+                step = active.local.step(pose[:3, 3], force, dt * speed_scale)
+                if step is not None:
+                    target = pose.copy()
+                    target[:3, 3] += step.delta_xyz
+                    if step.phase == "L2" or not self.check_reachability(target[:3, 3])[0]:
+                        self._guard_abort_locked("local_L2", give_way=False, detail={"phase": step.phase})
+                        return pose, pose, pose, None
+                    if active.cmd.name == "arc":
+                        local = active.local
+                        radius = pose[:3, 3] - local.hinge
+                        tangent = np.cross(local.axis, radius)
+                        angle = (tangent @ step.delta_xyz) / (tangent @ tangent)
+                        target[:3, :3] = _rotation_from_rotvec(local.axis*angle) @ pose[:3, :3]
+                    else:
+                        rotation, _, _ = active.traj.evaluate(sim_t + dt - active.phase_start_sim_s)
+                        target[:3, :3] = rotation[:3, :3]
+                    active.local.finished = step.stopped
+                    active.plan_target_xyz = target[:3, 3].copy()
+                    active.plan_move_xyz = np.asarray(step.delta_xyz)
+                    active.plan_settling = step.stopped
+                    self._hold_pose_4x4 = target.copy()
+                    return pose, target, target, grip_open
             elapsed_prev = max(0.0, sim_t - active.phase_start_sim_s)
 
             if elapsed_prev >= active.traj.duration_s - 1e-9:
@@ -2256,8 +2301,12 @@ class LiberoRuaHarnessAdapter:
             if self._run_dynamics_guards_locked(active):
                 return
 
+            # A correction may have arrived while sim.step ran outside the lock.
+            if active.pending_target is not None:
+                return
+
             # Compliant insertion force guard
-            if active.compliant_mode:
+            if active.compliant_mode and (active.local is None or not active.local.started):
                 f_norm = float(np.linalg.norm(self._wrench_6d[:3]))
                 if f_norm >= active.force_limit_n:
                     relieved = self._tcp_pose_4x4.copy()
@@ -2272,8 +2321,12 @@ class LiberoRuaHarnessAdapter:
                     return
 
             elapsed = sim_t - active.phase_start_sim_s
-            if elapsed >= active.traj.duration_s - 1e-9:
-                self._hold_pose_4x4 = active.traj.end_pose_4x4.copy()
+            local = active.local
+            if local and local.started and not local.finished:
+                return
+            if (local and local.finished) or elapsed >= active.traj.duration_s - 1e-9:
+                if not local or not local.finished:
+                    self._hold_pose_4x4 = active.traj.end_pose_4x4.copy()
                 if active.post_traj_action == "grasp_close":
                     active.prior_duration_s = active.traj.duration_s
                     active.phase = "gripper_close"
@@ -2915,6 +2968,52 @@ class LiberoRuaHarnessAdapter:
     # ------------------------------------------------------------------
     # Motion Dispatch, Blending & Tier 2 Barrier Enforcement
     # ------------------------------------------------------------------
+    def send_local_motion(self, cmd: ActionCommand, *, rim: bool = False) -> CommandResult:
+        """Opt in to v3 feedback under the normal dispatch, epoch and reachability gates."""
+        with self._lock:
+            if self._active_exec or self._motion_mode in ("estop", "compliant_retract"):
+                return CommandResult(cmd.cmd_id, cmd.epoch_id, "rejected_barrier", "busy")
+            try:
+                local = LocalMotion(cmd, self._tcp_pose_4x4[:3, 3], rim)
+            except (ValueError, KeyError, TypeError, IndexError):
+                return CommandResult(cmd.cmd_id, cmd.epoch_id, "aborted", "invalid local motion")
+            # Reuse canonical HAL validation and trajectory preparation for each tier.
+            base = cmd
+            if cmd.name in ("arc", "push_pull"):
+                name = "move_to" if cmd.name == "arc" else "compliant_insert"
+                base = replace(cmd, name=name, args={"target_xyz": local.goal.tolist()})
+            if base.tier != infer_command_tier(base.name) or not self.check_reachability(local.goal)[0]:
+                return CommandResult(cmd.cmd_id, cmd.epoch_id, "rejected_barrier", "invalid tier or goal")
+            result = self._dispatch_motion(base)
+            active = self._active_exec
+            if result.status == "accepted" and active is not None and active.phase == "traj":
+                active.cmd = cmd
+                active.local = local
+                self._latest_state = self._build_robot_state_locked(now_ns())
+            return result
+
+    def retarget(self, cmd_id: str, new_target_xyz: Sequence[float], *, max_shift_m: float = 0.05) -> bool:
+        """Queue an in-place correction. Only the simulation thread rebuilds the trajectory."""
+        try:
+            target = np.array(new_target_xyz, dtype=float)
+        except (TypeError, ValueError):
+            return False
+        if (target.shape != (3,) or not np.isfinite(target).all()
+                or not math.isfinite(max_shift_m) or max_shift_m < 0
+                or any(not lo <= x <= hi for x, (lo, hi) in zip(target, self._workspace_bounds))
+                or not self.check_reachability(target)[0]):
+            return False
+        with self._lock:
+            active = self._active_exec
+            if (active is None or active.cmd.cmd_id != cmd_id or active.cmd.name != "move_to"
+                    or active.cmd.tier != "T1_BLENDABLE" or active.phase != "traj" or active.traj is None
+                    or active.cmd.epoch_id < self._min_epoch_id or self._sim_over
+                    or self._motion_mode not in ("moving", "blending")
+                    or np.linalg.norm(target - active.traj.end_xyz) > max_shift_m + 1e-12):
+                return False
+            active.pending_target = target
+            return True
+
     def send_motion(self, cmd: ActionCommand) -> CommandResult:
         """Submit an ``ActionCommand`` (Tier 0, Tier 1 blending, or Tier 2 barrier)."""
         res = self._dispatch_motion(cmd)

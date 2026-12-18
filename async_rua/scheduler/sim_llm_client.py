@@ -22,7 +22,7 @@ import math
 import random
 import re
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from async_rua.contracts.types import (
     ActionCommand,
@@ -313,6 +313,20 @@ def _is_pair_satisfied(
     return pz >= tz - 0.025 and pz <= tz + place_h * 0.5 + pick_h + 0.06
 
 
+def _action_line(cmd: ActionCommand) -> str:
+    """Encode the perception-driven simulator policy in the same wire units as vLLM."""
+    args = cmd.args
+    if cmd.name in ("move_to", "grasp"):
+        xyz = ",".join(str(round(x * 1000)) for x in args["target_xyz"])
+        name = "move" if cmd.name == "move_to" else "grasp"
+        return f"{name}(xyz({xyz}))"
+    if cmd.name == "lift":
+        return f"lift(dz={round(args['delta_z'] * 1000)})"
+    if cmd.name == "wait":
+        return f"wait({round(args['duration_s'] * 1000)})"
+    return {"keep_going": "keep()", "done": "done()", "release": "release()"}[cmd.name]
+
+
 class SimulatedPreemptableLLMClient:
     """Realistic local preemptable LLM simulator conforming to `InferenceClient`."""
 
@@ -364,6 +378,7 @@ class SimulatedPreemptableLLMClient:
         *,
         snapshot: Optional[WorldSnapshot] = None,
         task_instruction: str = "",
+        on_text_chunk: Optional[Callable[[str], None]] = None,
     ) -> InferenceResponse:
         """Simulate KV-cache-aware prefill + chunked streaming decode with <15ms abort."""
         start_t = time.monotonic()
@@ -412,7 +427,7 @@ class SimulatedPreemptableLLMClient:
                 epoch_id=epoch_id,
                 task_instruction=resolved_instruction,
             )
-            payload_json = json.dumps(
+            payload_json = (_action_line(cmd) + "\n") if on_text_chunk else json.dumps(
                 {
                     "name": cmd.name,
                     "args": cmd.args,
@@ -457,6 +472,8 @@ class SimulatedPreemptableLLMClient:
                 piece = payload_json[i * chunk_len : (i + 1) * chunk_len]
                 if piece:
                     emitted_parts.append(piece)
+                    if on_text_chunk:
+                        on_text_chunk(piece)
 
             if cancel_event.is_set():
                 partial = "".join(emitted_parts)

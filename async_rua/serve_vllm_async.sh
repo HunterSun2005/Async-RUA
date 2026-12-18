@@ -207,6 +207,7 @@ if [[ "$SPEC_METHOD" == "dflash" ]]; then
     --block-size 128 \
     --enable-prefix-caching \
     --enable-chunked-prefill \
+    --enable-prompt-tokens-details \
     --speculative-config "{\"method\":\"dflash\",\"num_speculative_tokens\":${SPEC_TOKENS},\"draft_sample_method\":\"probabilistic\",\"model\":\"${DRAFT_MODEL}\"}" \
     "${EXTRA_FLAGS[@]}" \
     "$@"

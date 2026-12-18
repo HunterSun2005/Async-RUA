@@ -266,6 +266,9 @@ class OverlapMetrics:
     spec_discarded: int = 0
     wasted_infer_ms: float = 0
     ttfa_s: float | None = None
+    idle_gaps_ms: list[float] = field(default_factory=list)
+    stale_commands: int = 0
+    blended_commands: int = 0
 
     @property
     def overlap(self) -> float:
@@ -487,6 +490,12 @@ class StreamingEngineV3:
                 self._finish_turn(turn)
             return proposed
 
+    def finish_episode(self) -> None:
+        """Account for unfinished and unused predictions without a terminal safety flush."""
+        with self._lock:
+            for turn in list(self._pending.values()):
+                self._finish_turn(turn, discard=True)
+
     def abort_turn(self, turn: StreamingTurn) -> None:
         with self._lock:
             if turn is self.inflight:
@@ -544,6 +553,9 @@ class StreamingEngineV3:
                 result = self.hal.wait_for_cmd(active.seg_id, timeout_s=0)
                 if result.cmd_id != active.seg_id or result.epoch_id not in (0, active.epoch_id):
                     return None
+                if result.status == "aborted" and result.message == "local_L2":
+                    self.guard.trigger_flush("L2_COMPLIANT_ABORT", result.message, state)
+                    return None
                 self._settle(active, result.status == "completed", state)
                 if active.state == "failed":
                     return None
@@ -600,12 +612,17 @@ class StreamingEngineV3:
                 raise
             if epoch != self.guard.epoch_id:
                 return None
+            if result.status == "rejected_stale_epoch" or result.epoch_id != epoch:
+                self.metrics.stale_commands += 1
             if (result.status not in ("accepted", "completed", "noop", "blended")
                     or result.cmd_id != seg.seg_id or result.epoch_id != epoch):
                 self.guard.trigger_flush("L0_REPLAN", "dispatch_rejected", state)
                 return None
             self.queue.transition(seg, "active")
-            self.metrics.idle_gap_s += (seg.started_ns - self._idle_since) / 1e9
+            gap = (seg.started_ns - self._idle_since) / 1e9
+            self.metrics.idle_gap_s += gap
+            self.metrics.idle_gaps_ms.append(gap * 1000)
+            self.metrics.blended_commands += int(result.status == "blended")
             if self.metrics.ttfa_s is None and seg.tier != "T0_READONLY":
                 self.metrics.ttfa_s = (seg.started_ns - self._start) / 1e9
             turn = self._pending.get(seg.plan_id)

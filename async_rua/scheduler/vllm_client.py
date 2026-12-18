@@ -30,7 +30,7 @@ import math
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Literal, Optional, Sequence
+from typing import Any, Callable, Literal, Optional, Sequence
 
 import httpx
 
@@ -42,6 +42,7 @@ from async_rua.contracts.types import (
     WorldSnapshot,
     make_id,
 )
+from async_rua.perception_daemon.gpu_lease import GpuLease
 from async_rua.scheduler.python_compiler import (
     FAST_RUA_PYTHON_TOOLS,
     NATIVE_ASYNC_TOOLS,
@@ -49,10 +50,10 @@ from async_rua.scheduler.python_compiler import (
     compile_python_cell_to_commands,
 )
 
-ProtocolMode = Literal["native_json", "fast_rua_python", "native_tools"]
+ProtocolMode = Literal["native_json", "fast_rua_python", "native_tools", "action_line_v3"]
 
 _VALID_PROTOCOL_MODES: frozenset[str] = frozenset(
-    {"native_json", "fast_rua_python", "native_tools"}
+    {"native_json", "fast_rua_python", "native_tools", "action_line_v3"}
 )
 _VALID_TIERS: set[str] = {"T0_READONLY", "T1_BLENDABLE", "T2_BARRIER"}
 _T0_PRIMITIVES: set[str] = {"keep_going", "wait", "done", "observe", "noop"}
@@ -501,6 +502,9 @@ def parse_action_commands(
     default_blend_radius_m: float = 0.03,
 ) -> list[ActionCommand]:
     """Parse OpenAI tool calls, Qwen3.8 XML tool calls, Fast-RUA `python(code)`, or JSON into ActionCommands."""
+    if protocol_mode == "action_line_v3":
+        # Late binding and dispatch belong exclusively to StreamingEngineV3.
+        return []
     commands: list[ActionCommand] = []
 
     effective_tool_calls: list[dict[str, Any]] = list(tool_calls or [])
@@ -576,6 +580,9 @@ class _StreamAccumulator:
 
     def __init__(self, start_t: float) -> None:
         self.start_t = start_t
+        self.reply: RawInferenceReply | InferenceResponse | None = None
+        self.on_text_chunk: Optional[Callable[[str], None]] = None
+        self.on_first_token: Optional[Callable[[], None]] = None
         self.text_parts: list[str] = []
         self.reasoning_parts: list[str] = []
         self.tool_calls: dict[int, dict[str, Any]] = {}
@@ -603,6 +610,13 @@ class _StreamAccumulator:
             self.cached_tokens = int(usage["prompt_cache_hit_tokens"])
             self.has_explicit_cached_tokens = True
 
+    def first_token(self) -> None:
+        if not self.has_first_token:
+            self.has_first_token = True
+            self.ttft_ms = (time.monotonic() - self.start_t) * 1000.0
+            if self.on_first_token:
+                self.on_first_token()
+
     def add_chunk(self, chunk: dict[str, Any]) -> None:
         usage = chunk.get("usage")
         if isinstance(usage, dict):
@@ -616,22 +630,18 @@ class _StreamAccumulator:
             if not isinstance(reasoning, str) or not reasoning:
                 reasoning = delta.get("reasoning")
             if isinstance(reasoning, str) and reasoning:
-                if not self.has_first_token:
-                    self.has_first_token = True
-                    self.ttft_ms = (time.monotonic() - self.start_t) * 1000.0
+                self.first_token()
                 self.reasoning_parts.append(reasoning)
 
             content = delta.get("content")
             if isinstance(content, str) and content:
-                if not self.has_first_token:
-                    self.has_first_token = True
-                    self.ttft_ms = (time.monotonic() - self.start_t) * 1000.0
+                self.first_token()
                 self.text_parts.append(content)
+                if self.on_text_chunk:
+                    self.on_text_chunk(content)
 
             for piece in delta.get("tool_calls") or []:
-                if not self.has_first_token:
-                    self.has_first_token = True
-                    self.ttft_ms = (time.monotonic() - self.start_t) * 1000.0
+                self.first_token()
                 self._merge_tool_call(piece)
 
             if choice.get("finish_reason") is not None:
@@ -705,6 +715,8 @@ class PreemptableVLLMClient:
         extra_body: Optional[dict[str, Any]] = None,
         tools: Optional[list[dict[str, Any]]] = None,
         scrape_metrics_prefix_cache: bool = True,
+        gpu_lease: Optional[GpuLease] = None,
+        on_text_chunk: Optional[Callable[[str], None]] = None,
     ) -> None:
         if protocol_mode not in _VALID_PROTOCOL_MODES:
             raise ValueError(
@@ -712,6 +724,9 @@ class PreemptableVLLMClient:
             )
         self.base_url = base_url.rstrip("/")
         self._completions_url = f"{self.base_url}/chat/completions"
+        self.gpu_lease = gpu_lease
+        self.on_text_chunk = on_text_chunk
+        self._metrics_task: Optional[asyncio.Task[None]] = None
         self._metrics_url = _derive_metrics_url(self.base_url)
         self.scrape_metrics_prefix_cache = bool(scrape_metrics_prefix_cache)
         self.abort_endpoint_path = str(abort_endpoint_path)
@@ -811,6 +826,9 @@ class PreemptableVLLMClient:
     async def aclose(self) -> None:
         """Abort all active streams and close the underlying AsyncClient."""
         await self.abort_all(reason="client_closed")
+        if self._metrics_task and not self._metrics_task.done():
+            self._metrics_task.cancel()
+            await asyncio.gather(self._metrics_task, return_exceptions=True)
         if self._http is not None and not self._http.is_closed:
             await self._http.aclose()
 
@@ -850,6 +868,7 @@ class PreemptableVLLMClient:
         *,
         tools: Optional[list[dict[str, Any]]] = None,
         max_tokens: Optional[int] = None,
+        on_text_chunk: Optional[Callable[[str], None]] = None,
     ) -> tuple[_StreamAccumulator, float, bool, Optional[str]]:
         """Run one preemptable HTTP SSE stream and return `(acc, elapsed_ms, aborted, abort_reason)`."""
         start_t = time.monotonic()
@@ -862,6 +881,11 @@ class PreemptableVLLMClient:
             self._finalize_abort_latency(request_id)
             return acc, 0.0, True, reason
 
+        lease = self.gpu_lease
+        acc.on_text_chunk = on_text_chunk or self.on_text_chunk
+        if lease:
+            lease.set_phase("PREFILL", request_id)
+            acc.on_first_token = lambda: lease.set_phase("DECODE", request_id)
         self._cancel_events[request_id] = cancel_event
         stream_task = asyncio.create_task(
             self._stream_request(
@@ -895,6 +919,8 @@ class PreemptableVLLMClient:
                 return acc, elapsed_ms, True, reason
             raise
         finally:
+            if lease:
+                lease.set_phase("IDLE", request_id)
             self._active_tasks.pop(request_id, None)
             self._cancel_events.pop(request_id, None)
             self._abort_reasons.pop(request_id, None)
@@ -907,7 +933,14 @@ class PreemptableVLLMClient:
 
         self._last_finish_reason = acc.finish_reason
         self._update_ema(elapsed_ms)
-        await self._maybe_populate_cached_tokens_from_metrics(acc)
+        if (self.scrape_metrics_prefix_cache and acc.prompt_tokens > 0
+                and not acc.has_explicit_cached_tokens
+                and (self._metrics_task is None or self._metrics_task.done())):
+            # At most one scrape outstanding. Never wait on metrics in the action loop.
+            self._metrics_task = asyncio.create_task(self._maybe_populate_cached_tokens_from_metrics(acc))
+            if self.protocol_mode != "action_line_v3" and acc.on_text_chunk is None:
+                # Legacy callers read local Prometheus counters immediately on return.
+                await asyncio.wait({self._metrics_task}, timeout=.01)
         return acc, elapsed_ms, False, None
 
     async def _maybe_populate_cached_tokens_from_metrics(
@@ -991,6 +1024,16 @@ class PreemptableVLLMClient:
             estimated = int(round(delta_hits))
 
         acc.cached_tokens = max(0, min(prompt_tokens, estimated))
+        if acc.reply is not None:
+            acc.reply.cached_tokens = acc.cached_tokens
+
+    async def stream_action_lines(
+        self, messages: list[dict[str, Any]], *, epoch_id: int, request_id: str,
+        on_text_chunk: Optional[Callable[[str], None]] = None,
+    ) -> RawInferenceReply:
+        """Pass unbuffered text deltas to the engine, leaving newline framing to its parser."""
+        return await self.generate_raw(messages, epoch_id=epoch_id, request_id=request_id,
+                                       tools=[], on_text_chunk=on_text_chunk)
 
     async def generate_raw(
         self,
@@ -1000,11 +1043,13 @@ class PreemptableVLLMClient:
         request_id: str,
         tools: Optional[list[dict[str, Any]]] = None,
         max_tokens: Optional[int] = None,
+        on_text_chunk: Optional[Callable[[str], None]] = None,
     ) -> RawInferenceReply:
         """Execute a preemptable streaming request returning raw content, tool calls, and finish_reason."""
         acc, elapsed_ms, aborted, abort_reason = await self._execute_stream(
             messages,
             request_id,
+            on_text_chunk=on_text_chunk,
             tools=tools,
             max_tokens=max_tokens,
         )
@@ -1039,7 +1084,7 @@ class PreemptableVLLMClient:
                 raw_tool_calls = []
                 content = raw_text
 
-        return RawInferenceReply(
+        acc.reply = RawInferenceReply(
             request_id=request_id,
             epoch_id=epoch_id,
             content=content,
@@ -1055,6 +1100,7 @@ class PreemptableVLLMClient:
             abort_reason=None,
             reasoning=acc.reasoning_text,
         )
+        return acc.reply
 
     async def generate(
         self,
@@ -1064,6 +1110,7 @@ class PreemptableVLLMClient:
         *,
         snapshot: Optional[WorldSnapshot] = None,
         task_instruction: str = "",
+        on_text_chunk: Optional[Callable[[str], None]] = None,
     ) -> InferenceResponse:
         """Execute a streaming OpenAI chat completion that can be preempted mid-flight."""
         del task_instruction
@@ -1073,6 +1120,7 @@ class PreemptableVLLMClient:
         acc, elapsed_ms, aborted, abort_reason = await self._execute_stream(
             messages,
             request_id,
+            on_text_chunk=on_text_chunk,
         )
         if aborted:
             return InferenceResponse(
@@ -1098,7 +1146,7 @@ class PreemptableVLLMClient:
             default_blend_radius_m=self.default_blend_radius_m,
         )
 
-        return InferenceResponse(
+        acc.reply = InferenceResponse(
             request_id=request_id,
             epoch_id=epoch_id,
             commands=commands,
@@ -1111,6 +1159,7 @@ class PreemptableVLLMClient:
             aborted=False,
             abort_reason=None,
         )
+        return acc.reply
 
     async def _stream_request(
         self,
@@ -1193,7 +1242,10 @@ class PreemptableVLLMClient:
                 acc.reasoning_parts.append(reasoning)
             content = msg.get("content")
             if isinstance(content, str) and content:
+                acc.first_token()
                 acc.text_parts.append(content)
+                if acc.on_text_chunk:
+                    acc.on_text_chunk(content)
             for idx, tc in enumerate(msg.get("tool_calls") or []):
                 call = dict(tc)
                 call.setdefault("index", idx)

@@ -102,6 +102,7 @@ class RunnerConfig:
     max_steps: int = 80
     timeout_s: float = DEFAULT_TIMEOUT_S
     seed: int = 0
+    engine_version: Literal["v1", "v3"] = "v1"
 
 
 class AsyncRUARunner:
@@ -282,7 +283,8 @@ class AsyncRUARunner:
                     model=self.config.vllm_model,
                     api_key=self.config.vllm_api_key,
                     max_tokens=self.config.vllm_max_tokens,
-                    protocol_mode=self.config.llm_protocol_mode,
+                    protocol_mode=("action_line_v3" if self.config.engine_version == "v3"
+                                   else self.config.llm_protocol_mode),
                 ),
                 True,
             )
@@ -329,9 +331,45 @@ class AsyncRUARunner:
         run_mode = mode or self.config.mode
         self.start()
 
+        if self.config.engine_version == "v3":
+            return await self._run_v3_episode(task_spec, run_mode)
         if run_mode in ("sync", "sync_fair"):
             return await self._run_sync_episode(task_spec, fair=(run_mode == "sync_fair"))
         return await self._run_async_episode(task_spec, mode=run_mode)
+
+    async def _run_v3_episode(self, task: TaskSpec, mode: RunMode) -> TaskEvalResult:
+        from async_rua.flush_guard.epoch_guard_v3 import EpochFlushGuardV3
+        from async_rua.perception_daemon.gpu_lease import GpuLease
+        from async_rua.scheduler.episode_v3 import StreamingEpisode
+
+        self._reset_hal(task)
+        cfg = self.config
+        recorder = self._make_recorder(task.task_id, mode)
+        make_guard = EpochFlushGuardV3.for_libero if self._is_libero_hal() else EpochFlushGuardV3
+        guard = make_guard(self.hal, recorder)
+        self._last_flush_guard = guard
+        self._last_sandbox_runner = None
+        lease = GpuLease()
+        perception = PerceptionDaemon(
+            self.hal, gpu_lease=lease, task_instruction=task.instruction,
+            config=PerceptionConfig(rate_hz=cfg.perception_rate_hz, segmenter_backend=cfg.perception_backend,
+                                    sam3_url=cfg.sam3_url, seed=cfg.seed, lazy_jpeg=True),
+            recorder=recorder, epoch_provider=lambda: guard.epoch_id,
+        )
+        client, owned = self._build_inference_client()
+        if isinstance(client, PreemptableVLLMClient):
+            previous_lease = client.gpu_lease
+            client.gpu_lease = lease
+        try:
+            episode = StreamingEpisode(self.hal, guard, perception, client, recorder, task, cfg)
+            return await episode.run(mode)
+        finally:
+            perception.close()
+            if isinstance(client, PreemptableVLLMClient):
+                client.gpu_lease = previous_lease
+                if owned:
+                    await client.aclose()
+            recorder.close()
 
     async def _run_sync_episode(
         self, task_spec: TaskSpec, *, fair: bool = False
@@ -704,6 +742,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         choices=("sync", "sync_fair", "async_m1", "async_m2"),
         default="async_m2",
     )
+    p.add_argument("--engine-version", choices=("v1", "v3"), default="v1")
     p.add_argument("--task", default="all", help="Task ID or 'all' for the 5-task suite")
     p.add_argument("--llm-backend", choices=("sim", "vllm"), default="sim")
     p.add_argument(
@@ -763,6 +802,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _build_arg_parser().parse_args(argv)
     cfg = RunnerConfig(
         mode=args.mode,
+        engine_version=args.engine_version,
         llm_backend=args.llm_backend,
         llm_protocol_mode=args.llm_protocol_mode,
         mode_a_runtime=args.mode_a_runtime,

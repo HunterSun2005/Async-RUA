@@ -356,6 +356,36 @@ def _consistent_ring_z(ring_zs: np.ndarray) -> Optional[float]:
     return float(np.median(cluster))
 
 
+_SIGNS = np.array([(x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)])
+
+
+def project_box_roi(frame: RGBDFrame, center: Sequence[float], half_extent: Sequence[float]
+                    ) -> Optional[tuple[int, int, int, int]]:
+    """Conservative half-open image bounds of an axis-aligned world box."""
+    h, w = frame.depth.shape[:2]
+    cal = frame.calibration
+    corners = np.asarray(center) + _SIGNS * half_extent
+    uv, corner_depth = project_world_points(corners, cal)
+    in_front = corner_depth > NEAR_M
+    if not np.any(in_front):
+        return None
+    uv_f = uv[in_front]
+    if not np.all(in_front):
+        # Part of the box is behind the camera: fall back to the full image extent
+        u0, v0, u1, v1 = 0, 0, w, h
+    else:
+        u0 = int(math.floor(float(np.min(uv_f[:, 0])))) - 1
+        u1 = int(math.ceil(float(np.max(uv_f[:, 0])))) + 2
+        v0 = int(math.floor(float(np.min(uv_f[:, 1])))) - 1
+        v1 = int(math.ceil(float(np.max(uv_f[:, 1])))) + 2
+    u0, v0 = max(0, u0), max(0, v0)
+    u1, v1 = min(w, u1), min(h, v1)
+    if u1 <= u0 or v1 <= v0:
+        return None
+
+    return u0, v0, u1, v1
+
+
 def build_held_object_mask(
     frame: RGBDFrame,
     robot_state: Optional[RobotState],
@@ -397,34 +427,11 @@ def build_held_object_mask(
     if z_hi <= z_lo:
         return out
 
-    # Projected footprint of the vertical cylinder's 3D bounding box
-    corners = np.array(
-        [
-            [tcp[0] + sx * r, tcp[1] + sy * r, z]
-            for sx in (-1.0, 1.0)
-            for sy in (-1.0, 1.0)
-            for z in (z_lo, z_hi)
-        ],
-        dtype=np.float64,
-    )
-    uv, corner_depth = project_world_points(corners, cal)
-    in_front = corner_depth > NEAR_M
-    if not np.any(in_front):
+    roi = project_box_roi(frame, (tcp[0], tcp[1], (z_lo + z_hi) / 2),
+                          (r, r, (z_hi - z_lo) / 2))
+    if roi is None:
         return out
-    uv_f = uv[in_front]
-    if not np.all(in_front):
-        # Part of the cylinder is behind the camera: fall back to the full image extent
-        u0, v0, u1, v1 = 0, 0, w, h
-    else:
-        u0 = int(math.floor(float(np.min(uv_f[:, 0])))) - 1
-        u1 = int(math.ceil(float(np.max(uv_f[:, 0])))) + 2
-        v0 = int(math.floor(float(np.min(uv_f[:, 1])))) - 1
-        v1 = int(math.ceil(float(np.max(uv_f[:, 1])))) + 2
-    u0, v0 = max(0, u0), max(0, v0)
-    u1, v1 = min(w, u1), min(h, v1)
-    if u1 <= u0 or v1 <= v0:
-        return out
-
+    u0, v0, u1, v1 = roi
     _, d_tcp_arr = project_world_points(tcp[None, :], cal)
     d_tcp = float(d_tcp_arr[0])
     d_roi = depth[v0:v1, u0:u1]
@@ -443,7 +450,8 @@ def build_held_object_mask(
     out[vs[inside] + v0, us[inside] + u0] = True
     if dilate_px > 0:
         k = 2 * int(dilate_px) + 1
-        out = cv2.dilate(out.astype(np.uint8), np.ones((k, k), np.uint8)).astype(bool)
+        patch = out[max(0, v0-dilate_px):v1+dilate_px, max(0, u0-dilate_px):u1+dilate_px]
+        patch[:] = cv2.dilate(patch.view(np.uint8), np.ones((k, k), np.uint8))
     return out
 
 
