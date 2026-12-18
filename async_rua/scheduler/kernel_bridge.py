@@ -432,9 +432,10 @@ MUTATING_RPCS: frozenset[str] = frozenset(
     {"goto", "move", "move_to", "arc", "gripper", "grip", "home", "wait"}
 )
 #: Cheap read-only RPCs that may run after the lookahead fired without invalidating it
-#: (their results can only restate what the lookahead preview already told the model).
+#: (their results can only restate what the lookahead preview — including near-landing RGB frames
+#: for trailing `robot.look()` — already gave the model).
 LOOKAHEAD_HARMLESS_RPCS: frozenset[str] = frozenset(
-    {"state", "pose", "task", "things", "camera", "to_pixel"}
+    {"state", "pose", "task", "things", "camera", "to_pixel", "look"}
 )
 #: Default lookahead window: fire when the final motion has at most this much time left.
 DEFAULT_LOOKAHEAD_WINDOW_MS: float = 1200.0
@@ -1030,6 +1031,21 @@ class AsyncRobotDispatch:
             return
 
         self._cell_lookahead_fires += 1
+        lookahead_pics: list[tuple[str, bytes]] = []
+        try:
+            frames = self.hal.get_rgbd_frames()
+            cam_order = [c for c in ("agentview", "wrist") if c in frames]
+            cam_order += [c for c in sorted(frames) if c not in cam_order]
+            for cname in cam_order:
+                fr = frames[cname]
+                jpg = fr.rgb_jpeg
+                if not jpg and fr.rgb is not None:
+                    jpg = _encode_jpeg(fr.rgb, quality=self.jpeg_quality)
+                if jpg:
+                    lookahead_pics.append((cname, bytes(jpg)))
+        except Exception:
+            lookahead_pics = []
+
         hint: dict[str, Any] = {
             "seq": next(_LOOKAHEAD_SEQ),
             "cmd_id": cmd.cmd_id,
@@ -1046,11 +1062,15 @@ class AsyncRobotDispatch:
             "rpc_index": int(self._cell_mutating_rpcs),
             "expected_mutating_rpcs": exp,
             "fired_ns": now_ns(),
+            "lookahead_picture_cams": [c for c, _ in lookahead_pics],
         }
         self._cell_lookahead_active = hint
         self._record("scheduler", "lookahead_fired", dict(hint))
+        cb_hint = dict(hint)
+        if lookahead_pics:
+            cb_hint["lookahead_pictures"] = lookahead_pics
         try:
-            self.on_motion_lookahead(dict(hint))
+            self.on_motion_lookahead(cb_hint)
         except Exception:
             logger.exception("on_motion_lookahead callback failed")
 

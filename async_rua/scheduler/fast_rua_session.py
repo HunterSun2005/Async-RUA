@@ -471,6 +471,7 @@ class _SpecInference:
     cell_end_t: Optional[float] = None
     cancelled: bool = False
     consumed: bool = False
+    included_pictures: bool = False
 
 
 class FastRUASandboxRunner:
@@ -879,14 +880,35 @@ class FastRUASandboxRunner:
                 )
                 msgs = conv.wire()
                 msgs.append({"role": "tool", "tool_call_id": str(cell_ctx["call_id"]), "content": preview})
+                spec_pics: list[tuple[str, bytes]] = list(hint.get("lookahead_pictures") or ())
+                if spec_pics and cfg.include_initial_images:
+                    pic_parts: list[dict[str, Any]] = [
+                        {
+                            "type": "text",
+                            "text": (
+                                f"{LOOKAHEAD_PREVIEW_MARKER} Pictures from near-landing lookahead preview "
+                                "(motion finishing now):\n"
+                                + _format_scene_table(objs)
+                                if cfg.include_scene_table_summary
+                                else f"{LOOKAHEAD_PREVIEW_MARKER} Pictures from near-landing lookahead preview (motion finishing now):"
+                            ),
+                        }
+                    ]
+                    for idx_p, (cam_p, jpg_p) in enumerate(spec_pics[: cfg.pictures_per_turn], start=1):
+                        url_p = "data:image/jpeg;base64," + base64.b64encode(jpg_p).decode("ascii")
+                        pic_parts.append({"type": "text", "text": f"[lookahead picture {idx_p}: {cam_p}]"})
+                        pic_parts.append({"type": "image_url", "image_url": {"url": url_p}})
+                    msgs.append({"role": "user", "content": pic_parts})
+                hint_meta = {k: v for k, v in hint.items() if k != "lookahead_pictures"}
                 spec = _SpecInference(
                     seq=int(hint.get("seq", 0)),
                     request_id=make_id("req"),
                     epoch_id=epoch,
                     call_id=str(cell_ctx["call_id"]),
-                    hint=dict(hint),
+                    hint=hint_meta,
                     messages=msgs,
                     launched_t=time.monotonic(),
+                    included_pictures=bool(spec_pics and cfg.include_initial_images),
                 )
                 spec.task = asyncio.create_task(_run_spec(spec), name=f"lookahead_{spec.request_id}")
                 spec.task.add_done_callback(_retrieve_task_exception)
@@ -1442,7 +1464,7 @@ class FastRUASandboxRunner:
                         or last_cell_outcome.restarted
                     ):
                         miss_reason = "cell_stopped"
-                    elif turn_pictures:
+                    elif turn_pictures and not sp.included_pictures:
                         miss_reason = "new_pictures"
                     elif truncated_args_this_turn or reply.finish_reason == "length":
                         miss_reason = "truncation"
