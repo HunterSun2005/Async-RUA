@@ -126,6 +126,7 @@ class EpochFlushGuard:
         initial_epoch: int = 1,
         default_l2_force_limit_n: float = 8.0,
         l3_force_limit_n: float = 25.0,
+        l3_consecutive_breaches: int = 1,
         workspace_bounds: WorkspaceBoundsInput = DEFAULT_WORKSPACE_BOUNDS,
         retract_distance_m: float = 0.05,
         l2_debounce_ms: float = 150.0,
@@ -140,6 +141,8 @@ class EpochFlushGuard:
             raise ValueError("initial_epoch must be non-negative")
         if l3_force_limit_n <= 0 or default_l2_force_limit_n <= 0:
             raise ValueError("Force limits must be positive")
+        if l3_consecutive_breaches < 1:
+            raise ValueError("l3_consecutive_breaches must be >= 1")
         if l2_debounce_ms < 0:
             raise ValueError("l2_debounce_ms must be non-negative")
 
@@ -157,6 +160,9 @@ class EpochFlushGuard:
             primitive_force_limits
         )
         self._l3_force_limit_n: float = float(l3_force_limit_n)
+        self._l3_consecutive_breaches: int = int(l3_consecutive_breaches)
+        self._l3_breach_streak: int = 0
+        self._l3_last_breach_state_ns: Optional[int] = None
         self._workspace_bounds: WorkspaceBoundsTuple = _normalize_workspace_bounds(workspace_bounds)
         self._retract_distance_m: float = float(retract_distance_m)
         self._l2_debounce_ns: int = int(round(float(l2_debounce_ms) * 1_000_000.0))
@@ -186,14 +192,19 @@ class EpochFlushGuard:
         recorder: Optional[EventRecorder] = None,
         *,
         default_l2_force_limit_n: float = 14.0,
+        l3_force_limit_n: float = 55.0,
+        l3_consecutive_breaches: int = 3,
         primitive_force_limits: Optional[Mapping[str, float]] = None,
         **kwargs: Any,
     ) -> "EpochFlushGuard":
-        """Create an `EpochFlushGuard` preconfigured with canonical LIBERO workspace bounds & L2 force limit.
+        """Create an `EpochFlushGuard` preconfigured with canonical LIBERO workspace bounds & force limits.
 
         Uses `LIBERO_WORKSPACE_BOUNDS` (`x=(0.05, 0.90)`, `y=(-0.55, 0.55)`, `z=(-0.05, 0.80)`),
-        matching `rua_harness/benches/libero/control.py` (`FLOOR_Z = -0.05`), and a 14.0 N default
-        L2 force limit so gentle OSC bowl/object grazing does not trip L2 prematurely.
+        matching `rua_harness/benches/libero/control.py` (`FLOOR_Z = -0.05`), a 14.0 N default
+        L2 force limit so gentle OSC bowl/object grazing does not trip L2 prematurely, and a
+        55.0 N / 3-tick debounced L3 limit so single-step 20 Hz rigid-rim contact impulses
+        (typically 25-40 N) trigger recoverable L2 normal-directed compliant retract instead of
+        latching an unrecoverable hard E-stop.
 
         Adds primitive-aware L2 profiles (`LIBERO_PRIMITIVE_FORCE_LIMITS`: grasp 16 N, arc 18 N,
         place_on 15 N, compliant_insert 6 N); entries in ``primitive_force_limits`` override them.
@@ -208,6 +219,8 @@ class EpochFlushGuard:
         return cls(
             hal=hal,
             recorder=recorder,
+            l3_force_limit_n=l3_force_limit_n,
+            l3_consecutive_breaches=l3_consecutive_breaches,
             default_l2_force_limit_n=default_l2_force_limit_n,
             primitive_force_limits=limits,
             **kwargs,
@@ -908,13 +921,36 @@ class EpochFlushGuard:
             aborted_ids = None
 
         force_n = state.force_norm_n()
-        if not math.isfinite(force_n) or force_n > l3_limit:
+        if not math.isfinite(force_n):
             return self.trigger_flush(
                 "L3_HARD_ESTOP",
                 f"critical_force_limit_exceeded: {force_n:.2f}N > {l3_limit:.2f}N",
                 state,
                 aborted_cmd_ids=aborted_ids,
             )
+        if force_n > l3_limit:
+            with self._lock:
+                state_ns = int(state.monotonic_ns)
+                if (
+                    self._l3_breach_streak == 0
+                    or state_ns == 0
+                    or state_ns != self._l3_last_breach_state_ns
+                ):
+                    self._l3_breach_streak += 1
+                    self._l3_last_breach_state_ns = state_ns
+                l3_triggered = self._l3_breach_streak >= self._l3_consecutive_breaches
+            if l3_triggered:
+                return self.trigger_flush(
+                    "L3_HARD_ESTOP",
+                    f"critical_force_limit_exceeded: {force_n:.2f}N > {l3_limit:.2f}N",
+                    state,
+                    aborted_cmd_ids=aborted_ids,
+                )
+        else:
+            with self._lock:
+                if self._l3_breach_streak > 0:
+                    self._l3_breach_streak = 0
+                    self._l3_last_breach_state_ns = None
 
         ws_ok, ws_reason = self.check_workspace_bounds(state.eef_pose)
         if not ws_ok:

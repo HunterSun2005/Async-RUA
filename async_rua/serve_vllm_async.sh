@@ -180,6 +180,10 @@ if [[ "$SPEC_METHOD" == "dflash" ]]; then
   TOP_P="${TOP_P:-1.0}"
   MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-8192}"
   SPEC_TOKENS="${NUM_SPECULATIVE_TOKENS:-7}"
+  SAFETENSORS_LOAD_STRATEGY="${SAFETENSORS_LOAD_STRATEGY:-}"
+  if [[ -n "$SAFETENSORS_LOAD_STRATEGY" ]]; then
+    EXTRA_FLAGS+=(--safetensors-load-strategy "$SAFETENSORS_LOAD_STRATEGY")
+  fi
 
   _emit_or_exec "$PYTHON_BIN" -m vllm.entrypoints.cli.main serve "$MODEL_PATH" \
     --served-model-name "$SERVED_NAME" \
@@ -201,7 +205,6 @@ if [[ "$SPEC_METHOD" == "dflash" ]]; then
     --override-generation-config "{\"temperature\":${TEMPERATURE},\"top_p\":${TOP_P},\"max_new_tokens\":${MAX_NEW_TOKENS}}" \
     --mamba-cache-mode align \
     --block-size 128 \
-    --safetensors-load-strategy prefetch \
     --enable-prefix-caching \
     --enable-chunked-prefill \
     --speculative-config "{\"method\":\"dflash\",\"num_speculative_tokens\":${SPEC_TOKENS},\"draft_sample_method\":\"probabilistic\",\"model\":\"${DRAFT_MODEL}\"}" \
