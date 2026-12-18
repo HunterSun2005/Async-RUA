@@ -94,6 +94,7 @@ class RunnerConfig:
     sim_jitter_ms: float = 15.0
     lookahead_margin_ms: float = 80.0
     lookahead_speed_threshold_mps: float = 0.08
+    enable_lookahead: Optional[bool] = None
     heartbeat_interval_ms: float = 1000.0
     target_moved_flush_m: float = 0.02
     include_images_in_prompt: bool = True
@@ -595,6 +596,7 @@ class AsyncRUARunner:
                 include_initial_images=self.config.include_images_in_prompt,
                 system_prompt_path=self.config.system_prompt_path,
                 step_limit=self._resolve_step_limit(),
+                enable_lookahead=self.config.enable_lookahead,
             )
             sandbox_runner = FastRUASandboxRunner(
                 hal=self.hal,
