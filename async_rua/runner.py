@@ -189,7 +189,13 @@ class AsyncRUARunner:
     ) -> EpochFlushGuard:
         """Build an EpochFlushGuard matching the active HAL workspace bounds."""
         if self._is_libero_hal():
-            guard = EpochFlushGuard.for_libero(hal=self.hal, recorder=recorder)
+            guard = EpochFlushGuard.for_libero(
+                hal=self.hal,
+                recorder=recorder,
+                retract_distance_m=0.025,
+                l2_sustain_ms=100.0,
+                l3_sustain_ms=150.0,
+            )
         else:
             guard = EpochFlushGuard(hal=self.hal, recorder=recorder)
         self._last_flush_guard = guard

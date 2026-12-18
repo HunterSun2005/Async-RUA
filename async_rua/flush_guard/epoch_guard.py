@@ -127,6 +127,8 @@ class EpochFlushGuard:
         default_l2_force_limit_n: float = 8.0,
         l3_force_limit_n: float = 25.0,
         l3_consecutive_breaches: int = 1,
+        l3_sustain_ms: float = 0.0,
+        l2_sustain_ms: float = 0.0,
         workspace_bounds: WorkspaceBoundsInput = DEFAULT_WORKSPACE_BOUNDS,
         retract_distance_m: float = 0.05,
         l2_debounce_ms: float = 150.0,
@@ -143,6 +145,8 @@ class EpochFlushGuard:
             raise ValueError("Force limits must be positive")
         if l3_consecutive_breaches < 1:
             raise ValueError("l3_consecutive_breaches must be >= 1")
+        if l3_sustain_ms < 0 or l2_sustain_ms < 0:
+            raise ValueError("sustain windows must be non-negative")
         if l2_debounce_ms < 0:
             raise ValueError("l2_debounce_ms must be non-negative")
 
@@ -161,8 +165,12 @@ class EpochFlushGuard:
         )
         self._l3_force_limit_n: float = float(l3_force_limit_n)
         self._l3_consecutive_breaches: int = int(l3_consecutive_breaches)
+        self._l3_sustain_ns: int = int(round(float(l3_sustain_ms) * 1_000_000.0))
+        self._l2_sustain_ns: int = int(round(float(l2_sustain_ms) * 1_000_000.0))
         self._l3_breach_streak: int = 0
         self._l3_last_breach_state_ns: Optional[int] = None
+        self._l3_breach_start_ns: Optional[int] = None
+        self._l2_breach_start_ns: Optional[int] = None
         self._workspace_bounds: WorkspaceBoundsTuple = _normalize_workspace_bounds(workspace_bounds)
         self._retract_distance_m: float = float(retract_distance_m)
         self._l2_debounce_ns: int = int(round(float(l2_debounce_ms) * 1_000_000.0))
@@ -194,6 +202,8 @@ class EpochFlushGuard:
         default_l2_force_limit_n: float = 14.0,
         l3_force_limit_n: float = 55.0,
         l3_consecutive_breaches: int = 3,
+        l3_sustain_ms: float = 150.0,
+        l2_sustain_ms: float = 0.0,
         primitive_force_limits: Optional[Mapping[str, float]] = None,
         **kwargs: Any,
     ) -> "EpochFlushGuard":
@@ -221,6 +231,8 @@ class EpochFlushGuard:
             recorder=recorder,
             l3_force_limit_n=l3_force_limit_n,
             l3_consecutive_breaches=l3_consecutive_breaches,
+            l3_sustain_ms=l3_sustain_ms,
+            l2_sustain_ms=l2_sustain_ms,
             default_l2_force_limit_n=default_l2_force_limit_n,
             primitive_force_limits=limits,
             **kwargs,
@@ -931,6 +943,9 @@ class EpochFlushGuard:
         if force_n > l3_limit:
             with self._lock:
                 state_ns = int(state.monotonic_ns)
+                now_ts = int(self._clock_ns())
+                if self._l3_breach_streak == 0:
+                    self._l3_breach_start_ns = now_ts
                 if (
                     self._l3_breach_streak == 0
                     or state_ns == 0
@@ -938,7 +953,15 @@ class EpochFlushGuard:
                 ):
                     self._l3_breach_streak += 1
                     self._l3_last_breach_state_ns = state_ns
-                l3_triggered = self._l3_breach_streak >= self._l3_consecutive_breaches
+                elapsed_l3_ns = (
+                    max(0, now_ts - self._l3_breach_start_ns)
+                    if self._l3_breach_start_ns is not None
+                    else 0
+                )
+                l3_triggered = (
+                    self._l3_breach_streak >= self._l3_consecutive_breaches
+                    and elapsed_l3_ns >= self._l3_sustain_ns
+                )
             if l3_triggered:
                 return self.trigger_flush(
                     "L3_HARD_ESTOP",
@@ -948,9 +971,10 @@ class EpochFlushGuard:
                 )
         else:
             with self._lock:
-                if self._l3_breach_streak > 0:
+                if self._l3_breach_streak > 0 or self._l3_breach_start_ns is not None:
                     self._l3_breach_streak = 0
                     self._l3_last_breach_state_ns = None
+                    self._l3_breach_start_ns = None
 
         ws_ok, ws_reason = self.check_workspace_bounds(state.eef_pose)
         if not ws_ok:
@@ -963,6 +987,15 @@ class EpochFlushGuard:
 
         l2_limit = self.l2_force_limit_for(active_cmd, state=state)
         if force_n > l2_limit:
+            # Optional L2 sustain window: ignore single-step rigid-rim graze impulses
+            # shorter than `l2_sustain_ms` unless force already crossed `l3_limit`.
+            if self._l2_sustain_ns > 0 and force_n <= l3_limit and state.motion_mode != "compliant_retract":
+                with self._lock:
+                    now_ts_l2 = int(self._clock_ns())
+                    if self._l2_breach_start_ns is None:
+                        self._l2_breach_start_ns = now_ts_l2
+                    if (now_ts_l2 - self._l2_breach_start_ns) < self._l2_sustain_ns:
+                        return None
             # Suppress L2 re-trigger while the robot is already executing compliant_retract
             # (L3 critical force / workspace checks above still escalate immediately).
             if state.motion_mode == "compliant_retract":
@@ -992,6 +1025,8 @@ class EpochFlushGuard:
                     )
                 return None
 
+            with self._lock:
+                self._l2_breach_start_ns = None
             evt, coalesced = self._trigger_flush_internal(
                 level="L2_COMPLIANT_ABORT",
                 reason=f"force_limit_exceeded: {force_n:.2f}N > {l2_limit:.2f}N",
@@ -1000,6 +1035,8 @@ class EpochFlushGuard:
             )
             return None if coalesced else evt
 
+        with self._lock:
+            self._l2_breach_start_ns = None
         return None
 
     def check_displacement_residual(

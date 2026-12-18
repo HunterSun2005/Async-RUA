@@ -630,10 +630,17 @@ def test_epoch_guard_primitive_force_profiles_and_wrench_forwarding() -> None:
 
 
 def test_for_libero_l3_55n_and_3tick_debounce() -> None:
-    """v1.5.1: transient 30 N rigid-rim contact triggers recoverable L2, not instant L3 E-stop;
-    3 distinct ticks > 55 N escalate cleanly to L3."""
+    """v1.5.2: transient 30 N rigid-rim contact triggers recoverable L2, not instant L3 E-stop;
+    3 distinct ticks sustained >= 150 ms > 55 N escalate cleanly to L3 (and L2 sustain filters
+    single-tick 50 ms rim grazes without blocking sustained collisions)."""
     hal = MockRobotHAL()
-    g = EpochFlushGuard.for_libero(hal=hal, l2_debounce_ms=0.0)
+    now_holder = [1_000_000_000]
+    g = EpochFlushGuard.for_libero(
+        hal=hal,
+        l2_debounce_ms=0.0,
+        l3_sustain_ms=150.0,
+        clock_ns=lambda: now_holder[0],
+    )
     move = make_command("move_to", g.epoch_id, {"target_xyz": [0.5, 0.0, 0.05]})
 
     def _s(fz: float, ts_ns: int) -> RobotState:
@@ -647,28 +654,47 @@ def test_for_libero_l3_55n_and_3tick_debounce() -> None:
         )
 
     # 30.5 N rim graze (previously killed t1/t4 at 25 N) -> recoverable L2, NOT L3.
-    evt_rim = g.check_safety(_s(-30.5, 1_000_000), active_cmd=move)
+    evt_rim = g.check_safety(_s(30.5, 1_000_000), active_cmd=move)
     assert evt_rim is not None and evt_rim.level == "L2_COMPLIANT_ABORT"
     assert not g.estop_latched
 
-    # Duplicate polls of the same physics tick (same monotonic_ns) > 55 N count as 1 tick.
-    evt1a = g.check_safety(_s(-60.0, 2_000_000), active_cmd=move)
-    evt1b = g.check_safety(_s(-60.0, 2_000_000), active_cmd=move)
-    assert not g.estop_latched
-    assert evt1a is not None and evt1a.level == "L2_COMPLIANT_ABORT"
-    assert evt1b is not None and evt1b.level == "L2_COMPLIANT_ABORT"
+    # Fast 100 Hz watchdog polls (10 ms apart, < 150 ms sustain) > 55 N must NOT escalate to L3!
+    for i in range(4):
+        now_holder[0] += 10_000_000  # +10 ms
+        evt_fast = g.check_safety(_s(60.0, 2_000_000 + i * 10_000_000), active_cmd=move)
+        assert not g.estop_latched
+        assert evt_fast is not None and evt_fast.level == "L2_COMPLIANT_ABORT"
 
-    # Tick 2 > 55 N -> still L2; then force drops -> streak resets.
-    assert not g.estop_latched
-    g.check_safety(_s(-60.0, 3_000_000), active_cmd=move)
-    assert not g.estop_latched
-    g.check_safety(_s(-5.0, 4_000_000), active_cmd=move)
+    # Force drops during retract -> streak & timer reset.
+    now_holder[0] += 50_000_000
+    g.check_safety(_s(5.0, 99_000_000), active_cmd=move)
 
-    # 3 distinct consecutive physics ticks > 55 N -> escalates to L3_HARD_ESTOP.
-    g.check_safety(_s(-60.0, 5_000_000), active_cmd=move)
+    # 3 distinct consecutive 20 Hz physics ticks (60 ms apart -> 180 ms >= 150 ms) > 55 N -> L3!
+    now_holder[0] += 60_000_000
+    g.check_safety(_s(60.0, 100_000_000), active_cmd=move)
     assert not g.estop_latched
-    g.check_safety(_s(-60.0, 6_000_000), active_cmd=move)
+    now_holder[0] += 60_000_000
+    g.check_safety(_s(60.0, 160_000_000), active_cmd=move)
     assert not g.estop_latched
-    evt_l3 = g.check_safety(_s(-60.0, 7_000_000), active_cmd=move)
+    now_holder[0] += 60_000_000
+    g.check_safety(_s(60.0, 220_000_000), active_cmd=move)
+    assert not g.estop_latched  # only 120 ms elapsed since first breach
+    now_holder[0] += 60_000_000
+    evt_l3 = g.check_safety(_s(60.0, 280_000_000), active_cmd=move)
     assert evt_l3 is not None and evt_l3.level == "L3_HARD_ESTOP"
     assert g.estop_latched
+
+    # L2 sustain window: ignores single 50 ms rim graze, triggers L2 at >= 100 ms sustained contact.
+    t2 = [5_000_000_000]
+    g_l2 = EpochFlushGuard.for_libero(
+        hal=MockRobotHAL(),
+        l2_sustain_ms=100.0,
+        l2_debounce_ms=0.0,
+        clock_ns=lambda: t2[0],
+    )
+    assert g_l2.check_safety(_s(25.0, 10), active_cmd=move) is None
+    t2[0] += 50_000_000
+    assert g_l2.check_safety(_s(25.0, 20), active_cmd=move) is None
+    t2[0] += 60_000_000  # 110 ms >= 100 ms
+    evt_sustained = g_l2.check_safety(_s(25.0, 30), active_cmd=move)
+    assert evt_sustained is not None and evt_sustained.level == "L2_COMPLIANT_ABORT"
