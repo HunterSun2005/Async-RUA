@@ -1,0 +1,618 @@
+"""Streaming policy adapter and synchronous HAL tick for Async-RUA v3."""
+from __future__ import annotations
+
+import logging
+import math
+from collections import defaultdict, deque
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Any, Literal
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from async_rua.context_manager.kv_prompt_v3 import AppendOnlyContextManagerV3
+from async_rua.contracts.interfaces import EventRecorder, RobotHAL
+from async_rua.contracts.types import (
+    ActionCommand, CommandResult, FlushEvent, RGBDFrame, RobotState, SceneObject, make_id, now_ns,
+)
+from async_rua.contracts.types_v3 import (
+    BoundTarget, CommitConditions, PlanSegment, Predicate, RefSpec, SceneObjectV3, SegState, VisionTier, XYZ,
+)
+from async_rua.flush_guard.epoch_guard_v3 import (
+    EpochFlushGuardV3, PredicateBarrierGate, RetryDecision, commit_ready, parent_ready,
+)
+from async_rua.perception_daemon.geometry_3d import back_project_pixels
+from async_rua.perception_daemon.object_registry import ObjectRegistry
+from .action_line_parser import ActionLineParseError, ParsedActionLine, StreamingActionLineAccumulator
+
+logger = logging.getLogger(__name__)
+Category = Literal["S0", "S1", "S2", "recovery"]
+Registry = ObjectRegistry | Mapping[str, SceneObject] | Sequence[SceneObjectV3]
+
+
+def _quantile(samples: Iterable[float], q: float) -> float:
+    ordered = sorted(samples)
+    return ordered[math.ceil(q * len(ordered)) - 1]
+
+
+class DeadlineTrigger:
+    """Nearest-rank rolling quantiles. Remaining samples are per primitive."""
+
+    def __init__(self, *, tick_ms: float = 50, jitter_ms: float = 50, commit_ms: float = 30,
+                 initial_ms: float = 770, window: int = 20):
+        self.margin_ms = tick_ms + jitter_ms + commit_ms
+        self.initial_ms = initial_ms
+        self.latencies = {key: deque(maxlen=window) for key in ("S0", "S1", "S2", "recovery")}
+        self.durations = defaultdict(lambda: deque(maxlen=window))
+
+    def latency_p90(self, category: Category) -> float:
+        return _quantile(self.latencies[category], .90) if self.latencies[category] else self.initial_ms
+
+    def remaining_q10(self, seg: PlanSegment, state: RobotState, ts: int) -> float:
+        elapsed = (ts - seg.started_ns) / 1e6
+        flight = state.in_flight_cmd
+        estimate = (flight.remaining_time_ms if flight and flight.cmd_id == seg.seg_id
+                    else seg.est_ms_p50 - elapsed)
+        remaining = [d - elapsed for d in self.durations[seg.name] if d > elapsed]
+        if remaining:
+            estimate = min(estimate, _quantile(remaining, .10))
+        return max(0.0, estimate)
+
+    def should_fire(self, h_ms: float, category: Category, *, no_inflight: bool, epoch_stable: bool,
+                    blend_ms: float = 0, event: str = "", heartbeat_s: float = 0) -> bool:
+        urgent = event in {"L0", "L1", "L2", "L0_REPLAN", "L1_SOFT_HOLD",
+                           "L2_COMPLIANT_ABORT", "look_ready", "queue_empty"}
+        return no_inflight and epoch_stable and (
+            h_ms <= self.latency_p90(category) + blend_ms + self.margin_ms or urgent or heartbeat_s >= 2)
+
+
+class PlanQueue:
+    """Owned by the dispatch lock. Depth includes the single active segment."""
+
+    _next = {"proposed": {"bound", "purged"}, "bound": {"committed", "purged"},
+             "committed": {"active", "purged"}, "active": {"done", "failed", "purged"}}
+
+    def __init__(self, max_depth: int = 3, *, clock_ns: Callable[[], int] = now_ns,
+                 on_change: Callable[[PlanSegment], None] | None = None):
+        if max_depth < 1:
+            raise ValueError("invalid queue depth")
+        self.max_depth = max_depth
+        self._items: list[PlanSegment] = []
+        self._clock = clock_ns
+        self._on_change = on_change
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    @property
+    def items(self) -> tuple[PlanSegment, ...]:
+        return tuple(self._items)
+
+    @property
+    def active(self) -> PlanSegment | None:
+        return self._items[0] if self._items and self._items[0].state == "active" else None
+
+    def propose(self, seg: PlanSegment) -> None:
+        if len(self) >= self.max_depth:
+            raise OverflowError("plan queue full")
+        if seg.state != "proposed" or any(s.seg_id == seg.seg_id for s in self._items):
+            raise ValueError("expected a new proposal")
+        self._items.append(seg)
+        if self._on_change:
+            self._on_change(seg)
+
+    def transition(self, seg: PlanSegment, state: SegState) -> None:
+        if seg not in self._items or state not in self._next.get(seg.state, ()):
+            raise ValueError(f"illegal transition {seg.state} -> {state}")
+        if state in ("active", "committed") and self._items[0] is not seg:
+            raise ValueError("only the head can commit")
+        seg.state = state
+        ts = self._clock()
+        if state == "bound":
+            seg.bound_ns = ts
+        elif state == "committed":
+            seg.committed_ns = ts
+        elif state == "active":
+            seg.started_ns = ts
+        else:
+            seg.settled_ns = ts
+            if state == "done":
+                seg.progress = 1.0
+            self._items.remove(seg)
+        if self._on_change:
+            self._on_change(seg)
+
+    def purge(self, before_epoch: int, *, keep_active: bool = False) -> list[str]:
+        dropped = []
+        for seg in self.items:
+            if seg.epoch_id >= before_epoch or (keep_active and seg is self.active):
+                continue
+            # An attached gate may have already invalidated this same object.
+            if seg.state == "purged":
+                self._items.remove(seg)
+                seg.settled_ns = self._clock()
+                if self._on_change:
+                    self._on_change(seg)
+            else:
+                self.transition(seg, "purged")
+            dropped.append(seg.seg_id)
+        return dropped
+
+
+class BindingError(ValueError):
+    pass
+
+
+class LateBinder:
+    """Resolve against live snapshots. Aliases map fixed episode IDs to persistent v1 tracks."""
+
+    def __init__(self, registry: Registry = (), *, aliases: Mapping[str, str] | None = None,
+                 geometry: Mapping[str, BoundTarget | XYZ] | None = None,
+                 frames: Mapping[tuple[str, int], RGBDFrame] | None = None,
+                 clock_ns: Callable[[], int] = now_ns):
+        self.registry = registry
+        self.aliases = dict(aliases or {})
+        self.geometry = geometry if geometry is not None else {}
+        self.frames = frames if frames is not None else {}
+        self.clock = clock_ns
+
+    def _object(self, key: str) -> SceneObjectV3:
+        track = self.aliases.get(key, key)
+        if isinstance(self.registry, ObjectRegistry):
+            obj = self.registry.get_object(track, now_ts_ns=self.clock())
+        elif isinstance(self.registry, Mapping):
+            obj = self.registry.get(track)
+        else:
+            obj = next((o for o in self.registry if track in (o.short_id, o.obj_id)), None)
+        if obj is None or obj.status == "stale":
+            raise BindingError("ref_ambiguous")
+        return obj if isinstance(obj, SceneObjectV3) else SceneObjectV3.from_v1(obj, short_id=key)
+
+    def _pixel(self, ref: RefSpec, ts: int) -> BoundTarget:
+        frame = self.frames.get((ref.cam, ref.frame_seq))
+        u, v = ref.u, ref.v
+        if (not frame or ref.frame_seq is None or frame.frame_seq != ref.frame_seq
+                or frame.cam_name != ref.cam or u is None or v is None
+                or not 0 <= u < frame.depth.shape[1] or not 0 <= v < frame.depth.shape[0]):
+            raise BindingError("ref_ambiguous")
+        patch = frame.depth[max(0, v-1):v+2, max(0, u-1):u+2]
+        if frame.robot_mask is not None and frame.robot_mask[v, u]:
+            raise BindingError("ref_ambiguous")
+        valid = patch[np.isfinite(patch) & (patch > 0)]
+        if len(valid) < 3 or np.ptp(valid) > .02:
+            raise BindingError("ref_ambiguous")
+        xyz = back_project_pixels([u], [v], [np.median(valid)], frame.calibration)[0]
+        return BoundTarget(tuple(xyz), registry_version=frame.frame_seq, bound_ns=ts,
+                           geometry_age_ms=max(0, (ts - frame.monotonic_ns) / 1e6))
+
+    def _resolve(self, ref: RefSpec, state: RobotState, ts: int) -> BoundTarget:
+        if ref.kind == "here":
+            return BoundTarget(tuple(state.eef_pose[:3]), bound_ns=ts)
+        if ref.kind == "absolute" and ref.xyz_mm is not None:
+            return BoundTarget(tuple(x / 1000 for x in ref.xyz_mm), bound_ns=ts)
+        if ref.kind == "pixel":
+            return self._pixel(ref, ts)
+        if ref.kind == "geom":
+            if ref.mid and all(r.kind == "anchor" for r in ref.mid):
+                a, b = (self._resolve(r, state, ts) for r in ref.mid)
+                return BoundTarget(tuple((x+y)/2 for x, y in zip(a.xyz_m, b.xyz_m)),
+                                   registry_version=max(a.registry_version, b.registry_version),
+                                   id_conf=min(a.id_conf, b.id_conf), bound_ns=ts,
+                                   geometry_age_ms=max(a.geometry_age_ms, b.geometry_age_ms),
+                                   target_id=f"mid({a.target_id},{b.target_id})")
+            value = self.geometry.get(ref.geom_id)
+            if isinstance(value, BoundTarget):
+                return replace(value, bound_ns=ts, geometry_age_ms=value.geometry_age_ms +
+                               max(0, (ts - value.bound_ns) / 1e6))
+            if value is not None:
+                return BoundTarget(tuple(value), target_id=ref.geom_id, bound_ns=ts)
+        if ref.kind in ("anchor", "offset") and ref.obj_id:
+            obj = self._object(ref.obj_id)
+            xyz = obj.anchors.get(ref.anchor)
+            if xyz is None:
+                z = {"center": obj.pos_xyz[2], "top": obj.top_z, "rim": obj.rim_z}.get(ref.anchor)
+                if z is None:
+                    raise BindingError("ref_ambiguous")
+                xyz = (*obj.pos_xyz[:2], z)
+            if ref.kind == "offset":
+                off = np.asarray(ref.offset_mm) / 1000
+                if ref.frame in ("tool", "obj"):
+                    quat = obj.quat_xyzw if ref.frame == "obj" else state.eef_pose[3:7]
+                    off = Rotation.from_quat(quat).apply(off)
+                elif ref.frame == "feature":
+                    if obj.grasp_yaw is None:
+                        raise BindingError("ref_ambiguous")
+                    off = Rotation.from_euler("z", obj.grasp_yaw).apply(off)
+                xyz = tuple(xyz + off)
+            age = max(obj.age_ms, (ts - obj.last_seen_ns) / 1e6 if obj.last_seen_ns else 0)
+            return BoundTarget(xyz, obj.grasp_yaw, registry_version=obj.version, id_conf=obj.id_conf,
+                               bound_ns=ts, target_id=obj.obj_id, geometry_age_ms=age)
+        raise BindingError("ref_ambiguous")
+
+    def bind(self, seg: PlanSegment, state: RobotState) -> BoundTarget | None:
+        if not seg.ref or seg.name == "probe":
+            return None
+        try:
+            target = self._resolve(seg.ref, state, self.clock())
+        except (ValueError, ZeroDivisionError) as exc:
+            raise BindingError("ref_ambiguous") from exc
+        c = seg.requirements
+        if not (max(.60, c.min_id_conf) <= target.id_conf <= 1 and len(target.xyz_m) == 3
+                and all(math.isfinite(x) for x in target.xyz_m)
+                and (target.yaw_rad is None or math.isfinite(target.yaw_rad))
+                and target.geometry_age_ms <= c.max_geometry_age_ms):
+            raise BindingError("ref_ambiguous")
+        if c.required_target_id and c.required_target_id != target.target_id:
+            raise BindingError("ref_ambiguous")
+        if "off" in seg.args:
+            target = replace(target, xyz_m=tuple(x+d/1000 for x, d in zip(target.xyz_m, seg.args["off"])))
+        if "yaw" in seg.args:
+            yaw = seg.args["yaw"]
+            target = replace(target, yaw_rad=math.radians(yaw / 10 if isinstance(yaw, int) else yaw))
+        if "q" in seg.args:
+            target = replace(target, quat_xyzw=seg.args["q"])
+        if seg.binding and math.dist(seg.binding.xyz_m, target.xyz_m) > c.max_target_shift_m:
+            raise BindingError("target_moving")
+        c.required_target_id = target.target_id
+        return target
+
+
+@dataclass(slots=True)
+class OverlapMetrics:
+    consumed_infer_wall_s: float = 0
+    idle_gap_s: float = 0
+    spec_hits: int = 0
+    spec_discarded: int = 0
+    wasted_infer_ms: float = 0
+    ttfa_s: float | None = None
+
+    @property
+    def overlap(self) -> float:
+        return 1 - self.idle_gap_s / self.consumed_infer_wall_s if self.consumed_infer_wall_s else 0
+
+    @property
+    def spec_hit_rate(self) -> float:
+        return self.spec_hits / max(1, self.spec_hits + self.spec_discarded)
+
+
+@dataclass(slots=True)
+class StreamingTurn:
+    plan_id: str
+    epoch_id: int
+    started_ns: int
+    category: Category
+    speculative: bool
+    delta_text: str
+    vision_tier: VisionTier
+    images: tuple[bytes | str, ...]
+    frame_seqs: dict[str, int]
+    messages: list[dict[str, Any]] = field(default_factory=list)
+    positions: dict[str, XYZ] = field(default_factory=dict)
+    parser: StreamingActionLineAccumulator = field(default_factory=StreamingActionLineAccumulator)
+    lines: list[str] = field(default_factory=list)
+    elapsed_s: float | None = None
+    consumed: bool = False
+    accounted: bool = False
+
+
+class StreamingEngineV3:
+    """One in-flight SSE stream. Call feed for deltas, tick at each HAL update.
+
+    An accepted command consumes its inference even when the stream is still
+    decoding. A completed speculative response waits for actual dispatch before
+    either its time or its messages can enter committed history.
+    """
+
+    def __init__(self, hal: RobotHAL, *, guard: EpochFlushGuardV3 | None = None,
+                 binder: LateBinder | None = None, context: AppendOnlyContextManagerV3 | None = None,
+                 recorder: EventRecorder | None = None, clock_ns: Callable[[], int] = now_ns,
+                 handlers: Mapping[str, Callable[[PlanSegment, ActionCommand], CommandResult]] | None = None):
+        self.hal, self.context, self.recorder = hal, context, recorder
+        self.guard = guard or EpochFlushGuardV3(hal, recorder, clock_ns=clock_ns)
+        self.guard.attach_hal(hal)
+        self._lock = self.guard.dispatch_lock
+        self.clock = clock_ns
+        self.binder = binder or LateBinder(clock_ns=clock_ns)
+        self.handlers = dict(handlers or {})
+        self.queue = PlanQueue(clock_ns=clock_ns, on_change=self._lifecycle)
+        self.gate = PredicateBarrierGate(self.guard)
+        self.deadline = DeadlineTrigger()
+        self.metrics = OverlapMetrics()
+        self.inflight: StreamingTurn | None = None
+        self._pending: dict[str, StreamingTurn] = {}
+        self._outcomes: dict[str, str] = {}
+        self._retry: dict[tuple[str, str], RetryDecision] = {}
+        self.recovery_tier: VisionTier = "S1"
+        self._start = self._idle_since = self._last_request = clock_ns()
+        self._event = ""
+        self.guard.on_flush(self._on_flush)
+
+    def _record(self, kind: str, epoch: int, **payload) -> None:
+        if self.recorder:
+            try:
+                self.recorder.record("scheduler", kind, epoch, payload, monotonic_ns=self.clock())
+            except Exception:
+                logger.exception("scheduler recorder failed")
+
+    def _lifecycle(self, seg: PlanSegment) -> None:
+        self._record("seg_lifecycle", seg.epoch_id, seg_id=seg.seg_id, plan_id=seg.plan_id,
+                     name=seg.name, state=seg.state)
+
+    @staticmethod
+    def _key(seg: PlanSegment) -> tuple[str, str]:
+        return (seg.ref.obj_id or seg.ref.geom_id or str(seg.ref) if seg.ref else "here", seg.name)
+
+    def _on_flush(self, event: FlushEvent) -> None:
+        with self._lock:
+            active = self.queue.active
+            retry = None
+            if active and event.level == "L2_COMPLIANT_ABORT":
+                key = self._key(active)
+                retry = self.guard.retries.record(*key)
+                self._retry[key] = retry
+            self.recovery_tier = retry.vision_tier if retry else "S1"
+            dropped = self.queue.purge(event.new_epoch, keep_active=event.level == "L0_REPLAN")
+            if active and not self.queue.active:
+                self._idle_since = self.clock()
+            for turn in list(self._pending.values()):
+                if turn.epoch_id < event.new_epoch:
+                    self._finish_turn(turn, discard=True)
+            self._event = event.level
+            if self.context:
+                self.context.record_flush(event, dropped, retry_count=retry.count if retry else 0)
+
+    def horizon_ms(self, state: RobotState) -> float:
+        with self._lock:
+            ts = self.clock()
+            return sum(self.deadline.remaining_q10(s, state, ts) if s is self.queue.active
+                       else s.est_ms_p50 * (.8 if s.conditioned_on else 1.) for s in self.queue.items)
+
+    def should_lookahead(self, category: Category = "S0", *, event: str = "",
+                         epoch_stable: bool = True, blend_ms: float = 0) -> bool:
+        with self._lock:
+            state = self.hal.get_state()
+            if (self.guard.estop_latched or state.motion_mode in ("estop", "compliant_retract")
+                    or any(s.name == "py" for s in self.queue.items)):
+                return False
+            return self.deadline.should_fire(
+                self.horizon_ms(state), category, no_inflight=self.inflight is None,
+                epoch_stable=epoch_stable, blend_ms=blend_ms,
+                event=event or self._event or ("queue_empty" if not self.queue else ""),
+                heartbeat_s=(self.clock() - self._last_request) / 1e9)
+
+    def begin_turn(self, category: Category = "S0", *, delta_text: str = "",
+                   objects: Iterable[SceneObjectV3] = (), predict_next_on: str = "-",
+                   images: Sequence[bytes | str] = (), frame_seqs: Mapping[str, int] | None = None,
+                   speculative: bool | None = None) -> StreamingTurn:
+        with self._lock:
+            if self.inflight or self.guard.estop_latched or any(s.name == "py" for s in self.queue.items):
+                raise RuntimeError("policy blocked")
+            self._last_request = self.clock()
+            self._event = ""
+            tier = self.recovery_tier if category == "recovery" else category
+            turn = StreamingTurn(make_id("p"), self.guard.epoch_id, self._last_request, category,
+                                 bool(self.queue) if speculative is None else speculative,
+                                 delta_text, tier, tuple(images), dict(frame_seqs or {}))
+            if self.context:
+                state = self.hal.get_state()
+                delta, turn.positions = self.context.prepare_delta(
+                    objects, self.queue.items, self.horizon_ms(state), predict_next_on)
+                turn.delta_text = "\n".join(filter(None, (delta, delta_text)))
+                turn.messages = self.context.build_speculative_messages(turn.delta_text, tier, turn.images)
+            self.inflight = self._pending[turn.plan_id] = turn
+            return turn
+
+    def _finish_turn(self, turn: StreamingTurn, *, discard: bool = False) -> None:
+        if turn.accounted:
+            return
+        if turn.elapsed_s is None:
+            turn.elapsed_s = (self.clock() - turn.started_ns) / 1e9
+            if turn is self.inflight:
+                self.inflight = None
+            if not discard:
+                self.deadline.latencies[turn.category].append(turn.elapsed_s * 1000)
+        if not turn.consumed and not discard:
+            return
+        turn.accounted = True
+        self._pending.pop(turn.plan_id, None)
+        if turn.consumed:
+            self.metrics.consumed_infer_wall_s += turn.elapsed_s
+            if self.context:
+                self.context.append_turn(turn.delta_text, "\n".join(turn.lines), turn.vision_tier,
+                                         turn.images, positions=turn.positions)
+        else:
+            self.metrics.wasted_infer_ms += turn.elapsed_s * 1000
+        if turn.speculative:
+            self.metrics.spec_hits += int(turn.consumed)
+            self.metrics.spec_discarded += int(not turn.consumed)
+            self._record("spec_hit" if turn.consumed else "spec_miss", turn.epoch_id,
+                         plan_id=turn.plan_id, wall_ms=turn.elapsed_s * 1000)
+
+    def _propose(self, turn: StreamingTurn, line: ParsedActionLine) -> PlanSegment:
+        parent = self.queue.items[-1] if self.queue else None
+        c = CommitConditions(turn.epoch_id)
+        if parent and parent.tier == "T2_BARRIER":
+            c.parent_seg_id = parent.seg_id
+            c.required_parent_outcome = "done"
+            if parent.name == "grasp":
+                c.require_holding = True
+            elif parent.name == "release" or (parent.name == "place" and parent.args.get("release", 1)):
+                c.require_holding = False
+        if line.name in ("carry", "place"):
+            c.require_holding = True
+        ref = line.ref
+        if ref and ref.kind == "pixel" and ref.frame_seq is None:
+            ref = replace(ref, frame_seq=turn.frame_seqs.get(ref.cam))
+        seg = PlanSegment(make_id("s"), turn.plan_id, turn.epoch_id, len(turn.lines)-1,
+                          line.name, line.tier, ref, line.args, conditions=c,
+                          conditioned_on=c.parent_seg_id, proposed_ns=self.clock(),
+                          origin="lookahead" if turn.speculative else "policy")
+        if line.name == "approach":
+            seg.post = [Predicate("at_goal", {"tolerance_m": .01})]
+        elif line.name == "grasp":
+            seg.post = [Predicate("holding"), Predicate("width_in", {"min": .001, "max": .079})]
+        elif line.name == "release" or (line.name == "place" and line.args.get("release", 1)):
+            seg.post = [Predicate("not_holding")]
+        retry = self._retry.get(self._key(seg))
+        if retry and not retry.allowed:
+            raise ActionLineParseError(retry.reason)
+        self.queue.propose(seg)
+        return seg
+
+    def feed(self, turn: StreamingTurn, chunk: str, *, complete: bool = False) -> list[PlanSegment]:
+        """Ignore late SSE chunks by request identity as well as epoch."""
+        with self._lock:
+            if turn is not self.inflight or turn.epoch_id != self.guard.epoch_id:
+                return []
+            proposed = []
+            try:
+                for line in turn.parser.feed(chunk, complete=complete):
+                    turn.lines.append(line.raw)
+                    if line.name == "replan":
+                        # Only this stream is authorized to cross its own directive.
+                        self._pending.pop(turn.plan_id)
+                        event = self.guard.trigger_flush("L0_REPLAN", "policy", self.hal.get_state())
+                        turn.epoch_id = event.new_epoch
+                        self._pending[turn.plan_id] = turn
+                        continue
+                    proposed.append(self._propose(turn, line))
+                    self.tick()
+                    if turn is not self.inflight:
+                        break
+            except (ActionLineParseError, OverflowError):
+                self.guard.trigger_flush("L0_REPLAN", "invalid_plan", self.hal.get_state())
+                raise
+            if complete and turn is self.inflight:
+                self._finish_turn(turn)
+            return proposed
+
+    def abort_turn(self, turn: StreamingTurn) -> None:
+        with self._lock:
+            if turn is self.inflight:
+                self.guard.trigger_flush("L0_REPLAN", "stream_aborted", self.hal.get_state())
+
+    def _settle(self, seg: PlanSegment, success: bool, state: RobotState) -> None:
+        for pred in seg.post:
+            if pred.kind == "at_goal":
+                goal = list(seg.binding.xyz_m)
+                goal[2] += seg.args.get("dz", 80) / 1000
+                success &= math.dist(goal, state.eef_pose[:3]) <= pred.params["tolerance_m"]
+            elif pred.kind == "holding":
+                success &= state.is_holding_object
+            elif pred.kind == "not_holding":
+                success &= not state.is_holding_object
+            elif pred.kind == "width_in":
+                success &= pred.params["min"] <= state.gripper_width <= pred.params["max"]
+        self.queue.transition(seg, "done" if success else "failed")
+        self._outcomes[seg.seg_id] = seg.state
+        self._idle_since = seg.settled_ns
+        if self.context:
+            self.context.record_settled(seg)
+        if success:
+            self.deadline.durations[seg.name].append((seg.settled_ns - seg.started_ns) / 1e6)
+        else:
+            self.guard.trigger_flush("L0_REPLAN", f"{seg.name}_failed", state)
+
+    def _bind(self, seg: PlanSegment, state: RobotState) -> bool:
+        try:
+            seg.binding = self.binder.bind(seg, state)
+        except BindingError as exc:
+            level = "L1_SOFT_HOLD" if str(exc) == "target_moving" else "L0_REPLAN"
+            self.guard.trigger_flush(level, str(exc), state)
+            return False
+        if seg.state == "proposed":
+            self.queue.transition(seg, "bound")
+            if seg.tier == "T2_BARRIER" or seg.conditioned_on:
+                self.gate.stage(seg)
+        if seg.binding:
+            self._record("bind_target", seg.epoch_id, seg_id=seg.seg_id, xyz_m=seg.binding.xyz_m,
+                         registry_version=seg.binding.registry_version, id_conf=seg.binding.id_conf)
+        return True
+
+    def tick(self, state: RobotState | None = None) -> PlanSegment | None:
+        """Poll completed commands without waiting. Release the next head on this same tick."""
+        with self._lock:
+            if self.guard.estop_latched:
+                return None
+            state = state or self.hal.get_state()
+            active = self.queue.active
+            if self.guard.check_safety(state, active.to_action_command() if active else None):
+                return None
+            flight = state.in_flight_cmd
+            if active and not flight:
+                result = self.hal.wait_for_cmd(active.seg_id, timeout_s=0)
+                if result.cmd_id != active.seg_id or result.epoch_id not in (0, active.epoch_id):
+                    return None
+                self._settle(active, result.status == "completed", state)
+                if active.state == "failed":
+                    return None
+                active = None
+            if active and flight:
+                if active.seg_id != flight.cmd_id:
+                    return None
+                active.progress = flight.progress
+
+            delay = self.deadline.remaining_q10(active, state, self.clock()) if active else 0
+            newly_bound = None
+            for seg in self.queue.items:
+                if seg is active:
+                    continue
+                if delay > 300:
+                    break
+                if seg.state == "proposed":
+                    if not self._bind(seg, state):
+                        return None
+                    newly_bound = seg
+                delay += seg.est_ms_p50
+
+            if active or flight or not self.queue or state.motion_mode in ("estop", "compliant_retract"):
+                return None
+            seg = self.queue.items[0]
+            epoch = self.guard.epoch_id
+            if seg.state != "bound" or seg.epoch_id != epoch:
+                return None
+            gated = seg.tier == "T2_BARRIER" or seg.conditioned_on
+            if gated and not self.guard.can_release_barrier(state):
+                return None
+            if seg is not newly_bound and seg.binding and not seg.binding.frozen and not self._bind(seg, state):
+                return None
+            if not commit_ready(seg, state, epoch, self.clock()) or parent_ready(seg, self._outcomes) is not True:
+                self.guard.trigger_flush("L0_REPLAN", "commit_conditions", state)
+                return None
+            if gated:
+                if self.gate.try_pop_ready(state, epoch, parent_outcomes=self._outcomes) is not seg:
+                    return None
+            cmd = seg.to_action_command()
+            ok, reason = self.guard.validate_command(cmd, state)
+            if not ok:
+                self.guard.trigger_flush("L0_REPLAN", reason, state)
+                return None
+            handler = self.handlers.get(seg.name)
+            if handler is None and seg.name in ("py", "arc", "push_pull", "look", "probe"):
+                self.guard.trigger_flush("L0_REPLAN", "missing_handler_" + seg.name, state)
+                return None
+            self.queue.transition(seg, "committed")
+            try:
+                result = handler(seg, cmd) if handler else self.hal.send_motion(cmd)
+            except Exception:
+                self.guard.trigger_flush("L1_SOFT_HOLD", "dispatch_error", state)
+                raise
+            if epoch != self.guard.epoch_id:
+                return None
+            if (result.status not in ("accepted", "completed", "noop", "blended")
+                    or result.cmd_id != seg.seg_id or result.epoch_id != epoch):
+                self.guard.trigger_flush("L0_REPLAN", "dispatch_rejected", state)
+                return None
+            self.queue.transition(seg, "active")
+            self.metrics.idle_gap_s += (seg.started_ns - self._idle_since) / 1e9
+            if self.metrics.ttfa_s is None and seg.tier != "T0_READONLY":
+                self.metrics.ttfa_s = (seg.started_ns - self._start) / 1e9
+            turn = self._pending.get(seg.plan_id)
+            if turn:
+                turn.consumed = True
+                if turn.elapsed_s is not None:
+                    self._finish_turn(turn)
+            if result.status in ("completed", "noop"):
+                self._settle(seg, True, self.hal.get_state())
+            return seg

@@ -1,0 +1,165 @@
+"""Append-only chat messages for the 896-token GDN align cache."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import math
+import threading
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from async_rua.contracts.types import FlushEvent
+from async_rua.contracts.types_v3 import PlanSegment, SceneObjectV3, VisionTier, XYZ
+from async_rua.flush_guard.epoch_guard_v3 import format_aggregated_flush
+
+PROTOCOL = """Output 1-3 Action-Line calls, one per line. Optional first line replan().
+No prose, assignments, control flow or imports. Lengths in mm, yaw integers in
+tenths of a degree, floating yaw in degrees. References: o1.rim, o1.top,
+o1.rim+(0,-15,70)@obj (base/obj/feature/tool), g7, mid(o3,o4),
+px(wrist,428,316,f=19), xyz(443,-129,60), here.
+T0 keep() look(cam,roi?) probe(ref,q?) wait(ms) done(status)
+T1 approach(ref,dz=80,yaw?,servo=1) move(ref,off?,yaw?,q?) lift(dz=120)
+carry(ref,dz=100,clear?) arc(ref,deg,axis=z)
+T2 grasp(ref,mode=rim|center|handle,w=0) place(ref,dz=10,release=1)
+insert(ref,depth,f=6) push_pull(ref,dxyz,f=18) release(w=80) py("expression")
+Never set epochs, command IDs, tiers, speed, blend or safety limits.
+T2 needs settlement. Predictions are conditional. Only settled outcomes count.
+On !FLUSH discard invalid plans. Change strategy on try=2/2. Stop on L3.
+Use look/probe for uncertainty. py requires a separate sandbox barrier."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Block:
+    section: str
+    data: bytes
+    tokens: int
+
+
+def _block(section: str, role: str, text: str, tier: VisionTier = "S0",
+           images: Sequence[bytes | str] = ()) -> _Block:
+    if tier not in ("S0", "S1", "S2") or len(images) > {"S0": 0, "S1": 1, "S2": 2}[tier]:
+        raise ValueError("invalid vision tier or image count")
+    content: Any = text
+    if images:
+        content = [{"type": "text", "text": text}]
+        for image in images:
+            url = image if isinstance(image, str) else (
+                "data:image/jpeg;base64," + base64.b64encode(image).decode("ascii"))
+            content.append({"type": "image_url", "image_url": {"url": url}})
+    data = json.dumps({"role": role, "content": content}, ensure_ascii=False,
+                      separators=(",", ":")).encode()
+    tokens = 5 + math.ceil(len(text.encode()) / 3) + len(images) * (65 if tier == "S1" else 145)
+    return _Block(section, data, tokens)
+
+
+def _row(obj: SceneObjectV3) -> str:
+    xyz = ",".join(str(round(x * 1000)) for x in obj.pos_xyz)
+    names = set(obj.anchors)
+    if obj.rim_z is not None:
+        names.add("rim")
+    if obj.top_z is not None:
+        names.add("top")
+    return (f"{obj.short_id} {obj.label} ({xyz}) {obj.status} id={obj.id_conf:.2f} "
+            f"{','.join(sorted(names))} {' '.join(obj.relations)}").strip()
+
+
+def _delta(text: str, tier: VisionTier, images: Sequence[bytes | str]) -> _Block:
+    return _block("S4", "user", f"{tier} {text}", tier, images)
+
+
+class AppendOnlyContextManagerV3:
+    """One instance per episode. S3 and S4 are logical sections in arrival order.
+
+    Keeping separate mutable message lists and concatenating them on demand
+    would insert each settlement in front of previously emitted S4 bytes.
+    """
+
+    def __init__(self, task_instruction: str, objects: Sequence[SceneObjectV3] = (),
+                 images: Sequence[bytes | str] = (), *, fold_threshold_tokens: int = 6000):
+        self._lock = threading.RLock()
+        self.fold_threshold_tokens = fold_threshold_tokens
+        self._positions = {o.short_id: tuple(o.pos_xyz) for o in objects}
+        table = "\n".join(_row(o) for o in objects)
+        self._blocks = [_block("S1", "system", PROTOCOL),
+                        _block("S2", "user", f"Task {task_instruction}\nS2 scene mm\n{table}", "S2", images)]
+        self._settled: set[str] = set()
+
+    def prefix_bytes(self, section: str | None = None) -> bytes:
+        with self._lock:
+            return b"".join(b.data + b"\n" for b in self._blocks if not section or b.section == section)
+
+    def get_static_prefix_hash(self) -> str:
+        return hashlib.sha256(self.prefix_bytes("S1")).hexdigest()
+
+    def build_messages(self) -> list[dict[str, Any]]:
+        # Deserialization also isolates nested image dictionaries from clients.
+        with self._lock:
+            return [json.loads(b.data) for b in self._blocks]
+
+    def build_speculative_messages(self, delta_text: str, vision_tier: VisionTier = "S0",
+                                   images: Sequence[bytes | str] = ()) -> list[dict[str, Any]]:
+        return self.build_messages() + [json.loads(_delta(delta_text, vision_tier, images).data)]
+
+    def append_turn(self, delta_text: str, reply: str, vision_tier: VisionTier = "S0",
+                    images: Sequence[bytes | str] = (), *,
+                    positions: Mapping[str, XYZ] | None = None) -> None:
+        with self._lock:
+            self._blocks.extend((_delta(delta_text, vision_tier, images), _block("S4", "assistant", reply)))
+            if positions:
+                self._positions.update(positions)
+
+    def prepare_delta(self, objects: Iterable[SceneObjectV3], queue: Iterable[PlanSegment],
+                      h_ms: float, predict_next_on: str = "-") -> tuple[str, dict[str, XYZ]]:
+        """Snapshot just the moved objects. A discarded preview cannot move the baseline."""
+        active = ",".join(f"{s.seg_id}:{s.name}@{s.progress:.0%}" for s in queue)
+        lines = [f"queue=[{active}] H_ms={round(h_ms)} predict_next_on={predict_next_on}"]
+        positions = {}
+        with self._lock:
+            for obj in objects:
+                old = self._positions.get(obj.short_id)
+                if old is None or math.dist(old, obj.pos_xyz) > 0.01 + 1e-12:
+                    lines.append(_row(obj))
+                    positions[obj.short_id] = tuple(obj.pos_xyz)
+        return "\n".join(lines), positions
+
+    def state_delta(self, objects: Iterable[SceneObjectV3], queue: Iterable[PlanSegment],
+                    h_ms: float, predict_next_on: str = "-", *, commit: bool = False) -> str:
+        with self._lock:
+            text, positions = self.prepare_delta(objects, queue, h_ms, predict_next_on)
+            if commit:
+                self._positions.update(positions)
+            return text
+
+    def record_settled(self, seg: PlanSegment) -> None:
+        with self._lock:
+            if seg.state not in ("done", "failed") or seg.seg_id in self._settled:
+                raise ValueError("expected a new settled segment")
+            self._settled.add(seg.seg_id)
+            self._blocks.append(_block("S3", "user", f"{seg.seg_id} {seg.name} {seg.state}"))
+
+    def record_flush(self, event: FlushEvent, purged_seg_ids: Iterable[str] = (),
+                     changed_objs: Iterable[str] = (), retry_count: int = 1, retry_budget: int = 2) -> None:
+        line = format_aggregated_flush(event, purged_seg_ids, changed_objs, retry_count, retry_budget)
+        with self._lock:
+            self._blocks.append(_block("S3", "user", line))
+
+    def get_rcr_lines(self) -> list[str]:
+        with self._lock:
+            return [json.loads(b.data)["content"] for b in self._blocks if b.section == "S3"]
+
+    @property
+    def estimated_tokens(self) -> int:
+        with self._lock:
+            return sum(b.tokens for b in self._blocks)
+
+    def fold_at_milestone(self, summary: str) -> bool:
+        """Replace dynamic history with a caller-supplied settled milestone snapshot."""
+        with self._lock:
+            if self.estimated_tokens <= self.fold_threshold_tokens:
+                return False
+            if not summary.strip():
+                raise ValueError("milestone summary required")
+            self._blocks = self._blocks[:2] + [_block("S3", "user", "Milestone " + summary)]
+            return True
