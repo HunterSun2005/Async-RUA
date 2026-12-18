@@ -2617,15 +2617,20 @@ class LiberoRuaHarnessAdapter:
                     f_local = np.asarray(d.sensordata[fadr : fadr + 3], dtype=np.float64)
                     if not np.isfinite(f_local).all():
                         continue
+                    # MuJoCo `mjSENS_FORCE`/`mjSENS_TORQUE` (`gripper0_right_force_ee`) reports the
+                    # interaction force exerted BY the parent body (arm) ON the child body (gripper),
+                    # which is the negation of the external reaction force exerted BY the environment
+                    # ON the gripper. Negate so `wrench_6d` follows the reaction-force-on-hand
+                    # convention (pushing downward into a table/bowl => Fz > 0 => retract +z upward).
                     rot_f = self._resolve_sensor_rot_arm_frame(m, d, fid, fallback_rot)
-                    wrench[:3] = rot_f @ f_local
+                    wrench[:3] = -(rot_f @ f_local)
                     try:
                         tid = int(m.sensor(t_name).id)
                         tadr = int(m.sensor_adr[tid])
                         t_local = np.asarray(d.sensordata[tadr : tadr + 3], dtype=np.float64)
                         if np.isfinite(t_local).all():
                             rot_t = self._resolve_sensor_rot_arm_frame(m, d, tid, rot_f)
-                            wrench[3:] = rot_t @ t_local
+                            wrench[3:] = -(rot_t @ t_local)
                     except Exception:
                         pass
                     return wrench, True

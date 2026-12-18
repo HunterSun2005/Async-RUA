@@ -447,13 +447,15 @@ def test_ft_sensor_gravity_tare_and_robosuite_frame_rotation() -> None:
     # Sensor site points +z straight down in world (R_world_site = diag(-1, 1, -1))
     r_site_0 = np.diag([-1.0, 1.0, -1.0])
     sim_mj.data.site_xmat = np.array([r_site_0.reshape(-1)], dtype=np.float64)  # type: ignore[attr-defined]
-    # Static gravity of -9.8 N in world Z appears as +9.8 N along local site +z!
-    sim_mj.data.sensordata = np.array([0.0, 0.0, 9.8, 0.0, 0.0, 0.0], dtype=np.float64)  # type: ignore[attr-defined]
+    # MuJoCo mjSENS_FORCE reports parent-on-child force: holding gripper against -9.8 N gravity
+    # exerts +9.8 N world (+z_world), which is -9.8 N along downward-pointing local site +z.
+    # Negated into external-reaction-on-hand frame: -(R @ [0, 0, -9.8]) = [0, 0, -9.8] N!
+    sim_mj.data.sensordata = np.array([0.0, 0.0, -9.8, 0.0, 0.0, 0.0], dtype=np.float64)  # type: ignore[attr-defined]
 
     robot_mj = FakeLiberoRobot(sim_mj)
     with LiberoRuaHarnessAdapter(sim=sim_mj, robot=robot_mj, enable_rendering=False) as adapter_mj:
         time.sleep(0.10)
-        # Rotated into arm frame: R @ [0, 0, +9.8] = [0, 0, -9.8] -> tared bias = [0, 0, -9.8]!
+        # Rotated & negated into reaction-on-hand arm frame: -(R @ [0, 0, -9.8]) = [0, 0, -9.8]!
         assert adapter_mj.ft_bias_6d[:3] == pytest.approx([0.0, 0.0, -9.8], abs=1e-5)
         assert adapter_mj.get_state().force_norm_n() < 0.2
 
@@ -463,10 +465,10 @@ def test_ft_sensor_gravity_tare_and_robosuite_frame_rotation() -> None:
         time.sleep(0.10)
         assert adapter_mj.get_state().force_norm_n() < 0.2
 
-        # Apply +10 N arm-frame +x contact -> in rotated site frame, site +y is arm -x, site -x is arm -y
+        # Apply +10 N arm-frame +x reaction force on hand (parent-on-child = -10 N x, +9.8 N z)
         r_cur = r_yaw90 @ r_site_0
-        f_arm_total = np.array([10.0, 0.0, -9.8], dtype=np.float64)
-        sim_mj.data.sensordata[:3] = r_cur.T @ f_arm_total  # type: ignore[attr-defined]
+        f_arm_parent_on_child = np.array([-10.0, 0.0, 9.8], dtype=np.float64)
+        sim_mj.data.sensordata[:3] = r_cur.T @ f_arm_parent_on_child  # type: ignore[attr-defined]
         time.sleep(0.10)
         st_rot = adapter_mj.get_state()
         assert st_rot.wrench_6d[:3] == pytest.approx([10.0, 0.0, 0.0], abs=0.2)
