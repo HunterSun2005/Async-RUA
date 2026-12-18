@@ -19,15 +19,23 @@ No prose, assignments, control flow or imports. Lengths in mm, yaw integers in
 tenths of a degree, floating yaw in degrees. References: o1.rim, o1.top,
 o1.rim+(0,-15,70)@obj (base/obj/feature/tool), g7, mid(o3,o4),
 px(wrist,428,316,f=19), xyz(443,-129,60), here.
-T0 keep() look(cam,roi?) probe(ref,q?) wait(ms) done(status)
-T1 approach(ref,dz=80,yaw?,servo=1) move(ref,off?,yaw?,q?) lift(dz=120)
-carry(ref,dz=100,clear?) arc(ref,deg,axis=z)
-T2 grasp(ref,mode=rim|center|handle,w=0) place(ref,dz=10,release=1)
-insert(ref,depth,f=6) push_pull(ref,dxyz,f=18) release(w=80) py("expression")
+T0 keep() look("agent"|"wrist") probe(ref,q="label") wait(ms) done("ok")
+T1 approach(ref,dz=80,yaw=0,servo=1) move(ref,off=(0,0,0),yaw=0) lift(dz=120)
+carry(ref,dz=100,clear=150) arc(ref,deg=45,axis="z")
+T2 grasp(ref,mode="rim"|"center"|"handle",w=0) place(ref,dz=10,release=1)
+insert(ref,depth=20,f=6) push_pull(ref,dxyz=(0,0,0),f=18) release(w=80) py("code")
 Never set epochs, command IDs, tiers, speed, blend or safety limits.
+Trust tracked objects in the live 3D scene table and act immediately; do NOT start
+with replan(), look() or probe() unless the target object is missing or occluded.
 T2 needs settlement. Predictions are conditional. Only settled outcomes count.
 On !FLUSH discard invalid plans. Change strategy on try=2/2. Stop on L3.
-Use look/probe for uncertainty. py requires a separate sandbox barrier."""
+Example pick:
+approach(o1.rim,dz=80)
+grasp(o1.rim,mode="rim")
+lift(dz=120)
+Example place:
+carry(o3.top,dz=100)
+place(o3.top,dz=10)"""
 
 
 @dataclass(frozen=True, slots=True)
