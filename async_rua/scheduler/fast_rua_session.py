@@ -348,6 +348,21 @@ class FastRUAConversation:
     def live_counts(self) -> tuple[int, int]:
         return len(self._live), sum(self.pictures[n].wire_size for n in self._live)
 
+    def compact_history(self) -> int:
+        """Keep the task card and the newest half of complete assistant turns."""
+        starts = [i for i, msg in enumerate(self.messages) if msg["role"] == "assistant"]
+        if len(starts) < 2:
+            return 0
+        count = len(starts) // 2
+        # Each assistant message owns all its tool results and follow-up pictures.
+        del self.messages[starts[0]:starts[count]]
+        retained = {part["_picture"] for msg in self.messages
+                    if isinstance(msg.get("content"), list)
+                    for part in msg["content"] if "_picture" in part}
+        self.dropped_count += len(self._live) - len(retained)
+        self._live = [n for n in self._live if n in retained]
+        return count
+
     def trim(self) -> list[int]:
         """Drop oldest unpinned pictures when over `images_max` or `images_bytes_max`."""
         count, total_bytes = self.live_counts()
@@ -455,6 +470,8 @@ class FastRUASessionConfig:
     held_object_masking: bool = True
     #: Optional per-session recorder for executed Mode A RPCs.
     dispatch_cls: type[AsyncRobotDispatch] | None = None
+    compact_on_context_overflow: bool = False
+    history_token_limit: int | None = None
 
 
 @dataclass(slots=True)
@@ -790,6 +807,7 @@ class FastRUASandboxRunner:
         total_prompt_tokens = 0
         total_cached_tokens = 0
         total_completion_tokens = 0
+        history_tokens = 0
         turns = 0
         cells_run = 0
         truncation_count = 0
@@ -1066,6 +1084,16 @@ class FastRUASandboxRunner:
                     end_reason = "timeout"
                     break
 
+                # Reserve room for new tool output and images before a long offline turn.
+                if (cfg.history_token_limit and history_tokens >= cfg.history_token_limit
+                        and carried_spec is None):
+                    removed = conv.compact_history()
+                    if removed:
+                        self._record("inference", "context_compacted", {
+                            "turn": turns + 1, "removed_turns": removed, "history_tokens": history_tokens,
+                        })
+                    history_tokens = 0
+
                 # 2. Enforce sliding picture window (`images_max=20, images_low=12`)
                 dropped = conv.trim()
                 if dropped:
@@ -1115,6 +1143,17 @@ class FastRUASandboxRunner:
                             tools=FAST_RUA_PYTHON_TOOLS,
                         )
                 except (httpx.HTTPError, asyncio.TimeoutError, OSError) as exc:
+                    if (cfg.compact_on_context_overflow and spec_used is None
+                            and isinstance(exc, httpx.HTTPStatusError)
+                            and exc.response.status_code == 400
+                            and exc.response.is_stream_consumed
+                            and "maximum context length" in exc.response.text.lower()):
+                        removed = conv.compact_history()
+                        if removed:
+                            self._record("inference", "context_compacted", {
+                                "request_id": req_id, "turn": turns + 1, "removed_turns": removed,
+                            })
+                            continue
                     gateway_error = f"{type(exc).__name__}: {exc}"
                     self._record(
                         "inference",
@@ -1219,6 +1258,7 @@ class FastRUASandboxRunner:
                 total_prompt_tokens += int(reply.prompt_tokens)
                 total_cached_tokens += int(reply.cached_tokens)
                 total_completion_tokens += int(reply.completion_tokens)
+                history_tokens = int(reply.prompt_tokens) + int(reply.completion_tokens)
 
                 self._record(
                     "inference",

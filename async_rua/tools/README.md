@@ -32,6 +32,12 @@ Drift, missed grasps and flushes in these packs are synthetic.
 Use an environment with LIBERO-PRO and running vLLM and SAM3 services.
 The collector runs Mode A with `eval_pause_idle` and lookahead disabled.
 It supplies a 400-step horizon for LIBERO-90 when the harness omits one.
+For long episodes on a 28,672-token server, the collector drops the oldest
+half of complete turns after prompt and completion usage reaches 22,528 tokens.
+It retains the task card, initial images, recent tool results and kernel state.
+It also retries a rejected inference after compaction if vLLM reports that
+the prompt exceeds its maximum context length. The timeline records each
+`context_compacted` event. The executed RPC trace always covers the full episode.
 
 ```bash
 .venvs/libero/bin/python -m async_rua.tools.collect_teacher \

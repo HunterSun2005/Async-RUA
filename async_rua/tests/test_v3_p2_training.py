@@ -431,3 +431,76 @@ def test_rollout_clocks_and_matched_trials(tmp_path):
     row["details"]["idle_gap_s"] = -1.
     with pytest.raises(ValueError, match="telemetry"):
         evaluate_g2([row])
+
+
+@pytest.mark.parametrize("enabled,error,retry", [
+    (True, "maximum context length is 28672 tokens", True),
+    (False, "maximum context length is 28672 tokens", False),
+    (True, "invalid tool definition", False),
+    (True, None, False),  # Compact before the next request using actual token usage.
+])
+def test_teacher_context_overflow(enabled, error, retry):
+    import asyncio
+    import httpx
+    from async_rua.contracts import TaskSpec
+    from async_rua.contracts.mocks import MockPerceptionSource
+    from async_rua.flush_guard import EpochFlushGuard
+    from async_rua.scheduler import FastRUASandboxRunner, FastRUASessionConfig, PreemptableVLLMClient
+
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content)["messages"])
+        n = len(requests)
+        if n == 3 and error:
+            return httpx.Response(400, json={"error": {"message": error}})
+        fn = {"name": "python", "arguments": json.dumps({"code": f"print({n})"})}
+        if n >= 3:
+            fn = {"name": "finish", "arguments": "{}"}
+        call = {"id": f"call{n}", "type": "function", "function": fn}
+        return httpx.Response(200, json={"usage": {"prompt_tokens": 12000*n}, "choices": [
+            {"message": {"tool_calls": [call]}, "finish_reason": "tool_calls"}
+        ]})
+
+    hal = MockRobotHAL()
+    client = PreemptableVLLMClient(protocol_mode="fast_rua_python")
+    client._http = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    runner = FastRUASandboxRunner(
+        hal=hal, perception=MockPerceptionSource(), flush_guard=EpochFlushGuard(hal),
+        vllm_client=client, config=FastRUASessionConfig(
+            compact_on_context_overflow=enabled, history_token_limit=22528 if error is None else None,
+        ),
+    )
+
+    async def run():
+        try:
+            return await runner.run_episode(TaskSpec("test", "Pick red cube", [], {}))
+        finally:
+            await client.aclose()
+
+    result = asyncio.run(run())
+    assert result.details["end_reason"] == ("finish" if retry or error is None else "gateway_error")
+    assert len(requests) == (4 if retry else 3)
+    if retry:
+        assert requests[3] == requests[2][:2] + requests[2][-2:]
+    if retry or error is None:
+        assert len(requests[-1]) == 4
+        assert requests[-1][:2] == requests[0]
+        assert requests[-1][-1]["tool_call_id"] == "call2"
+
+
+def test_teacher_compaction_keeps_pinned_and_recent_images():
+    from async_rua.scheduler import FastRUAConversation
+
+    conv = FastRUAConversation("system")
+    conv.add_user("task", [("agentview", b"start")], pinned=True)
+    for i in range(3):
+        conv.add_assistant(str(i))
+        conv.add_user(f"state {i}", [("wrist", bytes([i]))])
+    assert conv.compact_history() == 1
+    assert conv.live_counts()[0] == 3 and conv.dropped_count == 1
+    assert [m["content"] for m in conv.wire() if m["role"] == "assistant"] == ["1", "2"]
+    assert conv.compact_history() == 1
+    assert conv.compact_history() == 0
+    assert conv.live_counts()[0] == 2
+    assert conv.wire()[1]["content"][0]["text"] == "task"

@@ -1183,6 +1183,9 @@ class PreemptableVLLMClient:
         ) as response:
             if cancel_event.is_set():
                 raise asyncio.CancelledError()
+            if response.status_code == 400:
+                # Keep the validation error available after the SSE stream closes.
+                await response.aread()
             response.raise_for_status()
             content_type = response.headers.get("content-type", "")
 

@@ -162,10 +162,13 @@ def _libero(suite, task_id, seed, directory, seen, server):
     from async_rua.scheduler.kernel_bridge import AsyncRobotDispatch, _parse_point
     from rua_harness.benches.libero import protocol
 
+    # Leave space for the next tool result and images on the 28k teacher server.
+    server.setdefault("mode_a_history_token_limit", 22528)
     cfg = RunnerConfig(mode="async_m1", llm_backend="vllm", hal_backend="libero",
                        libero_clock_mode="eval_pause_idle", libero_suite=suite,
                        libero_task_id=int(task_id), perception_backend="sam3", seed=seed,
-                       enable_lookahead=False, mode_a_seed_timeout_s=3.0, **server)
+                       enable_lookahead=False, mode_a_seed_timeout_s=3.0,
+                       mode_a_compact_on_overflow=True, **server)
     with ExitStack() as stack:
         # The harness only publishes limits for evaluation suites. Restore the
         # training-only horizon when the serial collector closes this episode.

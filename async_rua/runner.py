@@ -106,6 +106,8 @@ class RunnerConfig:
     engine_version: Literal["v1", "v3"] = "v1"
     mode_a_dispatch_cls: type[AsyncRobotDispatch] | None = None
     mode_a_seed_timeout_s: float | None = None
+    mode_a_compact_on_overflow: bool = False
+    mode_a_history_token_limit: int | None = None
 
 
 class AsyncRUARunner:
@@ -637,6 +639,8 @@ class AsyncRUARunner:
             sandbox_task_spec = replace(task_spec, timeout_s=budget_s)
             sandbox_cfg = FastRUASessionConfig(
                 dispatch_cls=self.config.mode_a_dispatch_cls,
+                compact_on_context_overflow=self.config.mode_a_compact_on_overflow,
+                history_token_limit=self.config.mode_a_history_token_limit,
                 mode=mode,
                 max_turns=max(1, int(self.config.max_steps)),
                 timeout_s=budget_s,
