@@ -165,7 +165,7 @@ def _libero(suite, task_id, seed, directory, seen, server):
     cfg = RunnerConfig(mode="async_m1", llm_backend="vllm", hal_backend="libero",
                        libero_clock_mode="eval_pause_idle", libero_suite=suite,
                        libero_task_id=int(task_id), perception_backend="sam3", seed=seed,
-                       enable_lookahead=False, **server)
+                       enable_lookahead=False, mode_a_seed_timeout_s=3.0, **server)
     with ExitStack() as stack:
         # The harness only publishes limits for evaluation suites. Restore the
         # training-only horizon when the serial collector closes this episode.

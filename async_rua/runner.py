@@ -105,6 +105,7 @@ class RunnerConfig:
     seed: int = 0
     engine_version: Literal["v1", "v3"] = "v1"
     mode_a_dispatch_cls: type[AsyncRobotDispatch] | None = None
+    mode_a_seed_timeout_s: float | None = None
 
 
 class AsyncRUARunner:
@@ -657,8 +658,12 @@ class AsyncRUARunner:
             perception.start()
             guard.start_watchdog(poll_hz=100.0)
             try:
-                # Allow persistent 3D daemon to acquire its initial scene table before step 0.
-                await asyncio.sleep(0.18)
+                # Offline collection can wait for SAM3 before recording the task
+                # card. Keep the existing timing for normal Mode A rollouts.
+                if self.config.mode_a_seed_timeout_s is None:
+                    await asyncio.sleep(0.18)
+                else:
+                    await perception.wait_until_seeded(self.config.mode_a_seed_timeout_s)
                 result = await sandbox_runner.run_episode(sandbox_task_spec)
             finally:
                 guard.stop_watchdog()
