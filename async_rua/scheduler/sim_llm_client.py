@@ -456,8 +456,13 @@ class SimulatedPreemptableLLMClient:
             step_ms = decode_total_ms / num_chunks
             emitted_parts: list[str] = []
 
+            # Pace the whole decode against one monotonic clock. Sleeping a full
+            # interval after every wakeup accumulates event-loop jitter across
+            # chunks, changing the configured latency and the overlap benchmark.
+            decode_start = time.monotonic()
             for i in range(num_chunks):
-                if await self._sleep_interruptible(step_ms, cancel_event):
+                remaining_ms = (i + 1) * step_ms - (time.monotonic() - decode_start) * 1000
+                if await self._sleep_interruptible(max(0., remaining_ms), cancel_event):
                     partial = "".join(emitted_parts)
                     return self._aborted_response(
                         request_id,

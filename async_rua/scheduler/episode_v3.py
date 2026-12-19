@@ -97,7 +97,8 @@ class StreamingEpisode:
             return
         obj = next((o for o in self.scene if o.obj_id == seg.binding.target_id), None)
         frame = self.perception.latest_frames().get("wrist")
-        if (obj is None or frame is None or obj.status != "tracked" or obj.id_conf < .6
+        if (obj is None or frame is None or obj.status != "tracked"
+                or obj.id_conf < seg.requirements.min_id_conf
                 or now_ns() - frame.monotonic_ns > 150_000_000):
             return
         try:

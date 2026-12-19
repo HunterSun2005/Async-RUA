@@ -57,7 +57,7 @@ class CommitConditions:
     required_parent_outcome: str | None = None
     require_holding: bool | None = None
     required_target_id: str | None = None
-    min_id_conf: float = 0.60
+    min_id_conf: float = 0.45
     max_target_shift_m: float = 0.05
     max_geometry_age_ms: float = 500.0
 

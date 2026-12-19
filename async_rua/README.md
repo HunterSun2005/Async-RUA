@@ -2,6 +2,8 @@
 
 Skydive-style asynchronous real-time embodied inference pipeline built on top of `roboterax/Fast-RUA`, completely isolated under `async_rua/` so original synchronous Fast-RUA (`src/`, `harness/`, `serving/`) remains untouched.
 
+For v3 teacher collection, Action-Line replay, SFT, FP8 export and evaluation, see the [P2 workflow](tools/README.md).
+
 ## Architecture & v1.3 Highlights
 
 - **`async_rua/contracts/`**: Frozen dataclasses (`SceneObject`, `WorldSnapshot`, `RGBDFrame` with first-class `robot_mask`, `ActionCommand`, `FlushEvent`, `RecordEvent`, etc.), runtime-checkable `Protocol`s (`RobotHAL`, `PerceptionSource`, `FlushController`, `ContextManager`, `InferenceClient`, `EventRecorder`), and mocks.

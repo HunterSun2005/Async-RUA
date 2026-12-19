@@ -304,10 +304,10 @@ def test_deadline_quantiles_and_late_binding():
         seg.conditions = CommitConditions(1)
         assert binder.bind(seg, hal.get_state()).xyz_m == pytest.approx(expected)
     engine = _engine(hal, binder=binder)
-    a.id_conf = .59
+    a.id_conf = .44
     engine.feed(engine.begin_turn(), "move(o1)", complete=True)
     assert engine.guard.last_flush_event.reason == "ref_ambiguous" and not hal.dispatched
-    a.id_conf = .60
+    a.id_conf = .45
     engine.feed(engine.begin_turn(), "move(o1)\ngrasp(o2)", complete=True)
     hal.step(650)
     engine.tick()

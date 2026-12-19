@@ -238,7 +238,7 @@ class LateBinder:
         except (ValueError, ZeroDivisionError) as exc:
             raise BindingError("ref_ambiguous") from exc
         c = seg.requirements
-        if not (max(.60, c.min_id_conf) <= target.id_conf <= 1 and len(target.xyz_m) == 3
+        if not (0 <= c.min_id_conf <= target.id_conf <= 1 and len(target.xyz_m) == 3
                 and all(math.isfinite(x) for x in target.xyz_m)
                 and (target.yaw_rad is None or math.isfinite(target.yaw_rad))
                 and target.geometry_age_ms <= c.max_geometry_age_ms):
@@ -399,8 +399,11 @@ class StreamingEngineV3:
                                  delta_text, tier, tuple(images), dict(frame_seqs or {}))
             if self.context:
                 state = self.hal.get_state()
+                flight = state.in_flight_cmd
+                end = (flight.planned_end_pose if flight and self.queue.active
+                       and flight.cmd_id == self.queue.active.seg_id else None)
                 delta, turn.positions = self.context.prepare_delta(
-                    objects, self.queue.items, self.horizon_ms(state), predict_next_on)
+                    objects, self.queue.items, self.horizon_ms(state), predict_next_on, predicted_tcp=end)
                 turn.delta_text = "\n".join(filter(None, (delta, delta_text)))
                 turn.messages = self.context.build_speculative_messages(turn.delta_text, tier, turn.images)
             self.inflight = self._pending[turn.plan_id] = turn

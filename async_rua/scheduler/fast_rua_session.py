@@ -453,6 +453,8 @@ class FastRUASessionConfig:
     include_initial_scene_table: bool = True
     #: v1.5 Exclude held-object pixels when `robot.measure()` back-projects tabletop targets.
     held_object_masking: bool = True
+    #: Optional per-session recorder for executed Mode A RPCs.
+    dispatch_cls: type[AsyncRobotDispatch] | None = None
 
 
 @dataclass(slots=True)
@@ -741,7 +743,7 @@ class FastRUASandboxRunner:
         card_text, init_pics, init_caps = self._build_task_card(task_spec, init_state, init_snapshot)
         conv.add_user(card_text, init_pics, captions=init_caps, pinned=True)
 
-        dispatch = AsyncRobotDispatch(
+        dispatch = (cfg.dispatch_cls or AsyncRobotDispatch)(
             hal=self.hal,
             perception=self.perception,
             flush_guard=self.flush_guard,

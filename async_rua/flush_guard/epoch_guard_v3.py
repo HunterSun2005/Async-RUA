@@ -160,7 +160,7 @@ def commit_ready(seg: PlanSegment, state: RobotState, epoch: int, ts: int) -> bo
         return False
     if target:
         age = target.geometry_age_ms + max(0, (ts - target.bound_ns) / 1e6)
-        if not (max(0.60, c.min_id_conf) <= target.id_conf <= 1
+        if not (0 <= c.min_id_conf <= target.id_conf <= 1
                 and age <= c.max_geometry_age_ms and all(math.isfinite(x) for x in target.xyz_m)):
             return False
     return not seg.ref or target is not None or seg.name == "probe"

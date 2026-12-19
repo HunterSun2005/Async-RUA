@@ -119,8 +119,13 @@ class AppendOnlyContextManagerV3:
                 self._positions.update(positions)
 
     def prepare_delta(self, objects: Iterable[SceneObjectV3], queue: Iterable[PlanSegment],
-                      h_ms: float, predict_next_on: str = "-") -> tuple[str, dict[str, XYZ]]:
+                      h_ms: float, predict_next_on: str = "-", *,
+                      predicted_tcp: Sequence[float] | None = None) -> tuple[str, dict[str, XYZ]]:
         """Snapshot just the moved objects. A discarded preview cannot move the baseline."""
+        queue = tuple(queue)
+        flight = next((seg for seg in queue if seg.state == "active"), None)
+        if flight and predict_next_on == "-":
+            predict_next_on = "GRASP_HOLDING" if flight.name == "grasp" else "AT_GOAL"
         active = ",".join(f"{s.seg_id}:{s.name}@{s.progress:.0%}" for s in queue)
         lines = [f"queue=[{active}] H_ms={round(h_ms)} predict_next_on={predict_next_on}"]
         positions = {}
@@ -130,6 +135,12 @@ class AppendOnlyContextManagerV3:
                 if old is None or math.dist(old, obj.pos_xyz) > 0.01 + 1e-12:
                     lines.append(_row(obj))
                     positions[obj.short_id] = tuple(obj.pos_xyz)
+        if flight:
+            lines.append(f"[IN_FLIGHT] {flight.seg_id}:{flight.name} progress={flight.progress:.0%}")
+            end = f"[PREDICTED_END] in={round(h_ms)}ms predict_on={predict_next_on}"
+            if predicted_tcp is not None:
+                end += " tcp=(" + ",".join(str(round(x*1000)) for x in predicted_tcp[:3]) + ")"
+            lines.append(end)
         return "\n".join(lines), positions
 
     def state_delta(self, objects: Iterable[SceneObjectV3], queue: Iterable[PlanSegment],

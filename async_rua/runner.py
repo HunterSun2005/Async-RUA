@@ -41,6 +41,7 @@ from async_rua.perception_daemon import PerceptionConfig, PerceptionDaemon, Segm
 from async_rua.primitives import render_primitives_doc
 from async_rua.recorder import TimelineRecorder
 from async_rua.scheduler import (
+    AsyncRobotDispatch,
     AsyncScheduler,
     FastRUASandboxRunner,
     FastRUASessionConfig,
@@ -103,6 +104,7 @@ class RunnerConfig:
     timeout_s: float = DEFAULT_TIMEOUT_S
     seed: int = 0
     engine_version: Literal["v1", "v3"] = "v1"
+    mode_a_dispatch_cls: type[AsyncRobotDispatch] | None = None
 
 
 class AsyncRUARunner:
@@ -332,10 +334,15 @@ class AsyncRUARunner:
         self.start()
 
         if self.config.engine_version == "v3":
-            return await self._run_v3_episode(task_spec, run_mode)
-        if run_mode in ("sync", "sync_fair"):
-            return await self._run_sync_episode(task_spec, fair=(run_mode == "sync_fair"))
-        return await self._run_async_episode(task_spec, mode=run_mode)
+            result = await self._run_v3_episode(task_spec, run_mode)
+        elif run_mode in ("sync", "sync_fair"):
+            result = await self._run_sync_episode(task_spec, fair=(run_mode == "sync_fair"))
+        else:
+            result = await self._run_async_episode(task_spec, mode=run_mode)
+        if self._is_libero_hal():
+            result.details.update(libero_clock_mode=getattr(self.hal, "clock_mode", self.config.libero_clock_mode),
+                                  suite=self.config.libero_suite, seed=task_spec.seed)
+        return result
 
     async def _run_v3_episode(self, task: TaskSpec, mode: RunMode) -> TaskEvalResult:
         from async_rua.flush_guard.epoch_guard_v3 import EpochFlushGuardV3
@@ -628,6 +635,7 @@ class AsyncRUARunner:
             budget_s = self._resolve_sandbox_budget_s(task_spec)
             sandbox_task_spec = replace(task_spec, timeout_s=budget_s)
             sandbox_cfg = FastRUASessionConfig(
+                dispatch_cls=self.config.mode_a_dispatch_cls,
                 mode=mode,
                 max_turns=max(1, int(self.config.max_steps)),
                 timeout_s=budget_s,
