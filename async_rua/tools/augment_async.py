@@ -23,6 +23,7 @@ from async_rua.scheduler.action_line_parser import parse_action_line, parse_acti
 from async_rua.scheduler.streaming_engine import BindingError, LateBinder
 from async_rua.tools import check_metadata, dataset_output, read_jsonl, scene_objects, task_identity, write_row
 from async_rua.tools.import_official import SOURCE as OFFICIAL_SOURCE
+from async_rua.tools.transpile_trace import _fmt_compact_number
 
 RATIOS = dict(lookahead_resample=.35, post_t2_spec=.15, heartbeat_keep=.12,
               flush_recovery=.20, longtail_robustness=.18)
@@ -145,13 +146,25 @@ class _Pack:
                     loss_mask=[int(m["role"] == "assistant") for m in messages])
 
 
+def _move_clearance(active, ref_text, dz_mm):
+    ox, oy, oz = active.args.get("off", (0, 0, 0))
+    off = ",".join(_fmt_compact_number(v, 1) for v in (ox, oy, oz + dz_mm))
+    parts = [ref_text, f"off=({off})"]
+    if "yaw" in active.args:
+        parts.append(f"yaw={_fmt_compact_number(active.args['yaw'], 2)}")
+    elif "q" in active.args:
+        q_str = ",".join(_fmt_compact_number(v, 4) for v in active.args["q"])
+        parts.append(f"q=({q_str})")
+    return f"move({','.join(parts)})"
+
+
 def _eligible(actions):
     kinds = ["longtail_robustness"]
     if any(a.tier == "T1_BLENDABLE" for a in actions[:-1]):
         kinds.append("lookahead_resample")
-    if any(a.name == "grasp" and b.name in ("lift", "carry") for a, b in zip(actions, actions[1:])):
+    if any(a.name == "grasp" and b.name in ("lift", "carry", "move") for a, b in zip(actions, actions[1:])):
         kinds.append("post_t2_spec")
-    if any(a.name in ("approach", "carry") for a in actions):
+    if any(a.name in ("approach", "carry", "move") for a in actions):
         kinds.extend(("heartbeat_keep", "flush_recovery"))
     return kinds
 
@@ -214,10 +227,14 @@ def augment_episode(ep, kind, *, seed=0, variant=0):
     if kind == "lookahead_resample":
         i = rng.choice([j for j, a in enumerate(actions[:-1]) if a.tier == "T1_BLENDABLE"])
     elif kind == "post_t2_spec":
-        i = next(j for j, a in enumerate(actions[:-1]) if a.name == "grasp"
-                 and actions[j+1].name in ("lift", "carry"))
+        preferred = [j for j, a in enumerate(actions[:-1]) if a.name == "grasp"
+                     and actions[j+1].name in ("lift", "carry")]
+        i = preferred[0] if preferred else next(
+            j for j, a in enumerate(actions[:-1]) if a.name == "grasp" and actions[j+1].name == "move")
     else:
-        i = rng.choice([j for j, a in enumerate(actions) if a.name in ("approach", "carry")])
+        preferred = [j for j, a in enumerate(actions) if a.name in ("approach", "carry")]
+        candidates = preferred or [j for j, a in enumerate(actions) if a.name == "move"]
+        i = rng.choice(candidates)
     start = max(0, i-1)
     chunks(0, start)
     snap = snapshot(i)
@@ -227,7 +244,8 @@ def augment_episode(ep, kind, *, seed=0, variant=0):
     name = active.name
     # Retain offsets when changing strategy or retrying a grasp.
     expr = ast.parse(lines[i], mode="eval").body
-    ref_text = ast.unparse(expr.args[0]) if ref else "here"
+    ref_text = (ast.unparse(expr.args[0]).replace(", ", ",").replace(" + ", "+").replace(" @ ", "@")
+                if ref else "here")
     next_i = i + 1
     if kind == "lookahead_resample" or (kind == "post_t2_spec" and variant % 2 == 0):
         predict = "GRASP_HOLDING" if name == "grasp" else "AT_GOAL"
@@ -243,19 +261,25 @@ def augment_episode(ep, kind, *, seed=0, variant=0):
         else:
             drift = rng.randint(26, 45)
             pack.drift = (oid, drift)
-            pack.turn([f"{name}({ref_text},dz={active.args.get('dz', 80)+25})"], snap,
-                      active=active, h=700, note=f"heartbeat {oid} drift=({drift},0,0)mm")
+            replan_line = (_move_clearance(active, ref_text, 25) if name == "move"
+                           else f"{name}({ref_text},dz={active.args.get('dz', 80)+25})")
+            pack.turn([replan_line], snap, active=active, h=700,
+                      note=f"heartbeat {oid} drift=({drift},0,0)mm")
     else:
         level = variant % 3
         pack.flush(active, snap, level, 1)
-        retry = (f"carry({ref_text},dz={active.args.get('dz', 100)},clear={active.args.get('clear', 180)+60})"
-                 if name == "carry" else f"approach({ref_text},dz={active.args.get('dz', 80)+40})")
+        if name == "move":
+            retry = _move_clearance(active, ref_text, 40)
+        elif name == "carry":
+            retry = f"carry({ref_text},dz={active.args.get('dz', 100)},clear={active.args.get('clear', 180)+60})"
+        else:
+            retry = f"approach({ref_text},dz={active.args.get('dz', 80)+40})"
         again = level == 2 or variant % 2 == 1
         second = pack.turn([retry], snap, tier="S1", defer=again)
         if again:
             pack.flush(second, snap, level, 2)
             obj = next((o for o in scene_objects(snap) if o.short_id == oid), None)
-            recovery = [f"probe({oid or ref_text})", retry]
+            recovery = [f"probe({oid})", retry] if oid else ['look("wrist")', retry]
             if name == "approach" and obj and ref.anchor.startswith("rim") and ref.anchor in obj.anchors:
                 sides = [k for k in obj.anchors if k in {"rim_north", "rim_south", "rim_east", "rim_west"}]
                 if sides:

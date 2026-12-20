@@ -7,10 +7,20 @@ import json
 import pytest
 from PIL import Image
 
+from async_rua.scheduler.action_line_parser import parse_action_line
 from async_rua.tools import batch_official, check_metadata, read_jsonl, write_row
-from async_rua.tools.export_official import _turns, clean_packs, partition
-from async_rua.tools.import_official import SFT_DATASET, SOURCE
+from async_rua.tools.augment_async import RATIOS, _eligible, augment_episode
+from async_rua.tools.export_official import (
+    _apply_sam3_noise,
+    _prepare_episode,
+    _select_async_slices,
+    _turns,
+    clean_packs,
+    partition,
+)
+from async_rua.tools.import_official import ASYNC_SFT_DATASET, SFT_DATASET, SOURCE
 from async_rua.tools.train_qlora_v3 import dry_run, validate_pack
+from async_rua.tools.transpile_trace import compact_action_line
 
 
 def _meta(i=0):
@@ -133,3 +143,72 @@ def test_resuming_batch_verifies_source_and_keeps_order(tmp_path):
     source.write_text("{}\n")
     with pytest.raises(ValueError, match="input mismatch"):
         batch_official.batch(source, root, 1)
+
+
+def test_compact_action_line_rounds_floats_and_preserves_geometry():
+    raw = (
+        "move(xyz(414.66554863160854,-14.539359343811647,109.9999),"
+        "q=(-0.500000000,0.500000000,-0.500000000,0.500000000))"
+    )
+    out = compact_action_line(raw)
+    assert out == "move(xyz(414.7,-14.5,110),q=(-0.5,0.5,-0.5,0.5))"
+    parsed = parse_action_line(out)
+    assert parsed.ref.xyz_mm == (414.7, -14.5, 110)
+    assert parsed.args["q"] == (-0.5, 0.5, -0.5, 0.5)
+
+    diag = "move(xyz(415,-0.0000001,108),q=(-0.707106781,0.707106781,-0.000000000,0.000000000))"
+    assert compact_action_line(diag) == "move(xyz(415,0,108),q=(-0.7071,0.7071,0,0))"
+
+    integer_line = 'approach(o1.top+(-7,-1,-17),dz=155,yaw=0)'
+    assert compact_action_line(integer_line) == integer_line
+    py_line = 'py("robot.goto((0.4146655, 0.0, 0.1))")'
+    assert compact_action_line(py_line) == py_line
+
+
+def test_waypoints_async_augmentation_sam3_noise_and_v3_profile(tmp_path):
+    ep = _ep(tmp_path)
+    obj = dict(
+        obj_id="thing_1", label="bowl", pos_xyz=[0.4, 0.0, 0.05], quat_xyzw=[0.0, 0.0, 0.0, 1.0],
+        bbox_xyz=[0.08, 0.08, 0.05], conf=1.0, age_ms=0, status="tracked", last_seen_ns=0,
+        color_rgb=None, short_id="o1", top_z=0.075, rim_z=None, grasp_yaw=None, grasp_width=0.04,
+        anchors={"center": [0.4, 0.0, 0.05], "top": [0.4, 0.0, 0.075]}, relations=[],
+        vel_xyz=[0.0, 0.0, 0.0], id_conf=1.0, version=0,
+    )
+    ep["snapshots"] = [dict(s, objects=[dict(obj)]) for s in ep["snapshots"]]
+    ep["lines"] = [
+        "move(xyz(414.66554863160854,-14.539359343811647,109.22229126394878),q=(-0.500000000,0.500000000,-0.500000000,0.500000000))",
+        "grasp(here,w=0)",
+        "move(xyz(415.0,25.0,150.0),q=(-0.500000000,0.500000000,-0.500000000,0.500000000))",
+        "release(w=80)",
+    ]
+
+    view = _prepare_episode(ep, compact_floats=True, sam3_noise=True, seed=7)
+    assert view == _prepare_episode(ep, compact_floats=True, sam3_noise=True, seed=7)
+    assert view["lines"][0] == "move(xyz(414.7,-14.5,109.2),q=(-0.5,0.5,-0.5,0.5))"
+    noisy_objs = [s["objects"][0] for s in view["snapshots"]]
+    assert all(0.50 <= o["id_conf"] <= 0.96 and o["id_conf"] != 1.0 for o in noisy_objs)
+    assert all(o["pos_xyz"] == [0.4, 0.0, 0.05] for o in noisy_objs)
+
+    actions = [parse_action_line(l) for l in view["lines"]]
+    assert set(_eligible(actions)) == set(RATIOS)
+    chosen = _select_async_slices(actions, 2, seed=7, split="train", episode_id=ep["episode_id"])
+    assert len(chosen) == 2 and len(set(chosen)) == 2
+
+    for kind in RATIOS:
+        for variant in (0, 1):
+            row = augment_episode(view, kind, seed=7, variant=variant)
+            row.update(
+                dataset=ASYNC_SFT_DATASET,
+                source_split="train",
+                p2_split=ep["split"],
+                source_success=True,
+                split="train",
+                async_augmented=True,
+            )
+            validate_pack(row, train=True, official_sft=True)
+            with pytest.raises(ValueError, match="held-out"):
+                validate_pack(row, train=True, official_sft=False)
+            with pytest.raises(ValueError, match="unverified"):
+                check_metadata(dict(row, async_augmented=False), train=True, official_sft=True)
+            with pytest.raises(ValueError, match="unverified"):
+                check_metadata(dict(row, dataset=SFT_DATASET), train=True, official_sft=True)

@@ -14,6 +14,14 @@ from async_rua.tools import dataset_output, read_jsonl, write_row
 
 SOURCE = "Haodong082399/Fast-RUA-SFT-Action"
 SFT_DATASET = "fast_rua_libero_pro_p0"
+ASYNC_SFT_DATASET = "v3_official_pro_sft"
+_ASYNC_AUGMENTATIONS = frozenset({
+    "lookahead_resample",
+    "post_t2_spec",
+    "heartbeat_keep",
+    "flush_recovery",
+    "longtail_robustness",
+})
 TASK = re.compile(r"(libero_(?:spatial|object|goal|10)_(?:swap|object|lan|task))_t[0-9]")
 EPISODE = re.compile(r"libero/libero/ep[0-9]{5}")
 
@@ -35,16 +43,24 @@ def check_sft_metadata(row):
     """Accept only the separate, verified upstream training experiment."""
     suite, _, _ = identity(dict(benchmark="libero", episode=row["episode_id"], task=row["task_id"],
                                 seed=row["seed"], episode_success=row.get("source_success")))
-    if (row.get("dataset") != SFT_DATASET or row["source"] != SOURCE or row["suite"] != suite
+    dataset = row.get("dataset")
+    if (dataset not in (SFT_DATASET, ASYNC_SFT_DATASET) or row["source"] != SOURCE or row["suite"] != suite
             or row.get("p2_split") != "eval" or row.get("source_split") != "train"
             or row["split"] not in ("train", "validation")
             or not re.fullmatch(r"[0-9a-f]{40}", row.get("revision", ""))
             or not re.fullmatch(r"[0-9a-f]{64}", row.get("source_sha256", ""))):
         raise ValueError("invalid official SFT provenance")
-    if row.get("augmentation") == "observed_recovery":
+    aug = row.get("augmentation")
+    if aug == "observed_recovery":
         if row.get("recovery_verified") is not True or row.get("parent_encoding") != "raw_rpc":
             raise ValueError("unverified correction")
-    elif row.get("augmentation") != "verified_path" or row.get("parent_physics_verified") is not True:
+    elif aug == "verified_path":
+        if row.get("parent_physics_verified") is not True:
+            raise ValueError("unverified official SFT path")
+    elif dataset == ASYNC_SFT_DATASET and aug in _ASYNC_AUGMENTATIONS:
+        if row.get("parent_physics_verified") is not True or row.get("async_augmented") is not True:
+            raise ValueError("unverified async official SFT path")
+    else:
         raise ValueError("unverified official SFT path")
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import random
 from collections import Counter, defaultdict
 from itertools import combinations
 from pathlib import Path
@@ -11,12 +12,12 @@ from tempfile import TemporaryDirectory
 
 from async_rua.scheduler.action_line_parser import parse_action_line
 from async_rua.tools import check_metadata, read_jsonl, scene_objects, write_row
-from async_rua.tools.augment_async import _Pack, _verified
-from async_rua.tools.import_official import SFT_DATASET, SOURCE, _turn_counts
-from async_rua.tools.official_corrections import correction_pair
+from async_rua.tools.augment_async import RATIOS, _Pack, _eligible, _verified, augment_episode
+from async_rua.tools.import_official import ASYNC_SFT_DATASET, SFT_DATASET, SOURCE, _turn_counts
+from async_rua.tools.official_corrections import correction_pair, recovery_pack
 from async_rua.tools.replay_official import check_translation
 from async_rua.tools.train_qlora_v3 import QLoRAConfigV3, _images, _token_auditor, validate_pack
-from async_rua.tools.transpile_trace import transpile_episode
+from async_rua.tools.transpile_trace import compact_action_line, transpile_episode
 
 
 def _sha256(path):
@@ -177,7 +178,57 @@ def _load(run, source, index):
 _IDENTITY = ("episode_id", "source", "revision", "suite", "task_id", "seed", "source_sha256", "split")
 
 
-def _corrections(run, episodes, reports):
+def _apply_sam3_noise(ep, *, seed=0):
+    """Replace placeholder id_conf=1.00 with realistic SAM3 confidence/age without altering 3D positions."""
+    base_rng = random.Random(f"sam3/{seed}/{ep['episode_id']}")
+    base_conf = {}
+    snapshots = []
+    for s_idx, snap in enumerate(ep["snapshots"]):
+        objects = snap.get("objects")
+        if not objects:
+            snapshots.append(snap)
+            continue
+        snap_rng = random.Random(f"sam3/{seed}/{ep['episode_id']}/{s_idx}")
+        new_objects = []
+        for obj in objects:
+            o = dict(obj)
+            key = o.get("short_id") or o.get("obj_id") or ""
+            if key not in base_conf:
+                base_conf[key] = base_rng.uniform(0.52, 0.94)
+            id_conf = round(min(0.96, max(0.50, base_conf[key] + snap_rng.uniform(-0.03, 0.03))), 2)
+            o["id_conf"] = id_conf
+            o["conf"] = round(min(0.98, max(id_conf, id_conf + snap_rng.uniform(0.0, 0.05))), 2)
+            o["age_ms"] = snap_rng.randint(5, 45)
+            new_objects.append(o)
+        snapshots.append(dict(snap, objects=new_objects))
+    return dict(ep, snapshots=snapshots)
+
+
+def _prepare_episode(ep, *, compact_floats=False, sam3_noise=False, seed=0):
+    view = ep
+    if compact_floats:
+        view = dict(view, lines=[compact_action_line(line) for line in view["lines"]])
+    if sam3_noise:
+        view = _apply_sam3_noise(view, seed=seed)
+    return view
+
+
+def _select_async_slices(actions, count, *, seed=0, split="train", episode_id=""):
+    """Deterministic weighted sampling without replacement from RATIOS."""
+    if count <= 0:
+        return []
+    rng = random.Random(f"slices/{seed}/{split}/{episode_id}")
+    pool = [k for k in _eligible(actions) if RATIOS.get(k, 0) > 0]
+    chosen = []
+    while pool and len(chosen) < count:
+        weights = [RATIOS[k] for k in pool]
+        pick = rng.choices(pool, weights=weights, k=1)[0]
+        chosen.append(pick)
+        pool.remove(pick)
+    return chosen
+
+
+def _corrections(run, episodes, reports, *, include_sources=False):
     source = run/"corrections.jsonl"
     stats = json.loads(Path(str(source)+".stats.json").read_text())
     verified = {(r["episode_id"], r["index"]): r for r in stats["audit"] if r["verified"]}
@@ -199,27 +250,36 @@ def _corrections(run, episodes, reports):
                 or lines != list(correction_pair(raw, i)) or row["augmentation"] != "observed_recovery"):
             raise ValueError(f"correction mismatch in {eid}")
         validate_pack(row, train=False)
-        corrections[eid].append(row)
+        corrections[eid].append((row, raw, i, lines) if include_sources else row)
     if verified:
         raise ValueError("missing verified correction")
     return corrections
 
 
-def export(run, source, index, output, model, fraction=.1, limit=QLoRAConfigV3.max_seq_len):
+def export(run, source, index, output, model, fraction=.1, limit=QLoRAConfigV3.max_seq_len,
+           *, compact_floats=False, async_aug_per_episode=0, sam3_noise=False, seed=0,
+           dataset_name=None):
     if output.exists():
         raise FileExistsError(output)
+    if async_aug_per_episode < 0:
+        raise ValueError("async_aug_per_episode must be non-negative")
+    dataset = dataset_name or (ASYNC_SFT_DATASET if async_aug_per_episode > 0 else SFT_DATASET)
+    if async_aug_per_episode > 0 and dataset != ASYNC_SFT_DATASET:
+        raise ValueError(f"async augmentation requires dataset={ASYNC_SFT_DATASET}")
     episodes, reports = _load(run, source, index)
-    corrections = _corrections(run, episodes, reports)
+    corrections_with_src = _corrections(run, episodes, reports, include_sources=True)
+    corrections = {eid: [item[0] for item in items] for eid, items in corrections_with_src.items()}
     assignments = partition(list(episodes.values()), fraction, corrections=corrections)
     audit = _token_auditor(model)
     output.parent.mkdir(parents=True, exist_ok=True)
-    summary = dict(dataset=SFT_DATASET, source=SOURCE, revision=sorted({e["revision"] for e in episodes.values()}),
+    summary = dict(dataset=dataset, source=SOURCE, revision=sorted({e["revision"] for e in episodes.values()}),
                    input_episodes=len(reports), verified_episodes=len(episodes), input_sha256=_sha256(source),
                    train_index_sha256=_sha256(index), tokenizer_sha256=_sha256(model/"tokenizer.json"),
                    template_sha256=_sha256(model/"chat_template.jinja"), max_seq_len=limit,
                    validation_fraction_target=fraction, stratify_by=["suite", "observed_recovery"],
                    split_keys=["task family", "instruction", "initial state"],
-                   splits={})
+                   compact_floats=compact_floats, async_aug_per_episode=async_aug_per_episode,
+                   sam3_noise=sam3_noise, seed=seed, splits={})
     with TemporaryDirectory(dir=output.parent) as tmp:
         stage = Path(tmp)
         with (stage/"partitions.jsonl").open("w") as ledger:
@@ -231,6 +291,7 @@ def export(run, source, index, output, model, fraction=.1, limit=QLoRAConfigV3.m
         for split in ("train", "validation"):
             path = stage/f"{split}.jsonl"
             stats = Counter()
+            aug_counts = Counter()
             tasks = set()
             with path.open("w") as stream:
                 for eid, ep in episodes.items():
@@ -238,23 +299,45 @@ def export(run, source, index, output, model, fraction=.1, limit=QLoRAConfigV3.m
                         continue
                     tasks.add(ep["task_id"])
                     stats["episodes"] += 1
-                    rows = list(clean_packs(ep, audit, limit))
+                    ep_view = _prepare_episode(ep, compact_floats=compact_floats,
+                                               sam3_noise=sam3_noise, seed=seed)
+                    rows = list(clean_packs(ep_view, audit, limit))
                     if [line for r in rows for m in r["messages"] if m["role"] == "assistant"
-                            for line in m["content"].splitlines()] != ep["lines"]:
+                            for line in m["content"].splitlines()] != ep_view["lines"]:
                         raise ValueError(f"incomplete packed episode {eid}")
-                    stats["actions"] += len(ep["lines"])
-                    for row in corrections[eid]:
+                    stats["actions"] += len(ep_view["lines"])
+                    for orig_row, raw, rpc_i, orig_lines in corrections_with_src.get(eid, ()):
+                        if compact_floats or sam3_noise:
+                            raw_view = _apply_sam3_noise(raw, seed=seed) if sam3_noise else raw
+                            c_lines = tuple(compact_action_line(l) for l in orig_lines) if compact_floats else tuple(orig_lines)
+                            if c_lines[0] == c_lines[1]:
+                                c_lines = tuple(orig_lines)
+                            row = recovery_pack(raw_view, rpc_i, c_lines)
+                        else:
+                            row = orig_row
                         if _measure(row, audit) > limit:
                             raise ValueError(f"correction exceeds context limit in {eid}")
                         rows.append(row)
+                    if async_aug_per_episode > 0:
+                        actions = [parse_action_line(l) for l in ep_view["lines"]]
+                        for kind in _select_async_slices(actions, async_aug_per_episode,
+                                                         seed=seed, split=split, episode_id=eid):
+                            aug_row = augment_episode(ep_view, kind, seed=seed, variant=aug_counts[kind])
+                            aug_row["async_augmented"] = True
+                            if _measure(aug_row, audit) > limit:
+                                raise ValueError(f"augmented {kind} exceeds context limit in {eid}")
+                            aug_counts[kind] += 1
+                            rows.append(aug_row)
                     for row in rows:
-                        row.update(dataset=SFT_DATASET, source_split="train", p2_split=ep["split"],
+                        row.update(dataset=dataset, source_split="train", p2_split=ep["split"],
                                    source_success=ep["source_success"], split=split)
                         validate_pack(row, train=split == "train", official_sft=True)
                         stats["packs"] += 1
                         stats[row["augmentation"]] += 1
                         stats["turns"] += len(row["turns"])
                         stats["supervised_turns"] += sum(row["loss_mask"])
+                        for turn in row["turns"]:
+                            stats[f"tier_{turn['vision_tier']}"] += 1
                         stats["tokens"] += row["total_tokens"]
                         stats["supervised_tokens"] += row["supervised_tokens"]
                         stats["longest_pack"] = max(stats["longest_pack"], row["total_tokens"])
@@ -273,5 +356,18 @@ if __name__ == "__main__":
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--validation-fraction", type=float, default=.1)
+    parser.add_argument("--compact-floats", action="store_true",
+                        help="Round long float literals to 0.1 mm coords and 4-dp unit quaternions")
+    parser.add_argument("--async-aug-per-episode", type=int, default=0,
+                        help="Add N deterministic async counterfactual slices per episode")
+    parser.add_argument("--sam3-noise", action="store_true",
+                        help="Replace placeholder id_conf=1.00 with realistic SAM3 confidence/age")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--dataset-name", default=None)
     args = parser.parse_args()
-    print(json.dumps(export(args.run, args.input, args.train_index, args.output_dir, args.model, args.validation_fraction)))
+    print(json.dumps(export(
+        args.run, args.input, args.train_index, args.output_dir, args.model,
+        args.validation_fraction, compact_floats=args.compact_floats,
+        async_aug_per_episode=args.async_aug_per_episode,
+        sam3_noise=args.sam3_noise, seed=args.seed, dataset_name=args.dataset_name,
+    )))

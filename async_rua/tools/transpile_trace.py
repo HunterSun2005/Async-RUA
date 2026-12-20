@@ -7,6 +7,7 @@ at that point, never the scene after a grasp or release.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import math
 from dataclasses import dataclass, field, replace
@@ -15,7 +16,7 @@ from pathlib import Path
 from async_rua.contracts.mocks import MockRobotHAL
 from async_rua.contracts.types import CommandResult
 from async_rua.flush_guard.epoch_guard_v3 import EpochFlushGuardV3
-from async_rua.scheduler.action_line_parser import parse_action_lines
+from async_rua.scheduler.action_line_parser import parse_action_line, parse_action_lines
 from async_rua.scheduler.streaming_engine import LateBinder, StreamingEngineV3
 from async_rua.tools import dataset_output, estimate_tokens, read_jsonl, scene_objects, write_row
 
@@ -162,6 +163,109 @@ def _waypoint(args):
         quat = Rotation.from_euler("ZYX", angles, degrees=True).as_quat()
         orientation = "q=(" + ",".join(f"{x:.9f}" for x in quat) + ")"
     return f"move(xyz({point}),{orientation})"
+
+
+def _ast_number(node: ast.expr) -> float | int:
+    sign = 1
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        sign = -1 if isinstance(node.op, ast.USub) else 1
+        node = node.operand
+    if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+        return sign * node.value
+    raise ValueError("expected numeric literal")
+
+
+def _fmt_compact_number(value: float | int, decimals: int = 1) -> str:
+    if type(value) is int:
+        return str(value)
+    rounded = round(float(value), decimals)
+    if abs(rounded) < 0.5 * 10 ** (-decimals):
+        rounded = 0.0
+    if float(rounded).is_integer():
+        return str(int(rounded))
+    text = f"{rounded:.{decimals}f}".rstrip("0").rstrip(".")
+    return "0" if text in ("", "-0") else text
+
+
+def compact_action_line(line: str, *, xyz_decimals: int = 1, quat_decimals: int = 4) -> str:
+    """Round long float literals in SFT Action-Lines (0.1 mm coords, 4-dp unit quats)."""
+    clean = line.strip(" \t\r")
+    parsed = parse_action_line(clean)
+    call = ast.parse(clean, mode="eval").body
+    if not isinstance(call, ast.Call) or not any(
+        isinstance(n, ast.Constant) and type(n.value) is float for n in ast.walk(call)
+    ):
+        return clean
+    if parsed.name == "py":
+        return clean
+
+    spans: dict[tuple[int, int], str] = {}
+
+    def put(node: ast.expr, text: str) -> None:
+        assert node.col_offset is not None and node.end_col_offset is not None
+        spans[(node.col_offset, node.end_col_offset)] = text
+
+    q_node: ast.expr | None = None
+    if parsed.name == "move":
+        for kw in call.keywords:
+            if kw.arg == "q":
+                q_node = kw.value
+                break
+        if q_node is None and len(call.args) >= 4:
+            q_node = call.args[3]
+        if isinstance(q_node, ast.Tuple) and len(q_node.elts) == 4:
+            vals = [float(_ast_number(e)) for e in q_node.elts]
+            norm = math.hypot(*vals)
+            unit = [v / norm for v in vals]
+            for elt, v in zip(q_node.elts, unit):
+                put(elt, _fmt_compact_number(v, quat_decimals))
+
+    for node in ast.walk(call):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "xyz":
+            for arg in node.args:
+                val = _ast_number(arg)
+                if type(val) is float:
+                    put(arg, _fmt_compact_number(val, xyz_decimals))
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            rhs = node.right
+            if isinstance(rhs, ast.BinOp) and isinstance(rhs.op, ast.MatMult):
+                rhs = rhs.left
+            if isinstance(rhs, ast.Tuple):
+                for elt in rhs.elts:
+                    val = _ast_number(elt)
+                    if type(val) is float:
+                        put(elt, _fmt_compact_number(val, xyz_decimals))
+
+    for arg_node in [*call.args, *(kw.value for kw in call.keywords)]:
+        if arg_node is q_node:
+            continue
+        if isinstance(arg_node, ast.Tuple):
+            for elt in arg_node.elts:
+                try:
+                    val = _ast_number(elt)
+                except ValueError:
+                    continue
+                if type(val) is float:
+                    put(elt, _fmt_compact_number(val, xyz_decimals))
+        else:
+            try:
+                val = _ast_number(arg_node)
+            except ValueError:
+                continue
+            if type(val) is float:
+                put(arg_node, _fmt_compact_number(val, min(2, xyz_decimals + 1)))
+
+    if not spans:
+        return clean
+    out = clean
+    last_start = len(out) + 1
+    for (start, end), text in sorted(spans.items(), key=lambda item: item[0][0], reverse=True):
+        if end > last_start:
+            raise ValueError(f"overlapping float spans in {clean!r}")
+        out = out[:start] + text + out[end:]
+        last_start = start
+    parse_action_line(out)
+    return out
 
 
 def _mine(episode, *, preserve_waypoints=False):
