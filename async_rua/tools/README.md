@@ -308,7 +308,14 @@ actions and their end tokens contribute to the loss.
 $PY -m async_rua.tools.train_qlora_v3 --model "$BASE" --dataset "$OUT/sft.jsonl" --dry-run
 "$TRAIN_PY" -m async_rua.tools.train_qlora_v3 --model "$BASE" --dataset "$OUT/sft.jsonl" \
   --output "$OUT/adapter"
-$PY -m async_rua.tools.merge_lora_fp8 --base "$BASE" --adapter "$OUT/adapter" \
+
+# Multi-GPU 24 GB (8x24G full-BF16 FSDP LoRA, or 4x24G FSDP-QLoRA with --precision nf4 --grad-accum-steps 4):
+torchrun --nproc_per_node=8 -m async_rua.tools.train_qlora_v3 \
+  --official-sft --precision bf16 --optim adamw \
+  --model "$BASE" --dataset "$SFT/train.jsonl" --val-dataset "$SFT/validation.jsonl" \
+  --output "$OUT/adapter" --grad-accum-steps 2 --epochs 3 --eval-every-epochs 0.5 --lr 8e-5
+
+$PY -m async_rua.tools.merge_lora_fp8 --base "$BASE" --adapter "$OUT/adapter/best" \
   --output "$OUT/fp8" --quant fp8_per_tensor
 ```
 

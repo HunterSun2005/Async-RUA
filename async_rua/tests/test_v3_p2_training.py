@@ -25,7 +25,17 @@ from async_rua.tools.eval_gates_v3 import (
 )
 from async_rua.tools.merge_lora_fp8 import main as merge_main
 from async_rua.tools.train_qlora_v3 import (
-    build_assistant_loss_mask, discover_lora_targets, main as train_main, validate_pack,
+    QLoRAConfigV3,
+    _discover_fsdp_wrap_classes,
+    _make_peft_fsdp_policy,
+    build_assistant_loss_mask,
+    compute_eval_steps,
+    discover_lora_targets,
+    dry_run as train_dry_run,
+    main as train_main,
+    plan_epoch_steps,
+    plan_eval_shards,
+    validate_pack,
 )
 from async_rua.tools.transpile_trace import main as transpile_main, resolve_anchor, transpile_episode
 
@@ -504,3 +514,109 @@ def test_teacher_compaction_keeps_pinned_and_recent_images():
     assert conv.compact_history() == 0
     assert conv.live_counts()[0] == 2
     assert conv.wire()[1]["content"][0]["text"] == "task"
+
+
+def test_multigpu_step_bucketing_eval_shards_and_fsdp_policy(collected, tmp_path):
+    import torch
+    import torch.nn as nn
+
+    # 1. Rank-synchronized length-bucketed batch planning (zero FSDP step mismatch)
+    records = [(i * 100, 500 + (i * 173) % 4800) for i in range(215)]
+    length_by_off = dict(records)
+    bucketed = plan_epoch_steps(records, world_size=8, grad_accum_steps=2, epoch=0, seed=0, bucket_size=32)
+    unbucketed = plan_epoch_steps(records, world_size=8, grad_accum_steps=2, epoch=0, seed=0, bucket_size=0)
+    assert bucketed == plan_epoch_steps(records, world_size=8, grad_accum_steps=2, epoch=0, seed=0, bucket_size=32)
+    assert bucketed != plan_epoch_steps(records, world_size=8, grad_accum_steps=2, epoch=1, seed=0, bucket_size=32)
+    assert len(bucketed) == len(unbucketed) == 13
+    for step_ranks in bucketed:
+        assert len(step_ranks) == 8
+        assert len({len(rank_offs) for rank_offs in step_ranks}) == 1
+
+    def mean_slot_spread(steps):
+        spreads = []
+        for step_ranks in steps:
+            for micro in range(len(step_ranks[0])):
+                lens = [length_by_off[step_ranks[r][micro]] for r in range(len(step_ranks))]
+                spreads.append(max(lens) - min(lens))
+        return sum(spreads) / len(spreads)
+
+    assert mean_slot_spread(bucketed) < mean_slot_spread(unbucketed) * 0.25
+
+    # Single GPU drops zero records; tiny smoke dataset pads cleanly for world_size > len(records).
+    single = plan_epoch_steps(records[:17], world_size=1, grad_accum_steps=4, epoch=0, seed=0)
+    assert sum(len(s[0]) for s in single) == 17
+    tiny = plan_epoch_steps(records[:3], world_size=8, grad_accum_steps=2, epoch=0, seed=0)
+    assert len(tiny) == 1 and all(len(rank_offs) == 1 for rank_offs in tiny[0])
+
+    # 2. Equal-length validation shards with exact active count
+    shards = plan_eval_shards([10 * i for i in range(37)], world_size=8)
+    assert len(shards) == 8 and all(len(s) == 5 for s in shards)
+    active = [off for shard in shards for off, flag in shard if flag]
+    assert sorted(active) == [10 * i for i in range(37)]
+
+    # 3. Half-epoch eval trigger schedule
+    assert compute_eval_steps(135, 3, 0.5) == [68, 135, 202, 270, 338, 405]
+    assert compute_eval_steps(135, 3, 0.0) == [135, 270, 405]
+
+    # 4. Dynamic FSDP block discovery and homogeneous trainable-leaf wrapping policy
+    class ToyDecoderLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.base = nn.Linear(8, 8, bias=False)
+            self.base.weight.requires_grad_(False)
+            self.lora_A = nn.Linear(8, 2, bias=False)
+            self.lora_B = nn.Linear(2, 8, bias=False)
+
+    class ToyVLM(nn.Module):
+        _no_split_modules = ["ToyDecoderLayer"]
+
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList([ToyDecoderLayer()])
+            self.merger = nn.Linear(8, 8, bias=False)
+
+    toy = ToyVLM()
+    wrap_classes = _discover_fsdp_wrap_classes(toy)
+    assert wrap_classes == {ToyDecoderLayer}
+    policy = _make_peft_fsdp_policy(wrap_classes)
+    assert policy(module=toy.layers[0], recurse=False, nonwrapped_numel=0) is True
+    assert policy(module=toy.layers[0].lora_A, recurse=False, nonwrapped_numel=0) is True
+    assert policy(module=toy.layers[0].base, recurse=False, nonwrapped_numel=0) is False
+    assert policy(module=toy.merger, recurse=False, nonwrapped_numel=0) is True
+
+    # 5. Multi-GPU dry-run estimates & validation split leakage guard
+    data = _dataset(collected, tmp_path)
+    rows = list(read_jsonl(data))
+    train_path, val_path = tmp_path / "split_train.jsonl", tmp_path / "split_val.jsonl"
+    with train_path.open("w") as tf:
+        for r in rows[:5]:
+            write_row(tf, r)
+    with val_path.open("w") as vf:
+        for r in rows[5:]:
+            write_row(vf, dict(r, split="validation", init_state_sha256="f" * 64, seed=99))
+
+    bf16_8gpu = train_dry_run(
+        train_path,
+        QLoRAConfigV3(precision="bf16", optim="adamw", grad_accum_steps=2, epochs=3, eval_every_epochs=0.5),
+        val_dataset=val_path,
+        world_size=8,
+    )
+    assert bf16_8gpu["world_size"] == 8 and bf16_8gpu["effective_batch_size"] == 16
+    assert bf16_8gpu["val_packs"] == 5 and bf16_8gpu["estimated_peak_gib"] < 17.0
+
+    nf4_4gpu = train_dry_run(
+        train_path,
+        QLoRAConfigV3(precision="nf4", optim="paged_adamw_8bit", grad_accum_steps=4, epochs=3),
+        val_dataset=val_path,
+        world_size=4,
+    )
+    assert nf4_4gpu["world_size"] == 4 and nf4_4gpu["estimated_peak_gib"] < 15.0
+
+    # Passing train split as validation OR leaking init_state_sha256 must fail closed.
+    with pytest.raises(ValueError, match="training split"):
+        train_dry_run(train_path, QLoRAConfigV3(), val_dataset=train_path)
+    leak_val = tmp_path / "leak_val.jsonl"
+    with leak_val.open("w") as vf:
+        write_row(vf, dict(rows[0], split="validation"))
+    with pytest.raises(ValueError, match="leakage"):
+        train_dry_run(train_path, QLoRAConfigV3(), val_dataset=leak_val)
