@@ -117,6 +117,8 @@ REACH_M: float = 0.95
 PANDA_SHOULDER_XYZ: tuple[float, float, float] = (0.0, 0.0, 0.333)
 #: Slack (m) on workspace-bound preflight so float round-off never rejects a boundary target.
 WORKSPACE_PREFLIGHT_TOL_M: float = 0.005
+#: Keep offline teacher move goals inside the hard boundary to allow tracking error.
+TEACHER_MOVE_MARGIN_M: float = 0.005
 #: Tracking-lag blocked detection (arm.BEHIND / FAR_BEHIND / VERY_FAR / KEEP_UP / CLOSING / BLOCKED_STEPS).
 BEHIND_M: float = 0.02
 FAR_BEHIND_M: float = 0.06
@@ -688,6 +690,7 @@ class LiberoRuaHarnessAdapter:
         task_spec: Optional[TaskSpec] = None,
         task_horizon: Optional[int] = None,
         workspace_bounds: Optional[Any] = None,
+        use_libero_move_bounds: bool = False,
         reach_m: float = REACH_M,
         reachability_preflight: bool = True,
         reachability_fn: Optional[Callable[[np.ndarray], bool]] = None,
@@ -733,6 +736,18 @@ class LiberoRuaHarnessAdapter:
         self._workspace_bounds: tuple[tuple[float, float], tuple[float, float], tuple[float, float]] = (
             self._normalize_bounds(workspace_bounds if workspace_bounds is not None else LIBERO_WORKSPACE_BOUNDS)
         )
+        self._move_bounds = None
+        if use_libero_move_bounds:
+            if clock_mode != "eval_pause_idle" or not reachability_preflight:
+                raise ValueError("LIBERO move bounds require paused evaluation with reachability checks")
+            for axis, (lo, hi) in zip("xyz", self._workspace_bounds):
+                lower, upper = LIBERO_WORKSPACE_BOUNDS[axis]
+                if lo < lower or hi > upper:
+                    raise ValueError("Move bounds must stay inside the LIBERO workspace")
+            self._move_bounds = self._normalize_bounds(
+                [(lo + TEACHER_MOVE_MARGIN_M, hi - TEACHER_MOVE_MARGIN_M)
+                 for lo, hi in self._workspace_bounds]
+            )
         self._reach_m: float = float(reach_m)
         self._reachability_preflight: bool = bool(reachability_preflight)
         self._reachability_fn: Optional[Callable[[np.ndarray], bool]] = reachability_fn
@@ -806,6 +821,7 @@ class LiberoRuaHarnessAdapter:
         self._joint_pos: list[float] = []
         self._joint_vel: list[float] = []
         self._wrench_6d: list[float] = [0.0] * 6
+        self._force_sample_sim_ns: Optional[int] = None
         self._raw_ft_wrench_6d: np.ndarray = np.zeros(6, dtype=np.float64)
         self._ft_bias_6d: np.ndarray = np.zeros(6, dtype=np.float64)
         self._is_holding: bool = False
@@ -846,6 +862,7 @@ class LiberoRuaHarnessAdapter:
         render_every_n_steps: int = 1,
         control_hz: float = LIBERO_CONTROL_HZ,
         clock_mode: ClockMode = "eval_pause_idle",
+        use_libero_move_bounds: bool = False,
     ) -> "LiberoRuaHarnessAdapter":
         """Lazily import ``rua_harness.benches.libero`` and attach to a real LIBERO task.
 
@@ -1002,6 +1019,7 @@ class LiberoRuaHarnessAdapter:
             render_every_n_steps=render_every_n_steps,
             owns_sim=True,
             clock_mode=clock_mode,
+            use_libero_move_bounds=use_libero_move_bounds,
             task_spec=init_spec,
             task_horizon=task_horizon,
         )
@@ -1147,6 +1165,11 @@ class LiberoRuaHarnessAdapter:
     @property
     def workspace_bounds(self) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float]]:
         return self._workspace_bounds
+
+    @property
+    def move_bounds(self) -> Optional[tuple[tuple[float, float], tuple[float, float], tuple[float, float]]]:
+        """Optional teacher target bounds. The actual wrist is still checked against workspace_bounds."""
+        return self._move_bounds
 
     @property
     def shoulder_xyz(self) -> list[float]:
@@ -1628,6 +1651,7 @@ class LiberoRuaHarnessAdapter:
                 self._motion_mode = "idle"
                 self._min_epoch_id = 1
                 self._sim_step_count = 0
+                self._force_sample_sim_ns = None
                 self._sim_time_s = 0.0
                 self._sim_over = False
                 self._goal_success = False
@@ -1660,6 +1684,7 @@ class LiberoRuaHarnessAdapter:
             self._motion_mode = "idle"
             self._min_epoch_id = 1
             self._sim_step_count = 0
+            self._force_sample_sim_ns = None
             self._sim_time_s = 0.0
             self._sim_over = False
             self._goal_success = False
@@ -2086,7 +2111,7 @@ class LiberoRuaHarnessAdapter:
         self._drain_robot_history_on_sim_thread(force=False)
 
         # Read post-step proprioception, contact/strain wrench, and goal status BEFORE finalizing commands.
-        self._sync_proprio_from_sim_thread(reset_prev=False)
+        self._sync_proprio_from_sim_thread(reset_prev=False, stepped=True)
 
         with self._lock:
             self._sim_step_count += 1
@@ -2483,7 +2508,9 @@ class LiberoRuaHarnessAdapter:
     # ------------------------------------------------------------------
     # Proprioception, Wrench / Strain, Goal & RGB-D Reading (Sim Thread ONLY!)
     # ------------------------------------------------------------------
-    def _sync_proprio_from_sim_thread(self, *, reset_prev: bool, tare: bool = False) -> None:
+    def _sync_proprio_from_sim_thread(
+        self, *, reset_prev: bool, tare: bool = False, stepped: bool = False
+    ) -> None:
         """Read ``sim.proprio()`` / ``tcp()`` / ``finger_width()`` + wrench + goal on sim thread."""
         sim = self._sim
         robot = self._robot
@@ -2592,6 +2619,10 @@ class LiberoRuaHarnessAdapter:
             ]
             self._eef_speed_mps = float(np.linalg.norm(lin_vel))
             self._wrench_6d = [float(v) for v in wrench_6d]
+            if self._clock_mode == "eval_pause_idle":
+                # Publish the timestamp atomically with the wrench. The step counter
+                # advances after this read, and idle refreshes do not step physics.
+                self._force_sample_sim_ns = (self._sim_step_count + int(stepped)) * self._step_ns
             self._goal_success = goal_ok
             self._sim_over = sim_over
 
@@ -2940,6 +2971,7 @@ class LiberoRuaHarnessAdapter:
             eef_speed_mps=float(self._eef_speed_mps),
             gripper_width=float(self._gripper_width),
             wrench_6d=list(self._wrench_6d),
+            force_sample_sim_ns=self._force_sample_sim_ns,
             joint_pos=list(self._joint_pos),
             joint_vel=list(self._joint_vel),
             in_flight_cmd=self._compute_in_flight_locked(),
@@ -3034,7 +3066,7 @@ class LiberoRuaHarnessAdapter:
 
     def _dispatch_motion(self, cmd: ActionCommand) -> CommandResult:
         ts = now_ns()
-        ok, err_msg = validate_primitive_args(cmd.name, cmd.args)
+        ok, err_msg = validate_primitive_args(cmd.name, cmd.args, move_bounds=self._move_bounds)
         if not ok:
             with self._lock:
                 res = CommandResult(

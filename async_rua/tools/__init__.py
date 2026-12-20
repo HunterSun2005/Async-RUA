@@ -52,7 +52,7 @@ def dataset_output(path):
             temp.unlink(missing_ok=True)
 
 
-def check_metadata(row, *, train=False):
+def check_metadata(row, *, train=False, official_sft=False):
     for key in ("episode_id", "suite", "task_id", "seed", "init_state_sha256", "source", "split"):
         if row.get(key) in (None, ""):
             raise ValueError(f"missing {key}")
@@ -60,9 +60,17 @@ def check_metadata(row, *, train=False):
         raise ValueError("invalid init_state_sha256")
     if row["split"] not in ("train", "eval", "validation", "test"):
         raise ValueError("invalid split")
-    if ((train and row["split"] != "train") or
-            (row["split"] == "train" and row["suite"] not in TRAIN_SUITES)):
+    if train and row["split"] != "train":
         raise ValueError("held-out data cannot enter training")
+    if official_sft:
+        from async_rua.tools.import_official import check_sft_metadata
+
+        check_sft_metadata(row)
+    elif row["split"] == "train":
+        from async_rua.tools.import_official import SOURCE
+
+        if row["suite"] not in TRAIN_SUITES or row["source"] == SOURCE or row.get("p2_split") == "eval":
+            raise ValueError("held-out data cannot enter training")
 
 
 def task_identity(row):

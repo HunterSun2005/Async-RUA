@@ -147,7 +147,24 @@ def _motions(trace):
         measured = None
 
 
-def _mine(episode):
+def _waypoint(args):
+    """Keep a single controller target, including sub-mm relative moves and the tool rotation."""
+    # Contacts can diverge after rounding a relative target to six decimal
+    # places in mm. Use the round-trip representation for fractional values.
+    mm = (float(x) * 1000 for x in args["xyz"])
+    point = ",".join(str(int(v)) if v.is_integer() else repr(v) for v in mm)
+    if args["pitch"] == 90 and args["roll"] == 0:
+        orientation = f'yaw={round(args["yaw"]*10)}'
+    else:
+        from scipy.spatial.transform import Rotation
+
+        angles = [args["yaw"], args["pitch"], args["roll"]]
+        quat = Rotation.from_euler("ZYX", angles, degrees=True).as_quat()
+        orientation = "q=(" + ",".join(f"{x:.9f}" for x in quat) + ")"
+    return f"move(xyz({point}),{orientation})"
+
+
+def _mine(episode, *, preserve_waypoints=False):
     trace = episode.trace
     snapshots = trace["snapshots"]
     motions = list(_motions(trace))
@@ -168,6 +185,12 @@ def _mine(episode):
     while i < len(motions):
         name, args, snap, measured, outcome = motions[i]
         objects = scene_objects(snapshots[snap])
+        if preserve_waypoints and name == "goto":
+            emit(_waypoint(args), snap)
+            if outcome is not None:
+                holding = outcome
+            i += 1
+            continue
         point = args.get("xyz")
         yaw = f',yaw={round(args["yaw"]*10)}' if "yaw" in args else ""
         if name == "goto" and i+2 < len(motions) and motions[i+1][0] == "goto":
@@ -234,10 +257,10 @@ def _mine(episode):
         i += 1
 
 
-def transpile_episode(trace, *, verify_replay=False) -> TranspiledEpisode:
+def transpile_episode(trace, *, verify_replay=False, preserve_waypoints=False) -> TranspiledEpisode:
     episode = TranspiledEpisode(trace)
     try:
-        _mine(episode)
+        _mine(episode, preserve_waypoints=preserve_waypoints)
         for turn in episode.turns:
             parse_action_lines(turn)
             episode.token_estimates.append(estimate_tokens(turn))

@@ -22,9 +22,17 @@ from async_rua.perception_daemon.spatial_graph import annotate_relations
 from async_rua.scheduler.action_line_parser import parse_action_line, parse_action_lines
 from async_rua.scheduler.streaming_engine import BindingError, LateBinder
 from async_rua.tools import check_metadata, dataset_output, read_jsonl, scene_objects, task_identity, write_row
+from async_rua.tools.import_official import SOURCE as OFFICIAL_SOURCE
 
 RATIOS = dict(lookahead_resample=.35, post_t2_spec=.15, heartbeat_keep=.12,
               flush_recovery=.20, longtail_robustness=.18)
+
+
+def _verified(ep):
+    if ep.get("source") == OFFICIAL_SOURCE and (
+            ep.get("split") != "eval" or ep.get("physics_verified") is not True):
+        return False
+    return all(ep.get(k) is True for k in ("success", "transpile_valid", "replay_verified"))
 
 
 def _images(snapshot, tier, initial=False):
@@ -123,6 +131,13 @@ class _Pack:
     def result(self, kind, variant):
         row = {k: self.ep[k] for k in ("episode_id", "suite", "task_id", "seed", "source",
                                       "split", "init_state_sha256")}
+        if row["source"] == OFFICIAL_SOURCE:
+            row.update(revision=self.ep["revision"], source_sha256=self.ep["source_sha256"],
+                       parent_physics_verified=self.ep.get("physics_verified") is True,
+                       parent_encoding=self.ep.get("encoding"),
+                       parent_edits=sorted({a["kind"] for a in self.ep.get("repair_edits", [])}),
+                       parent_source_recoveries=self.ep.get("source_recoveries", []),
+                       parent_adjustments=sorted({a["kind"] for a in self.ep.get("adjustments", [])}))
         messages = self.ctx.build_messages()
         return dict(**row, augmentation=kind, variant=variant, messages=messages,
                     sections=self.sections, turns=self.turns, s1_sha256=self.ctx.get_static_prefix_hash(),
@@ -146,7 +161,7 @@ def augment_episode(ep, kind, *, seed=0, variant=0):
     if hasattr(ep, "to_dict"):
         ep = ep.to_dict()
     check_metadata(ep)
-    if not all(ep.get(key) is True for key in ("success", "transpile_valid", "replay_verified")):
+    if not _verified(ep):
         raise ValueError("only successful replay-verified episodes are eligible")
     rng = random.Random(f"{seed}/{ep['episode_id']}/{kind}/{variant}")
     lines, snaps = list(ep["lines"]), ep["snapshots"]
@@ -271,7 +286,7 @@ def augment_dataset(source, output, *, seed=0, ratios=None, all_slices=False, su
             for key in (ep["init_state_sha256"], task_identity(ep)):
                 if splits.setdefault(key, ep["split"]) != ep["split"]:
                     raise ValueError("cross-split leakage")
-            if not all(ep.get(k) is True for k in ("success", "transpile_valid", "replay_verified")):
+            if not _verified(ep):
                 skipped += 1
                 continue
             eligible = _eligible([parse_action_line(s) for s in ep["lines"]])

@@ -17,6 +17,8 @@ from async_rua.contracts import ActionCommand, CommandTier, TIER2_BARRIER_MAX_SP
 SAFE_X_RANGE: tuple[float, float] = (0.15, 0.78)
 SAFE_Y_RANGE: tuple[float, float] = (-0.42, 0.42)
 SAFE_Z_RANGE: tuple[float, float] = (0.005, 0.48)
+XYZBounds = tuple[tuple[float, float], tuple[float, float], tuple[float, float]]
+DEFAULT_XYZ_BOUNDS: XYZBounds = (SAFE_X_RANGE, SAFE_Y_RANGE, SAFE_Z_RANGE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -479,22 +481,22 @@ def _is_finite_number(val: Any) -> bool:
     return math.isfinite(f)
 
 
-def _validate_xyz(xyz: Any, arg_name: str = "target_xyz") -> tuple[bool, str]:
+def _validate_xyz(xyz: Any, arg_name: str, bounds: XYZBounds) -> tuple[bool, str]:
     if not isinstance(xyz, (list, tuple)) or len(xyz) != 3:
         return False, f"{arg_name} must be a 3-element [x, y, z] list"
     if not all(_is_finite_number(v) for v in xyz):
         return False, f"{arg_name} elements must be finite numbers"
-    x, y, z = float(xyz[0]), float(xyz[1]), float(xyz[2])
-    if not (SAFE_X_RANGE[0] <= x <= SAFE_X_RANGE[1]):
-        return False, f"{arg_name}[0]={x:.3f} outside safe x range {SAFE_X_RANGE}"
-    if not (SAFE_Y_RANGE[0] <= y <= SAFE_Y_RANGE[1]):
-        return False, f"{arg_name}[1]={y:.3f} outside safe y range {SAFE_Y_RANGE}"
-    if not (SAFE_Z_RANGE[0] <= z <= SAFE_Z_RANGE[1]):
-        return False, f"{arg_name}[2]={z:.3f} outside safe z range {SAFE_Z_RANGE}"
+    for i, axis in enumerate("xyz"):
+        value = float(xyz[i])
+        lo, hi = bounds[i]
+        if not lo <= value <= hi:
+            return False, f"{arg_name}[{i}]={value:.3f} outside safe {axis} range {bounds[i]}"
     return True, "ok"
 
 
-def validate_primitive_args(name: str, args: Optional[dict[str, Any]]) -> tuple[bool, str]:
+def validate_primitive_args(
+    name: str, args: Optional[dict[str, Any]], *, move_bounds: Optional[XYZBounds] = None
+) -> tuple[bool, str]:
     """Validate primitive name and argument dict against ``PRIMITIVE_REGISTRY``.
 
     Returns ``(True, "ok")`` if valid, or ``(False, reason)`` otherwise.
@@ -515,7 +517,8 @@ def validate_primitive_args(name: str, args: Optional[dict[str, Any]]) -> tuple[
             continue
         val = args[arg_spec.name]
         if arg_spec.type_name == "list[float]":
-            ok, msg = _validate_xyz(val, arg_spec.name)
+            bounds = move_bounds if name == "move_to" and move_bounds is not None else DEFAULT_XYZ_BOUNDS
+            ok, msg = _validate_xyz(val, arg_spec.name, bounds)
             if not ok:
                 return False, msg
         elif arg_spec.type_name == "float":

@@ -129,6 +129,7 @@ class EpochFlushGuard:
         l3_consecutive_breaches: int = 1,
         l3_sustain_ms: float = 0.0,
         l2_sustain_ms: float = 0.0,
+        use_sim_force_time: bool = False,
         workspace_bounds: WorkspaceBoundsInput = DEFAULT_WORKSPACE_BOUNDS,
         retract_distance_m: float = 0.05,
         l2_debounce_ms: float = 150.0,
@@ -167,6 +168,7 @@ class EpochFlushGuard:
         self._l3_consecutive_breaches: int = int(l3_consecutive_breaches)
         self._l3_sustain_ns: int = int(round(float(l3_sustain_ms) * 1_000_000.0))
         self._l2_sustain_ns: int = int(round(float(l2_sustain_ms) * 1_000_000.0))
+        self._use_sim_force_time = use_sim_force_time
         self._l3_breach_streak: int = 0
         self._l3_last_breach_state_ns: Optional[int] = None
         self._l3_breach_start_ns: Optional[int] = None
@@ -838,6 +840,9 @@ class EpochFlushGuard:
 
         # Phase 4: record on `"flush"` stream and notify subscribers safely.
         payload = evt.to_dict()
+        if self._use_sim_force_time and state.force_sample_sim_ns is not None:
+            payload["force_sample_sim_ns"] = state.force_sample_sim_ns
+            payload["motion_mode"] = state.motion_mode
         if hal_error is not None:
             payload["hal_error"] = hal_error
         if hal_flush_skipped:
@@ -940,15 +945,19 @@ class EpochFlushGuard:
                 state,
                 aborted_cmd_ids=aborted_ids,
             )
+        # In paused evaluation the watchdog may poll the same 20 Hz force
+        # sample for seconds. Only elapsed physics time establishes contact
+        # duration. Event timestamps and the retract debounce remain monotonic.
+        sim_ns = state.force_sample_sim_ns if self._use_sim_force_time else None
         if force_n > l3_limit:
             with self._lock:
-                state_ns = int(state.monotonic_ns)
-                now_ts = int(self._clock_ns())
+                state_ns = int(state.monotonic_ns) if sim_ns is None else sim_ns
+                now_ts = int(self._clock_ns()) if sim_ns is None else sim_ns
                 if self._l3_breach_streak == 0:
                     self._l3_breach_start_ns = now_ts
                 if (
                     self._l3_breach_streak == 0
-                    or state_ns == 0
+                    or (sim_ns is None and state_ns == 0)
                     or state_ns != self._l3_last_breach_state_ns
                 ):
                     self._l3_breach_streak += 1
@@ -991,7 +1000,7 @@ class EpochFlushGuard:
             # shorter than `l2_sustain_ms` unless force already crossed `l3_limit`.
             if self._l2_sustain_ns > 0 and force_n <= l3_limit and state.motion_mode != "compliant_retract":
                 with self._lock:
-                    now_ts_l2 = int(self._clock_ns())
+                    now_ts_l2 = int(self._clock_ns()) if sim_ns is None else sim_ns
                     if self._l2_breach_start_ns is None:
                         self._l2_breach_start_ns = now_ts_l2
                     if (now_ts_l2 - self._l2_breach_start_ns) < self._l2_sustain_ns:

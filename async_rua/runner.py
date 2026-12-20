@@ -108,6 +108,8 @@ class RunnerConfig:
     mode_a_seed_timeout_s: float | None = None
     mode_a_compact_on_overflow: bool = False
     mode_a_history_token_limit: int | None = None
+    libero_sim_force_time: bool = False
+    libero_move_bounds: bool = False
 
 
 class AsyncRUARunner:
@@ -130,6 +132,7 @@ class AsyncRUARunner:
                 self.config.libero_task_id,
                 seed=self.config.seed,
                 clock_mode=self.config.libero_clock_mode,
+                use_libero_move_bounds=self.config.libero_move_bounds,
             )
         else:
             self.hal = MuJoCoWallClockHAL()
@@ -202,6 +205,7 @@ class AsyncRUARunner:
                 retract_distance_m=0.025,
                 l2_sustain_ms=100.0,
                 l3_sustain_ms=150.0,
+                use_sim_force_time=self.config.libero_sim_force_time,
             )
         else:
             guard = EpochFlushGuard(hal=self.hal, recorder=recorder)

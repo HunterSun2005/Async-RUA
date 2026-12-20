@@ -203,6 +203,8 @@ class RobotState:
     in_flight_cmd: Optional[InFlightStatus] = None
     is_holding_object: bool = False
     motion_mode: MotionMode = "idle"
+    # Paused LIBERO only. Distinct from the monotonic time of the state query.
+    force_sample_sim_ns: Optional[int] = None
 
     def force_norm_n(self) -> float:
         fx, fy, fz = self.wrench_6d[0], self.wrench_6d[1], self.wrench_6d[2]

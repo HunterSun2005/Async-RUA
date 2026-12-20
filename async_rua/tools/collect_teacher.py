@@ -236,7 +236,10 @@ def _libero(suite, task_id, seed, directory, seen, server):
 
         cfg.mode_a_dispatch_cls = TraceDispatch
         result = runner.run_task(task)
-        trace.update(success=bool(result.success), steps=int(sim.steps), clock_mode=cfg.libero_clock_mode)
+        trace.update(success=bool(result.success), steps=int(sim.steps), clock_mode=cfg.libero_clock_mode,
+                     force_sustain_clock="simulation" if cfg.libero_sim_force_time else "monotonic")
+        if cfg.libero_move_bounds:
+            trace["libero_move_bounds"] = runner.hal.move_bounds
         return trace
 
 
@@ -273,6 +276,10 @@ def main(argv=None):
     p.add_argument("--suite")
     p.add_argument("--task-id")
     p.add_argument("--allow-eval-suite", action="store_true")
+    p.add_argument("--libero-sim-force-time", action="store_true",
+                   help="Use elapsed LIBERO physics time for force sustain checks while paused")
+    p.add_argument("--libero-move-bounds", action="store_true",
+                   help="Validate move_to targets against the paused LIBERO workspace")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--episodes", type=int, default=1)
     for key in ("vllm-url", "vllm-model", "sam3-url"):

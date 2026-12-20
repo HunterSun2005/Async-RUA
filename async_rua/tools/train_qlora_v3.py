@@ -74,7 +74,7 @@ def discover_lora_targets(module_names, *, unfreeze_projector=False):
     return sorted(targets)
 
 
-def build_assistant_loss_mask(input_ids, messages, encode):
+def build_assistant_loss_mask(input_ids, messages, encode, loss_mask=None):
     """Return causal LM labels. Match every ChatML boundary *after* visual pad expansion.
 
     Supervise the action and its EOS only. Headers, fixed empty thinking blocks,
@@ -86,13 +86,18 @@ def build_assistant_loss_mask(input_ids, messages, encode):
         raise ValueError("unexpected ChatML boundary count")
     labels = [-100] * len(input_ids)
     previous = -1
-    for message, end in zip(messages, ends):
+    if loss_mask is None:
+        loss_mask = [int(m["role"] == "assistant") for m in messages]
+    for message, end, learn in zip(messages, ends, loss_mask, strict=True):
+        if type(learn) is not int or learn not in (0, 1) or (learn and message["role"] != "assistant"):
+            raise ValueError("bad assistant mask")
         if message["role"] == "assistant":
             answer = encode(message["content"].strip()) + [eos]
             start = end + 1 - len(answer)
             if start <= previous or list(input_ids[start:end+1]) != answer:
                 raise ValueError("assistant tokens do not align with rendered template")
-            labels[start:end+1] = answer
+            if learn:
+                labels[start:end+1] = answer
         previous = end
     if all(token == -100 for token in labels):
         raise ValueError("no assistant tokens")
@@ -113,10 +118,10 @@ def _images(messages):
                     yield image.convert("RGB")
 
 
-def validate_pack(row):
+def validate_pack(row, *, train=True, official_sft=False):
     from async_rua.scheduler.action_line_parser import parse_action_lines
 
-    check_metadata(row, train=True)
+    check_metadata(row, train=train, official_sft=official_sft)
     messages = row["messages"]
     sections = row["sections"]
     expected = AppendOnlyContextManagerV3("")
@@ -125,7 +130,25 @@ def validate_pack(row):
             or row["s1_sha256"] != expected.get_static_prefix_hash()):
         raise ValueError("S1 global prefix changed")
     roles = [m["role"] for m in messages]
-    if row["assistant_only"] is not True or row["loss_mask"] != [int(r == "assistant") for r in roles]:
+    mask = [int(r == "assistant") for r in roles]
+    if row.get("augmentation") == "observed_recovery":
+        if (sections != ["S1", "S2", "S4", "S4", "S3", "S4", "S4", "S3"]
+                or roles != ["system", "user", "user", "assistant", "user", "user", "assistant", "user"]
+                or messages[4]["content"] != "s1 move failed"
+                or row.get("recovery_verified") is not True
+                or [t.get("outcome") for t in row["turns"]] != ["failed", "done"]
+                or [t.get("vision_tier") for t in row["turns"]] != ["S2", "S2"]):
+            raise ValueError("invalid observed recovery")
+        failed, = parse_action_lines(messages[3]["content"])
+        corrected, = parse_action_lines(messages[6]["content"])
+        if (failed.name != "move" or corrected.name not in ("move", "release")
+                or messages[7]["content"] != f"s2 {corrected.name} done"):
+            raise ValueError("invalid recovery actions")
+        mask[3] = 0
+    elif any(m["content"] == "s1 move failed" for m in messages):
+        raise ValueError("unmasked failure")
+    if row["assistant_only"] is not True or row["loss_mask"] != mask or any(
+            type(v) is not int for v in row["loss_mask"]):
         raise ValueError("bad assistant mask")
     turns = {t["assistant_index"]: t for t in row["turns"]}
     if (not turns or len(turns) != len(row["turns"])
@@ -174,7 +197,7 @@ def _token_auditor(model):
     def encode(text):
         return tokenizer.encode(text, add_special_tokens=False).ids
 
-    def audit(messages, images):
+    def audit(messages, images, loss_mask=None):
         text = template.render(messages=messages, enable_thinking=False, add_generation_prompt=False)
         image_id, = encode("<|image_pad|>")
         counts = iter((im.width//32)*(im.height//32) for im in images)
@@ -186,25 +209,26 @@ def _token_auditor(model):
             ids.extend([token] * count)
         if next(counts, None) is not None:
             raise ValueError("image/template count mismatch")
-        labels = build_assistant_loss_mask(ids, messages, encode)
+        labels = build_assistant_loss_mask(ids, messages, encode, loss_mask)
         return len(ids), sum(x != -100 for x in labels)
     return audit
 
 
-def dry_run(dataset, cfg=QLoRAConfigV3(), model=None):
+def dry_run(dataset, cfg=None, model=None, *, official_sft=False):
+    cfg = cfg or QLoRAConfigV3()
     lengths, supervised = [], []
     audit = _token_auditor(Path(model)) if model else None
     for row in read_jsonl(dataset):
-        validate_pack(row)
+        validate_pack(row, official_sft=official_sft)
         messages = row["messages"]
         images = list(_images(messages))
         if audit:
-            size, labels = audit(messages, images)
+            size, labels = audit(messages, images, row["loss_mask"])
         else:
             size = sum(5 + math.ceil(len((c if isinstance(c, str) else c[0]["text"]).encode())/3)
                        for c in (m["content"] for m in messages))
             size += sum(1 + (im.width//32)*(im.height//32) for im in images)
-            labels = sum(estimate_tokens(m["content"])+1 for m in messages if m["role"] == "assistant")
+            labels = sum(estimate_tokens(m["content"])+1 for m, learn in zip(messages, row["loss_mask"]) if learn)
         if size > cfg.max_seq_len:
             raise ValueError(f"{row['episode_id']} length {size} exceeds {cfg.max_seq_len}")
         lengths.append(size)
@@ -237,7 +261,7 @@ def dry_run(dataset, cfg=QLoRAConfigV3(), model=None):
                 target_types=sorted(leaves), estimated_peak_gib=round(peak, 2), config=asdict(cfg))
 
 
-def _batch(processor, messages, limit):
+def _batch(processor, messages, limit, loss_mask=None):
     # Some Qwen processors rewrite image_url blocks in place while normalizing chat.
     text = processor.apply_chat_template(copy.deepcopy(messages), enable_thinking=False,
                                          tokenize=False, add_generation_prompt=False)
@@ -246,7 +270,7 @@ def _batch(processor, messages, limit):
     if len(ids) > limit:
         raise ValueError(f"episode too long ({len(ids)})")
     labels = build_assistant_loss_mask(ids, messages,
-                                       lambda s: processor.tokenizer.encode(s, add_special_tokens=False))
+                                       lambda s: processor.tokenizer.encode(s, add_special_tokens=False), loss_mask)
     return batch, labels
 
 
@@ -256,13 +280,17 @@ def _check_base(model):
         raise ValueError("use an unquantized BF16 base")
 
 
-def train(dataset, model, output, cfg):
+def train(dataset, model, output, cfg, *, official_sft=False):
     import torch
     try:
         import bitsandbytes as bnb
         from peft import LoraConfig, get_peft_model
-        from transformers import (AutoModelForImageTextToText, AutoProcessor, BitsAndBytesConfig,
-                                  get_cosine_schedule_with_warmup)
+        from transformers import (
+            AutoModelForImageTextToText,
+            AutoProcessor,
+            BitsAndBytesConfig,
+            get_cosine_schedule_with_warmup,
+        )
     except ImportError as exc:
         raise RuntimeError(__doc__) from exc
     if not torch.cuda.is_available():
@@ -334,8 +362,9 @@ def train(dataset, model, output, cfg):
                 losses = []
                 for offset in group:
                     data.seek(offset)
-                    messages = json.loads(data.readline())["messages"]
-                    batch, labels = _batch(processor, messages, cfg.max_seq_len)
+                    row = json.loads(data.readline())
+                    validate_pack(row, official_sft=official_sft)
+                    batch, labels = _batch(processor, row["messages"], cfg.max_seq_len, row["loss_mask"])
                     batch = batch.to("cuda:0")
                     labels = torch.tensor(labels, device="cuda:0")
                     # Avoid materializing 6144 x 248320 logits for ignored tokens.
@@ -365,6 +394,8 @@ def main(argv=None):
     p.add_argument("--model", type=Path)
     p.add_argument("--output", type=Path)
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--official-sft", action="store_true",
+                   help="Use only the separately exported Fast-RUA LIBERO-PRO training split")
     p.add_argument("--attn-implementation", choices=("flash_attention_2", "sdpa"),
                    default=QLoRAConfigV3().attn_implementation)
     for key in ("r", "alpha", "lr", "epochs", "grad_accum_steps", "max_seq_len", "seed", "dropout"):
@@ -373,12 +404,13 @@ def main(argv=None):
     args = vars(p.parse_args(argv))
     dataset, model, output = args.pop("dataset"), args.pop("model"), args.pop("output")
     dry = args.pop("dry_run")
+    official_sft = args.pop("official_sft")
     if not dry and not (model and output):
         p.error("training requires --model and --output")
     cfg = QLoRAConfigV3(**args)
-    print(json.dumps(dry_run(dataset, cfg, model)), flush=True)
+    print(json.dumps(dry_run(dataset, cfg, model, official_sft=official_sft)), flush=True)
     if not dry:
-        train(dataset, model, output, cfg)
+        train(dataset, model, output, cfg, official_sft=official_sft)
 
 
 if __name__ == "__main__":

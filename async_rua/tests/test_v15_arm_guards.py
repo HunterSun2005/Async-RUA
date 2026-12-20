@@ -698,3 +698,99 @@ def test_for_libero_l3_55n_and_3tick_debounce() -> None:
     t2[0] += 60_000_000  # 110 ms >= 100 ms
     evt_sustained = g_l2.check_safety(_s(25.0, 30), active_cmd=move)
     assert evt_sustained is not None and evt_sustained.level == "L2_COMPLIANT_ABORT"
+
+
+def test_paused_libero_force_clock_tracks_physics_not_polls() -> None:
+    adapter = _make_adapter(FakeLiberoSim(), clock_mode="eval_pause_idle")
+    before = adapter.get_state()
+    _tick(adapter, 4)
+    assert adapter.get_state().force_sample_sim_ns == before.force_sample_sim_ns == 0
+    cmd = ActionCommand("pause_test", 1, "T2_BARRIER", "wait", {"duration_s": .25})
+    assert adapter.send_motion(cmd).status == "accepted"
+    _tick(adapter, 2)
+    assert adapter.get_state().force_sample_sim_ns == 100_000_000
+    _run_until_done(adapter, cmd.cmd_id)
+    settled = adapter.get_state()
+    _tick(adapter, 5)
+    assert adapter.get_state().force_sample_sim_ns == settled.force_sample_sim_ns
+    assert _make_adapter(FakeLiberoSim(), clock_mode="wallclock_realtime").get_state().force_sample_sim_ns is None
+
+
+def test_paused_teacher_force_sustain_and_estop() -> None:
+    clock = [1_000_000_000]
+    guard = EpochFlushGuard.for_libero(
+        l2_sustain_ms=100, use_sim_force_time=True, clock_ns=lambda: clock[0],
+    )
+    state = _state([0, 0, 21, 0, 0, 0])
+    state.force_sample_sim_ns = 0
+    for _ in range(50):
+        clock[0] += 10_000_000
+        state.monotonic_ns = clock[0]
+        assert guard.check_safety(state) is None
+    state.force_sample_sim_ns = 50_000_000
+    assert guard.check_safety(state) is None
+    state.force_sample_sim_ns = 100_000_000
+    assert guard.check_safety(state).level == "L2_COMPLIANT_ABORT"
+
+    state.wrench_6d[2] = 80
+    state.force_sample_sim_ns = 150_000_000
+    clock[0] += 200_000_000
+    # Above the critical limit, L2 is immediate, even on the very first sample.
+    assert guard.check_safety(state).level == "L2_COMPLIANT_ABORT"
+    state.motion_mode = "compliant_retract"
+    for _ in range(50):
+        clock[0] += 10_000_000
+        state.monotonic_ns = clock[0]
+        assert guard.check_safety(state) is None
+    for tick in (4, 5):
+        state.force_sample_sim_ns = tick * 50_000_000
+        assert guard.check_safety(state) is None
+    state.force_sample_sim_ns = 300_000_000
+    assert guard.check_safety(state).level == "L3_HARD_ESTOP"
+    assert guard.estop_latched
+
+
+def test_paused_teacher_immediate_faults_and_default_guard() -> None:
+    state = _state([0, 0, 21, 0, 0, 0])
+    state.force_sample_sim_ns = 0
+    clock = [0]
+    original = EpochFlushGuard.for_libero(l2_sustain_ms=100, clock_ns=lambda: clock[0])
+    assert original.check_safety(state) is None
+    clock[0] += 110_000_000
+    assert original.check_safety(state).level == "L2_COMPLIANT_ABORT"
+    paused = EpochFlushGuard.for_libero(l2_sustain_ms=100, use_sim_force_time=True)
+    assert paused.check_safety(state) is None
+    state.eef_pose[0] = 1.2
+    assert paused.check_safety(state).level == "L3_HARD_ESTOP"
+    state.eef_pose[0] = .4
+    state.wrench_6d[2] = float("nan")
+    assert EpochFlushGuard.for_libero(use_sim_force_time=True).check_safety(state).level == "L3_HARD_ESTOP"
+
+
+def test_paused_libero_move_bounds_are_opt_in_and_keep_reachability() -> None:
+    def move(xyz):
+        return ActionCommand("edge", 1, "T1_BLENDABLE", "move_to", {"target_xyz": xyz})
+
+    target = [.15, -.53, .185]
+    default = _make_adapter(FakeLiberoSim(), clock_mode="eval_pause_idle")
+    assert default.move_bounds is None
+    assert "outside safe y" in default.send_motion(move(target)).message
+    opts = dict(clock_mode="eval_pause_idle", use_libero_move_bounds=True)
+    adapter = _make_adapter(FakeLiberoSim(), **opts)
+    assert adapter.send_motion(move(target)).status == "accepted"
+    assert "outside safe y" in _make_adapter(FakeLiberoSim(), **opts).send_motion(move([.15, -.56, .185])).message
+    assert "finite" in _make_adapter(FakeLiberoSim(), **opts).send_motion(move([.15, math.nan, .185])).message
+    assert adapter.workspace_bounds[0] == (.05, .90)
+    assert adapter.move_bounds[0] == pytest.approx((.055, .895))
+    assert "outside safe x" in adapter.send_motion(move([.05, -.25, .1])).message
+    assert _make_adapter(FakeLiberoSim(), **opts).send_motion(move([.88, .50, .75])).status == "rejected_barrier"
+    custom = _make_adapter(FakeLiberoSim(), workspace_bounds=((.1, .8), (-.5, .5), (0, .5)), **opts)
+    assert "outside safe y" in custom.send_motion(move(target)).message
+    grasp = ActionCommand("grasp", 1, "T2_BARRIER", "grasp", {"target_xyz": target})
+    assert "outside safe y" in adapter.send_motion(grasp).message
+    with pytest.raises(ValueError, match="paused evaluation"):
+        _make_adapter(FakeLiberoSim(), use_libero_move_bounds=True, clock_mode="wallclock_realtime")
+    with pytest.raises(ValueError, match="reachability"):
+        _make_adapter(FakeLiberoSim(), reachability_preflight=False, **opts)
+    with pytest.raises(ValueError, match="inside"):
+        _make_adapter(FakeLiberoSim(), workspace_bounds=((0, 1), (-.5, .5), (0, .5)), **opts)
