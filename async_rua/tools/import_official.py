@@ -15,6 +15,7 @@ from async_rua.tools import dataset_output, read_jsonl, write_row
 SOURCE = "Haodong082399/Fast-RUA-SFT-Action"
 SFT_DATASET = "fast_rua_libero_pro_p0"
 ASYNC_SFT_DATASET = "v3_official_pro_sft"
+V2_SFT_DATASET = "v3_official_pro_sft_v2"
 _ASYNC_AUGMENTATIONS = frozenset({
     "lookahead_resample",
     "post_t2_spec",
@@ -44,7 +45,7 @@ def check_sft_metadata(row):
     suite, _, _ = identity(dict(benchmark="libero", episode=row["episode_id"], task=row["task_id"],
                                 seed=row["seed"], episode_success=row.get("source_success")))
     dataset = row.get("dataset")
-    if (dataset not in (SFT_DATASET, ASYNC_SFT_DATASET) or row["source"] != SOURCE or row["suite"] != suite
+    if (dataset not in (SFT_DATASET, ASYNC_SFT_DATASET, V2_SFT_DATASET) or row["source"] != SOURCE or row["suite"] != suite
             or row.get("p2_split") != "eval" or row.get("source_split") != "train"
             or row["split"] not in ("train", "validation")
             or not re.fullmatch(r"[0-9a-f]{40}", row.get("revision", ""))
@@ -57,7 +58,8 @@ def check_sft_metadata(row):
     elif aug == "verified_path":
         if row.get("parent_physics_verified") is not True:
             raise ValueError("unverified official SFT path")
-    elif dataset == ASYNC_SFT_DATASET and aug in _ASYNC_AUGMENTATIONS:
+    elif ((dataset in (ASYNC_SFT_DATASET, V2_SFT_DATASET) and aug in _ASYNC_AUGMENTATIONS)
+          or (dataset == V2_SFT_DATASET and aug in ("px_missing_target", "probe_missing_target"))):
         if row.get("parent_physics_verified") is not True or row.get("async_augmented") is not True:
             raise ValueError("unverified async official SFT path")
     else:

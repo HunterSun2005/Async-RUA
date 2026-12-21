@@ -188,15 +188,38 @@ class ObjectRegistry:
         Returns a list of ``(SceneObject, displacement_m)`` events for tracked objects that
         unexpectedly moved more than ``target_moved_threshold_m`` while not held by the gripper.
         """
+        moved, _ = self._apply_observations(observations, timestamp_ns, robot_state, full_frame=True)
+        return moved
+
+    def upsert_observations(
+        self,
+        observations: Sequence[FusedObservation3D],
+        timestamp_ns: int,
+        *,
+        robot_state: Optional[RobotState] = None,
+    ) -> list[SceneObject]:
+        """Apply a targeted measurement without counting any other track as missing."""
+        _, updated = self._apply_observations(observations, timestamp_ns, robot_state, full_frame=False)
+        return updated
+
+    def _apply_observations(
+        self,
+        observations: Sequence[FusedObservation3D],
+        timestamp_ns: int,
+        robot_state: Optional[RobotState],
+        *,
+        full_frame: bool,
+    ) -> tuple[list[tuple[SceneObject, float]], list[SceneObject]]:
         moved_events: list[tuple[SceneObject, float]] = []
 
         with self._lock:
-            self._last_update_ns = int(timestamp_ns)
+            # A pixel probe can reference an older frame than the latest tracking tick.
+            self._last_update_ns = int(timestamp_ns) if full_frame else max(self._last_update_ns, timestamp_ns)
             track_list = list(self._tracks.values())
             obs_list = list(observations)
 
             matched_tracks: set[int] = set()
-            matched_obs: set[int] = set()
+            matched_obs: dict[int, _Track] = {}
 
             if track_list and obs_list:
                 n_tracks = len(track_list)
@@ -234,7 +257,7 @@ class ObjectRegistry:
                     tr = track_list[r]
                     obs = obs_list[c]
                     matched_tracks.add(r)
-                    matched_obs.add(c)
+                    matched_obs[c] = tr
                     event = self._update_matched_track(tr, obs, timestamp_ns, robot_state)
                     if event is not None:
                         moved_events.append(event)
@@ -287,45 +310,25 @@ class ObjectRegistry:
                                 best_obs_idx = j
                         if best_obs_idx is not None:
                             matched_tracks.add(tr_idx)
-                            matched_obs.add(best_obs_idx)
+                            matched_obs[best_obs_idx] = tr
                             event = self._update_matched_track(
                                 tr, obs_list[best_obs_idx], timestamp_ns, robot_state
                             )
                             if event is not None:
                                 moved_events.append(event)
 
-            # Handle unmatched (occluded / missing) tracks — preserve exact obj_id & last pose
-            to_purge: list[str] = []
-            for i, tr in enumerate(track_list):
-                if i in matched_tracks:
-                    continue
-                age_ms = max(0, int((timestamp_ns - tr.last_seen_ns) // 1_000_000))
-                tr.age_ms = age_ms
-                tr.missed_frames += 1
-                tr.pending_jump_count = 0
-                tr.pending_jump_pos = None
-
-                if age_ms <= self.stale_timeout_ms:
-                    tr.status = "occluded"
-                    tau = max(600.0, float(self.stale_timeout_ms))
-                    decayed = tr.peak_conf * math.exp(-age_ms / tau) - 0.015 * min(3, tr.missed_frames)
-                    tr.conf = float(max(self.min_occluded_conf, min(tr.conf, decayed)))
-                else:
-                    tr.status = "stale"
-                    extra_ms = float(age_ms - self.stale_timeout_ms)
-                    tr.conf = float(max(0.05, self.min_occluded_conf * math.exp(-extra_ms / 3000.0)))
-                    if self.purge_timeout_ms is not None and age_ms > self.purge_timeout_ms:
-                        to_purge.append(tr.obj_id)
-
-            for obj_id in to_purge:
-                self._tracks.pop(obj_id, None)
+            # Only a full scan can establish that an instance is missing. A targeted
+            # probe may discover a new instance while others of that label are out of view.
+            missing_labels: set[str] = set()
+            if full_frame:
+                for i, tr in enumerate(track_list):
+                    if i in matched_tracks:
+                        continue
+                    self._mark_missing(tr, timestamp_ns)
+                    if tr.obj_id in self._tracks:
+                        missing_labels.add(tr.label)
 
             # Spawn new tracks for unmatched observations, guarding against shadow duplicates
-            unmatched_by_label: dict[str, list[_Track]] = {}
-            for i, tr in enumerate(track_list):
-                if i not in matched_tracks and tr.obj_id in self._tracks:
-                    unmatched_by_label.setdefault(tr.label, []).append(tr)
-
             for j, obs in enumerate(obs_list):
                 if j in matched_obs:
                     continue
@@ -340,7 +343,7 @@ class ObjectRegistry:
                     # Default single-instance protection:
                     # 1. Never spawn a duplicate track while an existing track of the same label
                     #    is unmatched (occluded) in this frame.
-                    if unmatched_by_label.get(obs.label):
+                    if obs.label in missing_labels:
                         continue
                     # 2. Never spawn a phantom duplicate flat patch track overlapping an existing
                     #    same-label flat patch's footprint.
@@ -383,8 +386,29 @@ class ObjectRegistry:
                     hits=1,
                     missed_frames=0,
                 )
+                matched_obs[j] = self._tracks[obj_id]
 
-        return moved_events
+            updated = [] if full_frame else [matched_obs[j].to_scene_object() for j in sorted(matched_obs)]
+            return moved_events, updated
+
+    def _mark_missing(self, tr: _Track, timestamp_ns: int) -> None:
+        age_ms = max(0, int((timestamp_ns - tr.last_seen_ns) // 1_000_000))
+        tr.age_ms = age_ms
+        tr.missed_frames += 1
+        tr.pending_jump_count = 0
+        tr.pending_jump_pos = None
+
+        if age_ms <= self.stale_timeout_ms:
+            tr.status = "occluded"
+            tau = max(600.0, float(self.stale_timeout_ms))
+            decayed = tr.peak_conf * math.exp(-age_ms / tau) - 0.015 * min(3, tr.missed_frames)
+            tr.conf = float(max(self.min_occluded_conf, min(tr.conf, decayed)))
+        else:
+            tr.status = "stale"
+            extra_ms = float(age_ms - self.stale_timeout_ms)
+            tr.conf = float(max(0.05, self.min_occluded_conf * math.exp(-extra_ms / 3000.0)))
+            if self.purge_timeout_ms is not None and age_ms > self.purge_timeout_ms:
+                self._tracks.pop(tr.obj_id, None)
 
     def _update_matched_track(
         self,

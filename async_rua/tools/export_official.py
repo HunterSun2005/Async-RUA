@@ -12,9 +12,10 @@ from tempfile import TemporaryDirectory
 
 from async_rua.scheduler.action_line_parser import parse_action_line
 from async_rua.tools import check_metadata, read_jsonl, scene_objects, write_row
-from async_rua.tools.augment_async import RATIOS, _Pack, _eligible, _verified, augment_episode
-from async_rua.tools.import_official import ASYNC_SFT_DATASET, SFT_DATASET, SOURCE, _turn_counts
+from async_rua.tools.augment_async import RATIOS, RATIOS_V2, _Pack, _eligible, _verified, augment_episode
+from async_rua.tools.import_official import ASYNC_SFT_DATASET, SFT_DATASET, V2_SFT_DATASET, SOURCE, _turn_counts
 from async_rua.tools.official_corrections import correction_pair, recovery_pack
+from async_rua.tools.reannotate_v2 import persistent_scene, reground_correction_lines_v2, reground_episode_v2
 from async_rua.tools.replay_official import check_translation
 from async_rua.tools.train_qlora_v3 import QLoRAConfigV3, _images, _token_auditor, validate_pack
 from async_rua.tools.transpile_trace import compact_action_line, transpile_episode
@@ -213,22 +214,23 @@ def _prepare_episode(ep, *, compact_floats=False, sam3_noise=False, seed=0):
     return view
 
 
-def _select_async_slices(actions, count, *, seed=0, split="train", episode_id=""):
+def _select_async_slices(actions, count, *, seed=0, split="train", episode_id="", ep=None, v2_slices=False):
     """Deterministic weighted sampling without replacement from RATIOS."""
     if count <= 0:
         return []
     rng = random.Random(f"slices/{seed}/{split}/{episode_id}")
-    pool = [k for k in _eligible(actions) if RATIOS.get(k, 0) > 0]
+    ratios = RATIOS_V2 if v2_slices else RATIOS
+    pool = [k for k in _eligible(actions, ep=ep, include_v2=v2_slices) if ratios.get(k, 0) > 0]
     chosen = []
     while pool and len(chosen) < count:
-        weights = [RATIOS[k] for k in pool]
+        weights = [ratios[k] for k in pool]
         pick = rng.choices(pool, weights=weights, k=1)[0]
         chosen.append(pick)
         pool.remove(pick)
     return chosen
 
 
-def _corrections(run, episodes, reports, *, include_sources=False):
+def _corrections(run, episodes, reports, *, include_sources=False, validate_source_s1=True):
     source = run/"corrections.jsonl"
     stats = json.loads(Path(str(source)+".stats.json").read_text())
     verified = {(r["episode_id"], r["index"]): r for r in stats["audit"] if r["verified"]}
@@ -249,25 +251,53 @@ def _corrections(run, episodes, reports, *, include_sources=False):
                 or j != i+1 or row["source_steps"] != expected["steps"] or lines != expected["lines"]
                 or lines != list(correction_pair(raw, i)) or row["augmentation"] != "observed_recovery"):
             raise ValueError(f"correction mismatch in {eid}")
-        validate_pack(row, train=False)
+        if validate_source_s1:
+            validate_pack(row, train=False)
         corrections[eid].append((row, raw, i, lines) if include_sources else row)
     if verified:
         raise ValueError("missing verified correction")
     return corrections
 
 
+def _count_refs(row, counts):
+    kinds = dict(anchor="obj_anchor", offset="obj_offset", pixel="px", here="here", absolute="xyz")
+    for message in row["messages"]:
+        if message["role"] != "assistant":
+            continue
+        for line in message["content"].splitlines():
+            action = parse_action_line(line)
+            if action.name == "probe":
+                counts["probe_calls"] += 1
+            if "xyz(" in line:
+                counts["xyz"] += 1
+            elif action.ref:
+                counts[kinds.get(action.ref.kind, "other")] += 1
+
+
 def export(run, source, index, output, model, fraction=.1, limit=QLoRAConfigV3.max_seq_len,
            *, compact_floats=False, async_aug_per_episode=0, sam3_noise=False, seed=0,
-           dataset_name=None):
+           dataset_name=None, sam3_v2_cache: Path | None = None, no_xyz: bool = False,
+           v2_slices: bool = False):
     if output.exists():
         raise FileExistsError(output)
     if async_aug_per_episode < 0:
         raise ValueError("async_aug_per_episode must be non-negative")
-    dataset = dataset_name or (ASYNC_SFT_DATASET if async_aug_per_episode > 0 else SFT_DATASET)
-    if async_aug_per_episode > 0 and dataset != ASYNC_SFT_DATASET:
-        raise ValueError(f"async augmentation requires dataset={ASYNC_SFT_DATASET}")
+    reground = no_xyz or sam3_v2_cache is not None
+    profile = V2_SFT_DATASET if reground or v2_slices else ASYNC_SFT_DATASET
+    dataset = dataset_name or (profile if async_aug_per_episode or reground or v2_slices else SFT_DATASET)
+    if (async_aug_per_episode or reground or v2_slices) and dataset != profile:
+        raise ValueError(f"requested export requires dataset={profile}")
+    cache = {}
+    if sam3_v2_cache is not None:
+        for entry in read_jsonl(sam3_v2_cache):
+            eid = entry["episode_id"]
+            if eid in cache:
+                raise ValueError(f"duplicate SAM3 cache entry {eid}")
+            cache[eid] = entry
     episodes, reports = _load(run, source, index)
-    corrections_with_src = _corrections(run, episodes, reports, include_sources=True)
+    corrections_with_src = _corrections(
+        run, episodes, reports, include_sources=True, validate_source_s1=not reground,
+    )
     corrections = {eid: [item[0] for item in items] for eid, items in corrections_with_src.items()}
     assignments = partition(list(episodes.values()), fraction, corrections=corrections)
     audit = _token_auditor(model)
@@ -280,6 +310,9 @@ def export(run, source, index, output, model, fraction=.1, limit=QLoRAConfigV3.m
                    split_keys=["task family", "instruction", "initial state"],
                    compact_floats=compact_floats, async_aug_per_episode=async_aug_per_episode,
                    sam3_noise=sam3_noise, seed=seed, splits={})
+    if reground or v2_slices:
+        summary.update(no_xyz=no_xyz, v2_slices=v2_slices,
+                       sam3_v2_cache_sha256=_sha256(sam3_v2_cache) if sam3_v2_cache else None)
     with TemporaryDirectory(dir=output.parent) as tmp:
         stage = Path(tmp)
         with (stage/"partitions.jsonl").open("w") as ledger:
@@ -292,6 +325,7 @@ def export(run, source, index, output, model, fraction=.1, limit=QLoRAConfigV3.m
             path = stage/f"{split}.jsonl"
             stats = Counter()
             aug_counts = Counter()
+            refs = Counter(dict.fromkeys(("obj_anchor", "obj_offset", "px", "here", "xyz", "probe_calls", "other"), 0))
             tasks = set()
             with path.open("w") as stream:
                 for eid, ep in episodes.items():
@@ -299,15 +333,22 @@ def export(run, source, index, output, model, fraction=.1, limit=QLoRAConfigV3.m
                         continue
                     tasks.add(ep["task_id"])
                     stats["episodes"] += 1
-                    ep_view = _prepare_episode(ep, compact_floats=compact_floats,
-                                               sam3_noise=sam3_noise, seed=seed)
+                    if reground:
+                        ep_view = reground_episode_v2(ep, cache.get(eid), seed=seed)
+                    else:
+                        ep_view = _prepare_episode(ep, compact_floats=compact_floats,
+                                                   sam3_noise=sam3_noise, seed=seed)
                     rows = list(clean_packs(ep_view, audit, limit))
                     if [line for r in rows for m in r["messages"] if m["role"] == "assistant"
                             for line in m["content"].splitlines()] != ep_view["lines"]:
                         raise ValueError(f"incomplete packed episode {eid}")
                     stats["actions"] += len(ep_view["lines"])
                     for orig_row, raw, rpc_i, orig_lines in corrections_with_src.get(eid, ()):
-                        if compact_floats or sam3_noise:
+                        if reground:
+                            raw_view = persistent_scene(raw, cache.get(eid), seed=seed)
+                            c_lines = reground_correction_lines_v2(raw_view, rpc_i, orig_lines)
+                            row = recovery_pack(raw_view, rpc_i, c_lines)
+                        elif compact_floats or sam3_noise:
                             raw_view = _apply_sam3_noise(raw, seed=seed) if sam3_noise else raw
                             c_lines = tuple(compact_action_line(l) for l in orig_lines) if compact_floats else tuple(orig_lines)
                             if c_lines[0] == c_lines[1]:
@@ -321,7 +362,8 @@ def export(run, source, index, output, model, fraction=.1, limit=QLoRAConfigV3.m
                     if async_aug_per_episode > 0:
                         actions = [parse_action_line(l) for l in ep_view["lines"]]
                         for kind in _select_async_slices(actions, async_aug_per_episode,
-                                                         seed=seed, split=split, episode_id=eid):
+                                                         seed=seed, split=split, episode_id=eid,
+                                                         ep=ep_view, v2_slices=v2_slices):
                             aug_row = augment_episode(ep_view, kind, seed=seed, variant=aug_counts[kind])
                             aug_row["async_augmented"] = True
                             if _measure(aug_row, audit) > limit:
@@ -341,8 +383,11 @@ def export(run, source, index, output, model, fraction=.1, limit=QLoRAConfigV3.m
                         stats["tokens"] += row["total_tokens"]
                         stats["supervised_tokens"] += row["supervised_tokens"]
                         stats["longest_pack"] = max(stats["longest_pack"], row["total_tokens"])
+                        _count_refs(row, refs)
                         write_row(stream, row)
-            summary["splits"][split] = dict(stats, tasks=len(tasks), sha256=_sha256(path))
+            summary["splits"][split] = dict(stats, tasks=len(tasks), sha256=_sha256(path), ref_breakdown=dict(refs))
+            if no_xyz and refs["xyz"]:
+                raise AssertionError(f"{split} contains {refs['xyz']} absolute references")
         (stage/"manifest.json").write_text(json.dumps(summary, indent=2)+"\n")
         stage.rename(output)
     return summary
@@ -362,6 +407,9 @@ if __name__ == "__main__":
                         help="Add N deterministic async counterfactual slices per episode")
     parser.add_argument("--sam3-noise", action="store_true",
                         help="Replace placeholder id_conf=1.00 with realistic SAM3 confidence/age")
+    parser.add_argument("--sam3-v2-cache", type=Path)
+    parser.add_argument("--no-xyz", action="store_true")
+    parser.add_argument("--v2-slices", action="store_true")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--dataset-name", default=None)
     args = parser.parse_args()
@@ -369,5 +417,6 @@ if __name__ == "__main__":
         args.run, args.input, args.train_index, args.output_dir, args.model,
         args.validation_fraction, compact_floats=args.compact_floats,
         async_aug_per_episode=args.async_aug_per_episode,
+        sam3_v2_cache=args.sam3_v2_cache, no_xyz=args.no_xyz, v2_slices=args.v2_slices,
         sam3_noise=args.sam3_noise, seed=args.seed, dataset_name=args.dataset_name,
     )))

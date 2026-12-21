@@ -24,6 +24,7 @@ import threading
 import time
 from dataclasses import dataclass, replace
 from typing import Any, Optional
+from unittest.mock import Mock
 
 import httpx
 import numpy as np
@@ -41,6 +42,7 @@ from async_rua.contracts import (
 from async_rua.contracts.mocks import MockEventRecorder, MockRobotHAL
 from async_rua.perception_daemon import (
     ColorDepthSegmenter,
+    Detection2D,
     DropOldestFrameBuffer,
     FusedObservation3D,
     MaskSegmenter,
@@ -488,6 +490,31 @@ def _make_obs(
     )
 
 
+def test_object_registry_upsert_only_touches_probe_matches() -> None:
+    registry = ObjectRegistry(stale_timeout_ms=100, purge_timeout_ms=200)
+    start = now_ns()
+    registry.update([
+        _make_obs("cup", (.4, -.06, .04)),
+        _make_obs("cup", (.4, .06, .04)),
+        _make_obs("plate", (.6, 0., .02)),
+    ], start)
+    left, right, plate = registry.get_objects()
+    later = start + 1_000_000_000
+    created, updated = registry.upsert_observations([
+        _make_obs("cup", (.1, 0., .04)),
+        _make_obs("cup", (.4, .05, .04), conf=.89),
+    ], later)
+    assert created.obj_id not in (left.obj_id, right.obj_id)
+    assert created.label == "cup" and registry.get_object(created.obj_id) == created
+    assert updated.obj_id == right.obj_id and updated.last_seen_ns == later
+    assert updated.conf == .89 and .05 < updated.pos_xyz[1] < .06
+    assert registry.upsert_observations([], later + 1_000_000_000) == []
+    for untouched in (left, plate):
+        assert registry.get_object(untouched.obj_id) == untouched
+        assert registry._tracks[untouched.obj_id].missed_frames == 0
+    assert len(registry) == 4 and all(o.status == "tracked" for o in registry.get_objects())
+
+
 def test_object_registry_anti_occlusion_reid_and_stale_timeout() -> None:
     registry = ObjectRegistry(stale_timeout_ms=2000)
     t0 = 1_000_000_000_000  # arbitrary monotonic ns base
@@ -697,6 +724,90 @@ def test_perception_daemon_live_tracking_occlusion_reid_jump_and_noise() -> None
         hal.stop()
 
     assert not daemon.is_running
+
+
+def _probe_frame(cam: str) -> tuple[RGBDFrame, Detection2D]:
+    cal = _look_at_calibration(cam, (.45, 0., .6), (.45, 0., .1))
+    box = _SyntheticBox("cube", (.45, 0., .125), (.05, .05, .05), (230, 25, 25))
+    frame = _render_rgbd_scene([box], cal, table_z=.1)
+    mask = frame.rgb[:, :, 0] == 230
+    return frame, Detection2D("cube", mask, .94, (.9, .1, .1), area=int(mask.sum()))
+
+
+def test_probe_3d_text_lifts_and_publishes_persistent_tracks() -> None:
+    frame, det = _probe_frame("agentview")
+    sam = Mock(spec=Sam3Segmenter, default_prompts=["plate"], prompt_fallback=False)
+    sam.segment_prompt.return_value = [det]
+    recorder = MockEventRecorder()
+    daemon = PerceptionDaemon(MockRobotHAL(), segmenter=sam, expected_labels=["plate"],
+                              table_z=.1, recorder=recorder, epoch_provider=lambda: 7)
+    assert daemon.probe_3d(text="cube") == []
+    sam.segment_prompt.assert_not_called()
+    daemon.latest_frames = Mock(return_value={"wrist": _probe_frame("wrist")[0], "agentview": frame})
+    daemon.registry.update([_make_obs("plate", (.65, 0., .12))], frame.monotonic_ns)
+    plate, = daemon.registry.get_objects()
+
+    cube, = daemon.probe_3d(text="cube", cam_name="agent")
+    sam.segment_prompt.assert_called_once_with(frame, text="cube")
+    np.testing.assert_allclose(cube.pos_xyz, (.45, 0., .125), atol=.005)
+    assert cube.last_seen_ns == frame.monotonic_ns
+    assert daemon.registry.get_object(cube.obj_id) == cube
+    assert daemon.get_scene_objects() == ([plate, cube], frame.monotonic_ns)
+
+    # Re-probing the same exposure must publish a new version without duplicating IDs or prompts.
+    again, = daemon.probe_3d(text="cube")
+    objects, ts = daemon.get_scene_objects()
+    assert again.obj_id == cube.obj_id and objects == [plate, again]
+    assert ts == frame.monotonic_ns + 1
+    assert daemon._perception_buffer[-1] == (ts, objects)
+    assert daemon.query_labels == sam.default_prompts == ["plate", "cube"]
+    assert [(e.stream, e.event_type, e.epoch_id) for e in recorder.get_events()] == [
+        ("perception", "probe_3d", 7), ("perception", "probe_3d", 7)]
+    sam.segment.assert_not_called()
+
+
+def test_probe_3d_point_uses_supplied_frame_label_and_robot_mask() -> None:
+    frame, det = _probe_frame("wrist")
+    sam = Mock(spec=Sam3Segmenter, default_prompts=["plate"])
+    sam.segment_prompt.return_value = [replace(det, label="at (80, 60)")]
+    daemon = PerceptionDaemon(MockRobotHAL(), segmenter=sam, table_z=.1)
+    daemon.latest_frames = Mock(side_effect=AssertionError("expected the supplied frame"))
+    point = (80., 60.)
+    obj, = daemon.probe_3d(point_uv=point, frame=frame, label="red cube")
+    sam.segment_prompt.assert_called_once_with(frame, points=[point], labels=[1])
+    assert obj.label == "red cube" and daemon.registry.get_objects() == [obj]
+    np.testing.assert_allclose(obj.pos_xyz, (.45, 0., .125), atol=.005)
+    hidden = replace(frame, robot_mask=det.mask)
+    assert daemon.probe_3d(point_uv=point, frame=hidden, label="robot") == []
+    assert daemon.get_scene_objects()[0] == [obj]
+
+
+def test_probe_3d_text_fallback_is_opt_in() -> None:
+    frame, det = _probe_frame("wrist")
+    sam = Mock(spec=Sam3Segmenter, default_prompts=["plate"], prompt_fallback=False)
+    sam.segment_prompt.return_value = []
+    sam.segment.return_value = [det]
+    daemon = PerceptionDaemon(MockRobotHAL(), segmenter=sam, table_z=.1)
+    daemon.latest_frames = Mock(return_value={"wrist": frame})
+    assert daemon.probe_3d(text="cube") == []
+    sam.segment.assert_not_called()
+    sam.prompt_fallback = True
+    cube, = daemon.probe_3d(text="cube")
+    sam.segment.assert_called_once_with(frame, expected_labels=["cube"])
+    assert cube.label == "cube" and daemon.query_labels == ["cube"]
+    assert sam.default_prompts == ["plate", "cube"]
+
+
+def test_probe_3d_without_prompt_api_uses_requested_or_registered_labels() -> None:
+    frame, det = _probe_frame("agentview")
+    segmenter = Mock(spec=MaskSegmenter)
+    segmenter.segment.return_value = [det]
+    daemon = PerceptionDaemon(MockRobotHAL(), segmenter=segmenter, table_z=.1, expected_labels=["plate"])
+    cube, = daemon.probe_3d(frame=frame, text="cube")
+    segmenter.segment.assert_called_once_with(frame, expected_labels=["cube"])
+    again, = daemon.probe_3d(frame=frame, point_uv=(80., 60.))
+    segmenter.segment.assert_called_with(frame, expected_labels=["plate", "cube"])
+    assert again.obj_id == cube.obj_id
 
 
 def test_measure_once_sync_baseline_helper() -> None:

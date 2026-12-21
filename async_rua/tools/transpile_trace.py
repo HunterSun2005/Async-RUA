@@ -102,7 +102,7 @@ def _mode(point, objects):
     return "center"
 
 
-def _motions(trace):
+def _motions(trace, *, indexed=False):
     """Normalize relative motion using the TCP immediately before the RPC."""
     snapshots = trace["snapshots"]
     indices = [s.get("rpc_index", j) for j, s in enumerate(snapshots)]
@@ -144,7 +144,8 @@ def _motions(trace):
                 name = "open" if value == "open" else "close"
             else:
                 raise ValueError("invalid gripper opening")
-        yield name, args, snap, measured, rpc.get("holding")
+        motion = name, args, snap, measured, rpc.get("holding")
+        yield (i, *motion) if indexed else motion
         measured = None
 
 
@@ -154,6 +155,10 @@ def _waypoint(args):
     # places in mm. Use the round-trip representation for fractional values.
     mm = (float(x) * 1000 for x in args["xyz"])
     point = ",".join(str(int(v)) if v.is_integer() else repr(v) for v in mm)
+    return f"move(xyz({point}),{_orientation(args)})"
+
+
+def _orientation(args):
     if args["pitch"] == 90 and args["roll"] == 0:
         orientation = f'yaw={round(args["yaw"]*10)}'
     else:
@@ -162,7 +167,7 @@ def _waypoint(args):
         angles = [args["yaw"], args["pitch"], args["roll"]]
         quat = Rotation.from_euler("ZYX", angles, degrees=True).as_quat()
         orientation = "q=(" + ",".join(f"{x:.9f}" for x in quat) + ")"
-    return f"move(xyz({point}),{orientation})"
+    return orientation
 
 
 def _ast_number(node: ast.expr) -> float | int:

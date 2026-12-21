@@ -7,23 +7,28 @@ import random
 import time
 from collections import Counter
 from dataclasses import replace
+from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
-from async_rua.context_manager.kv_prompt_v3 import AppendOnlyContextManagerV3
-from async_rua.contracts.mocks import MockEventRecorder, MockRobotHAL
-from async_rua.contracts.types import ActionCommand, CommandResult, InFlightStatus, SceneObject, now_ns
+from async_rua.context_manager.kv_prompt_v3 import PROTOCOL, AppendOnlyContextManagerV3
+from async_rua.contracts.mocks import MockEventRecorder, MockInferenceClient, MockRobotHAL
+from async_rua.contracts.types import ActionCommand, CommandResult, InFlightStatus, SceneObject, TaskSpec, now_ns
 from async_rua.contracts.types_v3 import BoundTarget, CommitConditions, PlanSegment, SceneObjectV3
 from async_rua.flush_guard.epoch_guard_v3 import (
     EpochFlushGuardV3, PredicateBarrierGate, format_aggregated_flush,
 )
+from async_rua.perception_daemon import Detection2D, PerceptionDaemon, Sam3Segmenter
 from async_rua.perception_daemon.geometry_3d import FusedObservation3D
 from async_rua.perception_daemon.object_registry import ObjectRegistry
 from async_rua.primitives.library import validate_primitive_args
+from async_rua.runner import RunnerConfig
 from async_rua.scheduler.action_line_parser import (
     ActionLineParseError, StreamingActionLineAccumulator, parse_action_line, parse_action_lines,
 )
-from async_rua.scheduler.streaming_engine import DeadlineTrigger, LateBinder, StreamingEngineV3
+from async_rua.scheduler.episode_v3 import StreamingEpisode
+from async_rua.scheduler.streaming_engine import BindingError, DeadlineTrigger, LateBinder, StreamingEngineV3
 
 
 def _object(key="o1", x=.44):
@@ -170,6 +175,8 @@ def test_action_line_parser_and_streaming_dispatch():
 
 
 def test_append_only_kv_v3_prefix_immutability():
+    assert "xyz(443,-129,60)" not in PROTOCOL
+    assert "Never guess raw xyz() coordinates" in PROTOCOL
     obj = _object()
     ctx = AppendOnlyContextManagerV3("pick cup A", [obj], [b"first"])
     other = AppendOnlyContextManagerV3("stack cube B", [], [b"second"])
@@ -316,6 +323,104 @@ def test_deadline_quantiles_and_late_binding():
     hal.step(250)
     engine.tick()
     assert engine.guard.last_flush_event.level == "L1_SOFT_HOLD" and len(hal.dispatched) == 1
+
+
+def _agent_frame_512():
+    frame = MockRobotHAL().get_rgbd_frames()["agentview"]
+    cal = replace(frame.calibration, width=512, height=512, fx=512., fy=512., cx=255.5, cy=255.5)
+    return replace(frame, calibration=cal, frame_seq=19, rgb=np.zeros((512, 512, 3), np.uint8),
+                   depth=np.ones((512, 512), np.float32), robot_mask=np.zeros((512, 512), bool))
+
+
+@pytest.mark.parametrize("cam", ["agentview", "agent"])
+def test_pixel_binding_uses_sent_pixel_centers_and_bounds(cam):
+    frame = _agent_frame_512()
+    key = ("agentview", 19)
+    sizes = {key: (384, 384)}
+    binder = LateBinder(frames={key: frame}, frame_sizes=sizes)
+    ref = parse_action_line(f"move(px({cam},100,200,f=19))").ref
+    target = binder._pixel(ref, frame.monotonic_ns)
+    assert target.xyz_m == pytest.approx(((134-255.5)/512, (255.5-267)/512, 0.))
+    edge = binder._pixel(replace(ref, u=383, v=383), frame.monotonic_ns)
+    assert edge.xyz_m == pytest.approx((255.5/512, -255.5/512, 0.))
+    for invalid in (replace(ref, u=384), replace(ref, v=384), replace(ref, frame_seq=20)):
+        with pytest.raises(BindingError, match="ref_ambiguous"):
+            binder._pixel(invalid, frame.monotonic_ns)
+    frame.robot_mask[267, 134] = True
+    with pytest.raises(BindingError, match="ref_ambiguous"):
+        binder._pixel(ref, frame.monotonic_ns)
+    sizes[key] = (512, 512)
+    native = binder._pixel(ref, frame.monotonic_ns)
+    assert native.xyz_m == pytest.approx(((100-255.5)/512, (255.5-200)/512, 0.))
+    sizes.clear()
+    assert binder._pixel(ref, frame.monotonic_ns) == native
+
+
+@pytest.fixture
+def probe_episode():
+    hal = _StepHAL()
+    sam = Mock(spec=Sam3Segmenter, default_prompts=[])
+    frame = _agent_frame_512()
+    daemon = PerceptionDaemon(hal, segmenter=sam)
+    daemon.latest_frames = Mock(return_value={"agentview": frame})
+    episode = StreamingEpisode(hal, EpochFlushGuardV3(hal), daemon, MockInferenceClient(),
+                               MockEventRecorder(), TaskSpec("test", "find bowl", [], {}), RunnerConfig())
+    engine = _engine(hal, guard=episode.guard, binder=episode.binder, handlers={"probe": episode._observe})
+    return episode, engine, sam, frame
+
+
+def test_episode_probe_refreshes_scene_and_binder_from_text_and_cached_pixel(probe_episode):
+    episode, engine, sam, frame = probe_episode
+    cup = np.zeros_like(frame.depth, bool)
+    cup[230:270, 100:140] = True
+    bowl = np.zeros_like(frame.depth, bool)
+    bowl[247:287, 354:394] = True
+    frame.depth[cup | bowl] = .94
+    sam.segment_prompt.return_value = [Detection2D("cup", cup, .95, (1., 0., 0.))]
+    _, seqs = episode._images("S2", initial=True)
+    assert seqs == {"agentview": 19} and episode.frame_sizes == {("agentview", 19): (384, 384)}
+    engine.feed(engine.begin_turn(), 'probe(q="cup")', complete=True)
+    sam.segment_prompt.assert_called_once_with(frame, text="cup")
+    assert [(o.short_id, o.label) for o in episode.scene] == [("o1", "cup")]
+    engine.feed(engine.begin_turn(), "probe(o1.rim)", complete=True)
+    sam.segment_prompt.assert_called_with(frame, text="cup")
+    assert sam.segment_prompt.call_count == 2
+
+    # The current camera has advanced, but the click refers to the image sent earlier.
+    episode.perception.latest_frames.return_value = {"agentview": replace(frame, frame_seq=20)}
+    sam.segment_prompt.return_value = [Detection2D("point", bowl, .93, (0., 0., 1.))]
+    engine.feed(engine.begin_turn(), 'probe(px(agent,280,200,f=19),q="bowl")', complete=True)
+    sam.segment_prompt.assert_called_with(frame, points=[(374, 267)], labels=[1])
+    assert episode.vision == "S2" and episode.binder.registry is episode.scene
+    assert {o.short_id: o.label for o in episode.scene} == {"o1": "cup", "o2": "bowl"}
+    assert all(o.status == "tracked" for o in episode.scene)
+    move = PlanSegment("s", "p", 1, 0, "move", "T1_BLENDABLE", parse_action_line("move(o2.top)").ref)
+    target = episode.binder.bind(move, episode.hal.get_state())
+    assert episode.ids[target.target_id] == "o2"
+    assert target.xyz_m[2] == pytest.approx(.06)
+
+    engine.feed(engine.begin_turn(), "probe(o99)", complete=True)
+    assert episode.perception.get_stats()["keyframe_requests"] == 1
+
+
+def test_episode_probe_pixel_falls_back_to_latest_after_cache_eviction(probe_episode):
+    episode, engine, sam, frame = probe_episode
+    sam.segment_prompt.return_value = []
+    for seq in range(19, 28):
+        latest = replace(frame, frame_seq=seq)
+        episode.perception.latest_frames.return_value = {"agentview": latest}
+        episode._images("S1")
+    assert episode.frames.keys() == episode.frame_sizes.keys()
+    assert len(episode.frames) == 8 and ("agentview", 19) not in episode.frame_sizes
+    assert episode.frame_sizes["agentview", 27] == (256, 256)
+    engine.feed(engine.begin_turn(), "probe(px(agent,100,200,f=19))", complete=True)
+    sam.segment_prompt.assert_called_once_with(latest, points=[(200, 400)], labels=[1])
+    turn = engine.begin_turn(frame_seqs={"agentview": 26})
+    engine.feed(turn, "probe(px(agent,100,200))", complete=True)
+    assert sam.segment_prompt.call_args.args[0] is episode.frames["agentview", 26]
+    engine.feed(engine.begin_turn(), "probe(px(agent,256,200,f=27))", complete=True)
+    assert sam.segment_prompt.call_count == 2
+    assert episode.perception.get_stats()["keyframe_requests"] == 1
 
 
 def test_discarded_inference_is_excluded_and_never_committed():

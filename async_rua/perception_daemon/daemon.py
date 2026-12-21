@@ -17,7 +17,7 @@ import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterator, Literal, Optional, Sequence
 
 import cv2
@@ -643,6 +643,91 @@ class PerceptionDaemon:
                 return list(self.registry.get_objects()), 0
             return copy.deepcopy(self._latest_objects), int(self._latest_perception_ns)
 
+    def probe_3d(
+        self,
+        *,
+        text: Optional[str] = None,
+        point_uv: Optional[tuple[float, float]] = None,
+        cam_name: str = "agentview",
+        frame: Optional[RGBDFrame] = None,
+        label: Optional[str] = None,
+    ) -> list[SceneObject]:
+        """Segment one RGB-D frame, refresh the scene and return the measured tracks."""
+        if cam_name == "agent":
+            cam_name = "agentview"
+        if frame is None:
+            frames = self.latest_frames()
+            frame = frames.get(cam_name) or next(iter(frames.values()), None)
+        if frame is None:
+            return []
+
+        with self._tick_lock:
+            state = self._hal.get_state()
+            ts_ns = int(frame.monotonic_ns)
+            segmenter = self._segmenter
+            lease = self._gpu_lease if self.config.segmenter_backend == "sam3" else None
+            if lease and not lease.may_submit(urgent=True, reserve=True):
+                return []
+            try:
+                if point_uv is not None and hasattr(segmenter, "segment_prompt"):
+                    dets = segmenter.segment_prompt(frame, points=[point_uv], labels=[1])
+                    point_label = label or text
+                    if point_label:
+                        dets = [replace(det, label=point_label) for det in dets]
+                elif text and hasattr(segmenter, "segment_prompt"):
+                    dets = segmenter.segment_prompt(frame, text=text)
+                    if not dets and getattr(segmenter, "prompt_fallback", False):
+                        dets = segmenter.segment(frame, expected_labels=[text])
+                else:
+                    dets = segmenter.segment(frame, expected_labels=[text] if text else self.query_labels)
+            finally:
+                if lease:
+                    lease.release()
+
+            table_z = self.config.table_z
+            held_label = self._held_object_label(state, table_z=table_z)
+            held_masks = self._held_masks({frame.cam_name: frame}, state, table_z)
+            views = self._lift_detections(
+                frame.cam_name, frame, dets, held_masks.get(frame.cam_name), held_label
+            )
+            fused = fuse_multiview_detections(
+                views, table_z=table_z, robot_state=state, existing_objects=self.registry.get_objects()
+            )
+            updated = self.registry.upsert_observations(fused, ts_ns, robot_state=state)
+
+            with self._lock:
+                if text:
+                    if self._expected_labels is None:
+                        self._expected_labels = []
+                    if text not in self._expected_labels:
+                        self._expected_labels.append(text)
+                    if isinstance(segmenter, Sam3Segmenter) and text not in segmenter.default_prompts:
+                        segmenter.default_prompts.append(text)
+                self._latest_objects = list(self.registry.get_objects(now_ts_ns=ts_ns))
+                self._latest_perception_ns = max(self._latest_perception_ns + 1, ts_ns)
+                self._perception_buffer.append(
+                    (self._latest_perception_ns, copy.deepcopy(self._latest_objects))
+                )
+                if self._latest_objects:
+                    self._seeded.set()
+                if self._recorder is not None:
+                    try:
+                        self._recorder.record(
+                            "perception", "probe_3d", self._current_epoch_id(),
+                            {
+                                "capture_monotonic_ns": ts_ns,
+                                "camera": frame.cam_name,
+                                "frame_seq": frame.frame_seq,
+                                "text": text,
+                                "point_uv": point_uv,
+                                "label": label,
+                                "obj_ids": [obj.obj_id for obj in updated],
+                            },
+                        )
+                    except Exception:
+                        logger.exception("Failed to record 3D probe")
+            return updated
+
     def get_snapshot(self, epoch_id: int) -> WorldSnapshot:
         """Assemble a <= 30 ms monotonic-clock-aligned atomic `WorldSnapshot`."""
         live_state = self._hal.get_state()
@@ -1026,70 +1111,8 @@ class PerceptionDaemon:
             fast_t0 = time.perf_counter()
             tracker_ms_accum = 0.0
 
-            # Held-object occlusion masks (pixels of what the gripper holds)
             held_label = self._held_object_label(robot_state, table_z=table_z)
-            held_masks: dict[str, Optional[np.ndarray]] = {}
-            if self.config.held_object_masking and robot_state.is_holding_object:
-                for cam_name, frame in segmentable_frames.items():
-                    try:
-                        held_masks[cam_name] = build_held_object_mask(
-                            frame,
-                            robot_state,
-                            held_radius_m=self.config.held_radius_m,
-                            depth_margin_m=self.config.held_depth_margin_m,
-                            table_z=table_z,
-                        )
-                    except Exception as exc:  # pragma: no cover - defensive
-                        logger.debug("held mask failed for %s: %s", cam_name, exc)
-                        held_masks[cam_name] = None
-
-            def _lift_detections(
-                cam_name: str, frame: RGBDFrame, dets_2d: Sequence[Detection2D]
-            ) -> list[ViewDetection3D]:
-                rm = frame.robot_mask
-                held = held_masks.get(cam_name)
-                held_sel = held
-                if held is not None and rm is not None:
-                    held_sel = held & ~np.asarray(rm, dtype=bool)
-                held_idx = self._select_held_detection(dets_2d, held_sel, held_label)
-                if held_idx is not None and self._latched_held_label is None:
-                    self._latched_held_label = dets_2d[held_idx].label
-                held_excl = held
-                if held_excl is not None and held_idx is not None:
-                    det_mask = np.asarray(dets_2d[held_idx].mask, dtype=bool)
-                    if det_mask.shape == held_excl.shape and np.any(det_mask):
-                        det_dilated = cv2.dilate(
-                            det_mask.astype(np.uint8), np.ones((3, 3), np.uint8)
-                        ).astype(bool)
-                        held_excl = held_excl & det_dilated
-                eff_mask = rm
-                if held_excl is not None and np.any(held_excl):
-                    eff_mask = held_excl if rm is None else (np.asarray(rm, dtype=bool) | held_excl)
-                cam_origin = np.asarray(frame.calibration.extrinsic_c2w, dtype=np.float64)[:3, 3]
-                cam_dets: list[ViewDetection3D] = []
-                for i, det in enumerate(dets_2d):
-                    # The held object itself is measured with the robot mask only; everything else
-                    # (plates / tables beneath it) excludes the held object's pixels as well.
-                    excl = rm if i == held_idx else eff_mask
-                    pts = back_project_mask(det.mask, frame.depth, frame.calibration, robot_mask=excl)
-                    if len(pts) == 0:
-                        continue
-                    ring_z = estimate_surrounding_ring_z(
-                        det.mask, frame.depth, frame.calibration, robot_mask=eff_mask
-                    )
-                    cam_dets.append(
-                        ViewDetection3D(
-                            cam_name=cam_name,
-                            label=det.label,
-                            score=det.score,
-                            color_rgb=det.color_rgb,
-                            points_world=pts,
-                            camera_origin=cam_origin,
-                            ring_z=ring_z,
-                            area_px=det.area,
-                        )
-                    )
-                return cam_dets
+            held_masks = self._held_masks(segmentable_frames, robot_state, table_z)
 
             # Segment and back-project each visible (non-blacked-out) camera view
             keyframe_dets: dict[str, list[Detection2D]] = {}
@@ -1109,7 +1132,7 @@ class PerceptionDaemon:
                     return []
                 if tracker is not None:
                     keyframe_dets[cam_name] = list(dets_2d)
-                return _lift_detections(cam_name, frame, dets_2d)
+                return self._lift_detections(cam_name, frame, dets_2d, held_masks.get(cam_name), held_label)
 
             view_detections: list[ViewDetection3D] = []
             lease = self._gpu_lease if not fast_mode and self.config.segmenter_backend == "sam3" else None
@@ -1123,7 +1146,9 @@ class PerceptionDaemon:
                         tt0 = time.perf_counter()
                         dets_2d = tracker.track_frame(cam_name, frame, robot_mask=frame.robot_mask)
                         tracker_ms_accum += (time.perf_counter() - tt0) * 1000.0
-                        view_detections.extend(_lift_detections(cam_name, frame, dets_2d))
+                        view_detections.extend(self._lift_detections(
+                            cam_name, frame, dets_2d, held_masks.get(cam_name), held_label
+                        ))
                 elif self._parallel_cameras and len(segmentable_frames) > 1:
                     executor = self._get_camera_executor(len(segmentable_frames))
                     futures = [
@@ -1384,6 +1409,78 @@ class PerceptionDaemon:
             tracker.update_from_keyframe(cam_name, frame, dets, world_objects=world_objs)
         with self._lock:
             self._stats["slow_keyframe_ticks"] += 1
+
+    def _held_masks(
+        self, segmentable_frames: dict[str, RGBDFrame], robot_state: RobotState, table_z: float
+    ) -> dict[str, Optional[np.ndarray]]:
+        held_masks: dict[str, Optional[np.ndarray]] = {}
+        if self.config.held_object_masking and robot_state.is_holding_object:
+            for cam_name, frame in segmentable_frames.items():
+                try:
+                    held_masks[cam_name] = build_held_object_mask(
+                        frame,
+                        robot_state,
+                        held_radius_m=self.config.held_radius_m,
+                        depth_margin_m=self.config.held_depth_margin_m,
+                        table_z=table_z,
+                    )
+                except Exception as exc:  # pragma: no cover - defensive
+                    logger.debug("held mask failed for %s: %s", cam_name, exc)
+                    held_masks[cam_name] = None
+        return held_masks
+
+    def _lift_detections(
+        self,
+        cam_name: str,
+        frame: RGBDFrame,
+        dets_2d: Sequence[Detection2D],
+        held: Optional[np.ndarray],
+        held_label: Optional[str],
+    ) -> list[ViewDetection3D]:
+        """Back-project a single camera's masks for both tracking ticks and targeted probes."""
+        rm = frame.robot_mask
+        held_sel = held
+        if held is not None and rm is not None:
+            held_sel = held & ~np.asarray(rm, dtype=bool)
+        held_idx = self._select_held_detection(dets_2d, held_sel, held_label)
+        if held_idx is not None and self._latched_held_label is None:
+            self._latched_held_label = dets_2d[held_idx].label
+        held_excl = held
+        if held_excl is not None and held_idx is not None:
+            det_mask = np.asarray(dets_2d[held_idx].mask, dtype=bool)
+            if det_mask.shape == held_excl.shape and np.any(det_mask):
+                det_dilated = cv2.dilate(
+                    det_mask.astype(np.uint8), np.ones((3, 3), np.uint8)
+                ).astype(bool)
+                held_excl = held_excl & det_dilated
+        eff_mask = rm
+        if held_excl is not None and np.any(held_excl):
+            eff_mask = held_excl if rm is None else (np.asarray(rm, dtype=bool) | held_excl)
+        cam_origin = np.asarray(frame.calibration.extrinsic_c2w, dtype=np.float64)[:3, 3]
+        cam_dets: list[ViewDetection3D] = []
+        for i, det in enumerate(dets_2d):
+            # The held object itself is measured with the robot mask only; everything else
+            # (plates / tables beneath it) excludes the held object's pixels as well.
+            excl = rm if i == held_idx else eff_mask
+            pts = back_project_mask(det.mask, frame.depth, frame.calibration, robot_mask=excl)
+            if len(pts) == 0:
+                continue
+            ring_z = estimate_surrounding_ring_z(
+                det.mask, frame.depth, frame.calibration, robot_mask=eff_mask
+            )
+            cam_dets.append(
+                ViewDetection3D(
+                    cam_name=cam_name,
+                    label=det.label,
+                    score=det.score,
+                    color_rgb=det.color_rgb,
+                    points_world=pts,
+                    camera_origin=cam_origin,
+                    ring_z=ring_z,
+                    area_px=det.area,
+                )
+            )
+        return cam_dets
 
     def _held_object_label(
         self, robot_state: RobotState, *, table_z: float = 0.0

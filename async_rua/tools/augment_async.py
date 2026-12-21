@@ -29,6 +29,14 @@ RATIOS = dict(lookahead_resample=.35, post_t2_spec=.15, heartbeat_keep=.12,
               flush_recovery=.20, longtail_robustness=.18)
 
 
+RATIOS_V2 = dict(lookahead_resample=.25, post_t2_spec=.12, heartbeat_keep=.08,
+                 flush_recovery=.15, longtail_robustness=.10,
+                 px_missing_target=.18, probe_missing_target=.12)
+
+
+_MISSING_SLICES = {"px_missing_target", "probe_missing_target"}
+
+
 def _verified(ep):
     if ep.get("source") == OFFICIAL_SOURCE and (
             ep.get("split") != "eval" or ep.get("physics_verified") is not True):
@@ -158,7 +166,60 @@ def _move_clearance(active, ref_text, dz_mm):
     return f"move({','.join(parts)})"
 
 
-def _eligible(actions):
+def _missing_targets(actions, ep):
+    snaps = ep["snapshots"]
+    labels = {o.short_id: o.label.strip() for o in scene_objects(snaps[0])
+              if o.label and not o.label.strip().startswith("at (")}
+    pixels = {}
+    action_pixels = {}
+    referenced = {}
+    blocked_px = set()
+    for i, action in enumerate(actions):
+        oid = action.ref.obj_id if action.ref else None
+        if not oid:
+            continue
+        referenced[oid] = labels.get(oid, "")
+        s = ep["snapshot_indices"][i]
+        snap = snaps[s]
+        rpc = ep["rpc_indices"][i] if "rpc_indices" in ep else snap.get("rpc_index", s)
+        hit = None
+        obj_px = None
+        for source in (snap, snaps[0]):
+            if hit is None:
+                hit = source.get("rpc_pixel_hits", {}).get(str(rpc))
+            if obj_px is None:
+                obj_px = source.get("pixels", {}).get("agentview", {}).get(oid)
+        if hit is not None:
+            uv = [hit["u"], hit["v"]]
+            action_pixels[i] = (uv, True)
+            pixels.setdefault(oid, uv)
+        else:
+            if obj_px is not None:
+                action_pixels[i] = (obj_px, False)
+                pixels.setdefault(oid, obj_px)
+            if (action.ref.kind == "offset" and action.name != "move"
+                    and math.hypot(*action.ref.offset_mm[:2]) > 25):
+                blocked_px.add(oid)
+    clean_pixels = {oid: uv for oid, uv in pixels.items() if oid not in blocked_px}
+    return referenced, clean_pixels, action_pixels
+
+
+def _pixel_line(line, action, px, *, from_hit=False):
+    call = ast.parse(line, mode="eval").body
+    node = call.args[0] if call.args else next(k.value for k in call.keywords if k.arg == "ref")
+    if not from_hit and action.name == "move" and action.ref.kind == "offset":
+        # px cannot carry a reference offset. Keep the displacement on move.
+        off = action.args.get("off", (0, 0, 0))
+        total = tuple(x+y for x, y in zip(off, action.ref.offset_mm))
+        return _move_clearance(replace(action, args=dict(action.args, off=total)), px, 0)
+    return line[:node.col_offset] + px + line[node.end_col_offset:]
+
+
+def _without(scene, target):
+    return annotate_relations([replace(o, relations=[]) for o in scene if o.short_id != target])
+
+
+def _eligible(actions, *, ep=None, include_v2=False):
     kinds = ["longtail_robustness"]
     if any(a.tier == "T1_BLENDABLE" for a in actions[:-1]):
         kinds.append("lookahead_resample")
@@ -166,6 +227,12 @@ def _eligible(actions):
         kinds.append("post_t2_spec")
     if any(a.name in ("approach", "carry", "move") for a in actions):
         kinds.extend(("heartbeat_keep", "flush_recovery"))
+    if include_v2 and ep is not None:
+        labels, pixels, _ = _missing_targets(actions, ep)
+        if pixels:
+            kinds.append("px_missing_target")
+        if any(labels.values()):
+            kinds.append("probe_missing_target")
     return kinds
 
 
@@ -179,7 +246,7 @@ def augment_episode(ep, kind, *, seed=0, variant=0):
     rng = random.Random(f"{seed}/{ep['episode_id']}/{kind}/{variant}")
     lines, snaps = list(ep["lines"]), ep["snapshots"]
     actions = [parse_action_line(s) for s in lines]
-    if not actions or kind not in _eligible(actions):
+    if not actions or kind not in _eligible(actions, ep=ep, include_v2=kind in _MISSING_SLICES):
         raise ValueError(f"no eligible action for {kind}")
 
     def snapshot(i):
@@ -187,6 +254,14 @@ def augment_episode(ep, kind, *, seed=0, variant=0):
 
     objects = scene_objects(snaps[0])
     target = next((a.ref.obj_id for a in actions if a.ref and a.ref.obj_id), None)
+    action_pixels = {}
+    if kind in _MISSING_SLICES:
+        labels, pixels, action_pixels = _missing_targets(actions, ep)
+        choices = list(pixels) if kind == "px_missing_target" else [k for k, v in labels.items() if v]
+        if kind == "probe_missing_target" and variant % 2:
+            choices = [k for k in choices if k in pixels] or choices
+        target = choices[variant % len(choices)]
+        objects = _without(objects, target)
     pixel = snaps[0].get("pixels", {}).get("wrist", {}).get(target)
     articulated = any(a.name == "arc" for a in actions)
     masked = kind == "longtail_robustness" and variant % 3 == 2 and pixel and not articulated
@@ -200,6 +275,34 @@ def augment_episode(ep, kind, *, seed=0, variant=0):
     def chunks(start, end):
         for j in range(start, end, 3):
             pack.turn(lines[j:min(j+3, end)], snapshot(j))
+
+    if kind in _MISSING_SLICES:
+        seq = snaps[0].get("frame_seqs", {}).get("agentview", 0)
+        if target in pixels:
+            u, v = pixels[target]
+            px = f"px(agentview,{u},{v},f={seq})"
+        if kind == "probe_missing_target":
+            query = json.dumps(labels[target], ensure_ascii=False)
+            arg = px + "," if variant % 2 and target in pixels else ""
+            pack.turn([f"probe({arg}q={query})"], snaps[0], tier="S2", objects=objects,
+                      note=f"agentview f={seq} target not in scene table")
+            pack.turn(lines[:2], snaps[0], tier="S2", note=f"probe discovered {target}")
+            chunks(2, len(lines))
+        else:
+            last = 0
+            for i, action in enumerate(actions):
+                if action.ref and action.ref.obj_id == target:
+                    (u_i, v_i), from_hit = action_pixels.get(i, (pixels[target], False))
+                    px_i = f"px(agentview,{u_i},{v_i},f={seq})"
+                    lines[i] = _pixel_line(lines[i], action, px_i, from_hit=from_hit)
+                    last = i
+            for j in range(0, last+1, 3):
+                snap = snaps[0] if not j else snapshot(j)
+                pack.turn(lines[j:min(j+3, last+1)], snap, objects=_without(scene_objects(snap), target),
+                          tier="S0" if j else "S2",
+                          note="" if j else f"agentview f={seq} target not in scene table")
+            chunks(last+1, len(lines))
+        return pack.result(kind, variant)
 
     if kind == "longtail_robustness":
         if articulated:
@@ -298,7 +401,7 @@ def augment_dataset(source, output, *, seed=0, ratios=None, all_slices=False, su
     if len({Path(source).resolve(), Path(output).resolve(), summary.resolve()}) != 3:
         raise ValueError("input, output and stats paths must be distinct")
     ratios = RATIOS if ratios is None else ratios
-    if (not ratios or set(ratios)-set(RATIOS) or any(not math.isfinite(v) or v < 0 for v in ratios.values())
+    if (not ratios or set(ratios)-set(RATIOS_V2) or any(not math.isfinite(v) or v < 0 for v in ratios.values())
             or not sum(ratios.values())):
         raise ValueError("invalid augmentation weights")
     rng = random.Random(seed)
@@ -313,7 +416,8 @@ def augment_dataset(source, output, *, seed=0, ratios=None, all_slices=False, su
             if not _verified(ep):
                 skipped += 1
                 continue
-            eligible = _eligible([parse_action_line(s) for s in ep["lines"]])
+            eligible = _eligible([parse_action_line(s) for s in ep["lines"]], ep=ep,
+                                 include_v2=bool(set(ratios)-set(RATIOS)))
             choices = [k for k in eligible if ratios.get(k, 0)]
             if not choices:
                 skipped += 1

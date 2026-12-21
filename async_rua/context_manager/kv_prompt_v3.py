@@ -18,7 +18,8 @@ PROTOCOL = """Output 1-3 Action-Line calls, one per line. Optional first line re
 No prose, assignments, control flow or imports. Lengths in mm, yaw integers in
 tenths of a degree, floating yaw in degrees. References: o1.rim, o1.top,
 o1.rim+(0,-15,70)@obj (base/obj/feature/tool), g7, mid(o3,o4),
-px(wrist,428,316,f=19), xyz(443,-129,60), here.
+px(wrist,184,126,f=19), here.
+Never guess raw xyz() coordinates; ground targets with oX.rim/top/center (or offsets), mid(oX,oY), px(agentview|wrist,u,v,f=seq), here, or probe(q="label")/probe(px(...)).
 T0 keep() look("agent"|"wrist") probe(ref,q="label") wait(ms) done("ok")
 T1 approach(ref,dz=80,yaw=0,servo=1) move(ref,off=(0,0,0),yaw=0) lift(dz=120)
 carry(ref,dz=100,clear=150) arc(ref,deg=45,axis="z")

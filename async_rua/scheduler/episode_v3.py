@@ -37,9 +37,10 @@ class StreamingEpisode:
         self.client, self.recorder, self.task, self.cfg = client, recorder, task, cfg
         self.ids: dict[str, str] = {}
         self.frames = {}
+        self.frame_sizes: dict[tuple[str, int], tuple[int, int]] = {}
         self.scene = []
         self.scene_ns = -1
-        self.binder = LateBinder(frames=self.frames)
+        self.binder = LateBinder(frames=self.frames, frame_sizes=self.frame_sizes)
         self.refiner = WristRefiner()
         self.next_servo_ns = 0
         self.engine: StreamingEngineV3
@@ -88,16 +89,43 @@ class StreamingEpisode:
         for cam in cam_order:
             frame = frames[cam]
             self.frames[cam, frame.frame_seq] = frame
+            self.frame_sizes[cam, frame.frame_seq] = (size, size)
             seqs[cam] = frame.frame_seq
             images.append(self._encode_resized_jpeg(frame, size))
         # Keep a few turns of frame identities for queued, late-bound pixel references.
         while len(self.frames) > 8:
-            del self.frames[next(iter(self.frames))]
+            key = next(iter(self.frames))
+            del self.frames[key]
+            self.frame_sizes.pop(key, None)
         return images, seqs
 
     def _observe(self, seg: PlanSegment, cmd: ActionCommand) -> CommandResult:
         if seg.name == "probe":
-            self.perception.request_keyframe()
+            ref = seg.ref
+            query = seg.args.get("q")
+            if ref is not None and ref.kind == "pixel":
+                cam = "agentview" if ref.cam == "agent" else ref.cam
+                frame = self.frames.get((cam, ref.frame_seq))
+                if frame is None:
+                    frame = self.perception.latest_frames().get(cam)
+                try:
+                    if frame is None:
+                        raise BindingError("ref_ambiguous")
+                    point = self.binder.native_pixel(ref, frame)
+                except BindingError:
+                    self.perception.request_keyframe()
+                else:
+                    self.perception.probe_3d(point_uv=point, cam_name=cam, frame=frame, label=query)
+            else:
+                if not query and ref is not None and ref.obj_id:
+                    obj = next((o for o in self.scene if ref.obj_id in (o.short_id, o.obj_id)), None)
+                    if obj is not None:
+                        query = obj.label
+                if query:
+                    self.perception.probe_3d(text=query, cam_name="agentview")
+                else:
+                    self.perception.request_keyframe()
+            self._refresh()
         self.vision = "S1" if seg.args.get("cam") == "wrist" else "S2"
         return CommandResult(cmd.cmd_id, cmd.epoch_id, "completed")
 

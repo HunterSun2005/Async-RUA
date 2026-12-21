@@ -150,11 +150,13 @@ class LateBinder:
     def __init__(self, registry: Registry = (), *, aliases: Mapping[str, str] | None = None,
                  geometry: Mapping[str, BoundTarget | XYZ] | None = None,
                  frames: Mapping[tuple[str, int], RGBDFrame] | None = None,
+                 frame_sizes: Mapping[tuple[str, int], tuple[int, int]] | None = None,
                  clock_ns: Callable[[], int] = now_ns):
         self.registry = registry
         self.aliases = dict(aliases or {})
         self.geometry = geometry if geometry is not None else {}
         self.frames = frames if frames is not None else {}
+        self.frame_sizes = frame_sizes if frame_sizes is not None else {}
         self.clock = clock_ns
 
     def _object(self, key: str) -> SceneObjectV3:
@@ -169,13 +171,33 @@ class LateBinder:
             raise BindingError("ref_ambiguous")
         return obj if isinstance(obj, SceneObjectV3) else SceneObjectV3.from_v1(obj, short_id=key)
 
-    def _pixel(self, ref: RefSpec, ts: int) -> BoundTarget:
-        frame = self.frames.get((ref.cam, ref.frame_seq))
+    def native_pixel(self, ref: RefSpec, frame: RGBDFrame) -> tuple[int, int]:
+        """Map a pixel center in the sent image to the corresponding depth pixel."""
+        size = self.frame_sizes.get((ref.cam, frame.frame_seq))
+        if size is None and ref.cam == "agent":
+            size = self.frame_sizes.get(("agentview", frame.frame_seq))
+        depth_h, depth_w = frame.depth.shape[:2]
+        sent_w, sent_h = size or (depth_w, depth_h)
         u, v = ref.u, ref.v
-        if (not frame or ref.frame_seq is None or frame.frame_seq != ref.frame_seq
-                or frame.cam_name != ref.cam or u is None or v is None
-                or not 0 <= u < frame.depth.shape[1] or not 0 <= v < frame.depth.shape[0]):
+        if u is None or v is None or not 0 <= u < sent_w or not 0 <= v < sent_h:
             raise BindingError("ref_ambiguous")
+        if (sent_w, sent_h) == (depth_w, depth_h):
+            return u, v
+        return (
+            min(depth_w - 1, max(0, round((u + 0.5) * depth_w / sent_w - 0.5))),
+            min(depth_h - 1, max(0, round((v + 0.5) * depth_h / sent_h - 0.5))),
+        )
+
+    def _pixel(self, ref: RefSpec, ts: int) -> BoundTarget:
+        if ref.cam is None or ref.frame_seq is None:
+            raise BindingError("ref_ambiguous")
+        cam = "agentview" if ref.cam == "agent" else ref.cam
+        frame = self.frames.get((ref.cam, ref.frame_seq))
+        if frame is None and cam != ref.cam:
+            frame = self.frames.get((cam, ref.frame_seq))
+        if frame is None or frame.frame_seq != ref.frame_seq or frame.cam_name not in (ref.cam, cam):
+            raise BindingError("ref_ambiguous")
+        u, v = self.native_pixel(ref, frame)
         patch = frame.depth[max(0, v-1):v+2, max(0, u-1):u+2]
         if frame.robot_mask is not None and frame.robot_mask[v, u]:
             raise BindingError("ref_ambiguous")
@@ -494,7 +516,10 @@ class StreamingEngineV3:
             c.require_holding = True
         ref = line.ref
         if ref and ref.kind == "pixel" and ref.frame_seq is None:
-            ref = replace(ref, frame_seq=turn.frame_seqs.get(ref.cam))
+            seq = turn.frame_seqs.get(ref.cam)
+            if seq is None and ref.cam == "agent":
+                seq = turn.frame_seqs.get("agentview")
+            ref = replace(ref, frame_seq=seq)
         seg = PlanSegment(make_id("s"), turn.plan_id, turn.epoch_id, len(turn.lines)-1,
                           line.name, line.tier, ref, line.args, conditions=c,
                           conditioned_on=c.parent_seg_id, proposed_ns=self.clock(),
