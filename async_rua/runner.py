@@ -360,7 +360,15 @@ class AsyncRUARunner:
         cfg = self.config
         recorder = self._make_recorder(task.task_id, mode)
         make_guard = EpochFlushGuardV3.for_libero if self._is_libero_hal() else EpochFlushGuardV3
-        guard = make_guard(self.hal, recorder)
+        guard_kwargs: dict[str, Any] = {}
+        hal_guard_overrides = getattr(self.hal, "guard_overrides", None)
+        if isinstance(hal_guard_overrides, dict):
+            guard_kwargs.update(hal_guard_overrides)
+        else:
+            hal_ws = getattr(self.hal, "workspace_bounds", None)
+            if hal_ws is not None:
+                guard_kwargs["workspace_bounds"] = hal_ws
+        guard = make_guard(self.hal, recorder, **guard_kwargs)
         self._last_flush_guard = guard
         self._last_sandbox_runner = None
         lease = GpuLease()

@@ -284,6 +284,12 @@ _VISUAL_CONTAINER_FALLBACKS: dict[str, tuple[str, ...]] = {
     "ramekin": ("small bowl", "cup", "bowl"),
     "caddy": ("basket", "container", "tray"),
     "coaster": ("pad", "mat"),
+    # Industrial / CAD tabletop parts
+    "cover": ("white box", "white block", "block"),
+    "lid": ("white box", "white block", "block"),
+    "cap": ("white box", "white block", "block"),
+    "fixture": ("grey box", "gray box", "metal box", "block"),
+    "jig": ("grey box", "gray box", "metal box", "block"),
 }
 
 _BARE_ADJECTIVES: frozenset[str] = frozenset(
