@@ -8,9 +8,15 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from typing import Any, Callable, Optional
+import math
+from dataclasses import dataclass, replace
+from itertools import combinations
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 import numpy as np
+
+from async_rua.sim_wallclock._multi_arm_control import _ActiveMotion, _Channel, _MultiArmControl
+from async_rua.sim_wallclock.multi_arm_view import _select_frames, _wrist_alias
 
 from .types import (
     ActionCommand,
@@ -379,3 +385,156 @@ class MockEventRecorder:
 
     def get_events(self) -> list[RecordEvent]:
         return list(self._events)
+
+
+@dataclass(kw_only=True)
+class _MockArm(_Channel):
+    xyz: np.ndarray
+    quat: np.ndarray
+
+
+class MockMultiArmHAL(_MultiArmControl[_MockArm]):
+    """Deterministic Cartesian HAL. step() and waits advance all arms on one virtual clock."""
+
+    clock_mode = "eval_pause_idle"
+
+    def __init__(
+        self,
+        arm_ids: tuple[str, ...] = ("left", "right"),
+        *,
+        initial_positions: Optional[Mapping[str, Sequence[float]]] = None,
+        default_arm_id: str = "left",
+        min_inter_arm_dist_m: float = 0.05,
+        close_approach_dist_m: float = 0.02,
+        control_hz: float = 100.0,
+        speed_mps: float = 0.5,
+    ) -> None:
+        positions = initial_positions or {}
+        self._home = {
+            arm: self._clamp_tcp(arm, np.asarray(positions.get(arm, [-0.2 + 0.4 * i, 0, 0.3]), dtype=float))
+            for i, arm in enumerate(arm_ids)
+        }
+        super().__init__(
+            self._new_channels(), default_arm_id, 1 / control_hz, speed_mps, min_inter_arm_dist_m, close_approach_dist_m
+        )
+        self.running = False
+        self.goal_reached = False
+        self._last_distance = self._inter_arm_distance()
+        self._frame_seq = 0
+
+    def _new_channels(self) -> dict[str, _MockArm]:
+        return {
+            arm: _MockArm(arm_id=arm, xyz=pos.copy(), prev_tcp_pos=pos.copy(), quat=np.array([1.0, 0.0, 0.0, 0.0]))
+            for arm, pos in self._home.items()
+        }
+
+    def start(self) -> None:
+        self.running = True
+
+    def stop(self) -> None:
+        with self._lock:
+            self.running = False
+            self._abort_all_locked("stopped")
+
+    def reset(self, task_spec: Optional[TaskSpec] = None) -> RobotState:
+        with self._lock:
+            self._abort_all_locked("reset")
+            self._commands.clear()
+            self._channels = self._new_channels()
+            self._estop_latched = self.goal_reached = False
+            self._last_distance = self._inter_arm_distance()
+            return self.get_state()
+
+    def _measured_tip(self, arm_id: str) -> tuple[np.ndarray, np.ndarray]:
+        ch = self._channels[arm_id]
+        return ch.xyz, ch.quat
+
+    def _inter_arm_distance(self) -> Optional[float]:
+        return min(
+            (float(np.linalg.norm(a.xyz - b.xyz)) for a, b in combinations(self._channels.values(), 2)), default=None
+        )
+
+    def _build_state_locked(self, ch: _MockArm, ts: int) -> RobotState:
+        return RobotState(
+            monotonic_ns=ts,
+            eef_pose=ch.xyz.tolist() + ch.quat.tolist(),
+            eef_vel=ch.eef_vel.tolist(),
+            eef_speed_mps=float(np.linalg.norm(ch.eef_vel[:3])),
+            gripper_width=0.02 if ch.grip_goal == 0 else 0.08,
+            wrench_6d=[0.0] * 6,
+            in_flight_cmd=self._flight(ch),
+            is_holding_object=ch.grip_goal == 0,
+            motion_mode=ch.motion_mode,
+        )
+
+    def _plan_motion_locked(self, ch: _MockArm, cmd: ActionCommand, ts: int) -> _ActiveMotion:
+        args = cmd.args or {}
+        target = self._clamp_tcp(ch.arm_id, np.asarray(args.get("target_xyz", ch.xyz), dtype=float))
+        if cmd.name == "lift":
+            target[2] += float(args.get("delta_z", 0.10))
+        elif cmd.name in ("approach_object", "place_on"):
+            target[2] += float(args.get("z_offset_m", 0.08 if cmd.name == "approach_object" else 0.01))
+        quat = np.asarray(args.get("quat_xyzw", ch.quat), dtype=float)
+        plan = _ActiveMotion(cmd, ts, ch.xyz.copy(), [target], quat, target.tolist() + quat.tolist())
+        if cmd.name == "wait":
+            plan.phase = "wait"
+            plan.phase_limit_steps = max(1, math.ceil(float(args.get("duration_s", 0.25)) / self._control_dt))
+        elif cmd.name == "release":
+            plan.phase = "grip"
+        elif cmd.name == "grasp":
+            plan.post_grip = 0.0
+        elif cmd.name == "place_on" and args.get("release", True):
+            plan.post_grip = 1.0
+        return plan
+
+    def _apply_control_locked(self, ch: _MockArm, goal: Optional[np.ndarray]) -> None:
+        if goal is not None:
+            ch.xyz = goal
+            ch.quat = ch.active.target_rot.copy()
+
+    def _retract_locked(self, ch: _MockArm, distance_m: float) -> None:
+        ch.xyz[2] += distance_m
+        ch.prev_tcp_pos = ch.xyz.copy()
+        ch.motion_mode = "compliant_retract"
+        self._last_distance = self._inter_arm_distance()
+
+    def step(self, n: int = 1) -> None:
+        with self._lock:
+            for _ in range(n):
+                if self._estop_latched or not any(ch.active for ch in self._channels.values()):
+                    break
+                self._advance_control_locked()
+                self._complete_tick_locked()
+
+    def wait_for_cmd(self, cmd_id: str, timeout_s: float = 10.0) -> CommandResult:
+        with self._lock:
+            future = self._commands.get(cmd_id)
+            for _ in range(math.ceil(timeout_s / self._control_dt)):
+                if future is None or future.done():
+                    break
+                self.step()
+            return super().wait_for_cmd(cmd_id, timeout_s=0)
+
+    def get_rgbd_frames(self, arm_id: Optional[str] = None) -> dict[str, RGBDFrame]:
+        with self._lock:
+            if arm_id is not None and arm_id not in self.arm_ids:
+                raise KeyError(arm_id)
+            self._frame_seq += 1
+            base = MockRobotHAL().get_rgbd_frames()["agentview"]
+            base.frame_seq = self._frame_seq
+            frames = {"agentview": base}
+            for i, arm in enumerate(self.arm_ids, 1):
+                name = f"{arm}_wrist"
+                frames[name] = replace(
+                    base, cam_name=name, rgb=np.full_like(base.rgb, i), calibration=replace(base.calibration, name=name)
+                )
+            if arm_id is not None:
+                return _select_frames(frames, arm_id)
+            frames["wrist"] = _wrist_alias(frames[f"{self.default_arm_id}_wrist"])
+            return frames
+
+    def is_episode_over(self) -> bool:
+        return self._estop_latched
+
+    def check_goal(self) -> tuple[bool, dict[str, Any]]:
+        return self.goal_reached, {"mock": True, "min_inter_arm_dist_m": self._last_distance}

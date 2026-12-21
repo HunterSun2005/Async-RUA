@@ -7,14 +7,16 @@ these Protocols so workers can develop and test in isolation against `mocks.py`.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Optional, Protocol, runtime_checkable
+from typing import Any, Callable, Mapping, Optional, Protocol, runtime_checkable
 
 from .types import (
     ActionCommand,
     CommandResult,
+    CoupledMotionResult,
     FlushEvent,
     FlushLevel,
     InferenceResponse,
+    MultiArmState,
     RGBDFrame,
     RecordEvent,
     RecordStream,
@@ -73,6 +75,55 @@ class RobotHAL(Protocol):
     def check_goal(self) -> tuple[bool, dict[str, Any]]:
         """Evaluate episode goal predicate (used ONLY by runner/verifier, never perception)."""
         ...
+
+
+@runtime_checkable
+class MultiArmHAL(Protocol):
+    """Arms sharing a clock, camera set, command ID namespace and emergency stop."""
+
+    @property
+    def arm_ids(self) -> tuple[str, ...]: ...
+
+    @property
+    def default_arm_id(self) -> str: ...
+
+    def start(self) -> None: ...
+
+    def stop(self) -> None: ...
+
+    def reset(self, task_spec: Optional[TaskSpec] = None) -> RobotState: ...
+
+    def get_arm_state(self, arm_id: str) -> RobotState: ...
+
+    def get_arm_states(self) -> dict[str, RobotState]: ...
+
+    def get_multi_arm_state(self) -> MultiArmState: ...
+
+    def get_rgbd_frames(self, arm_id: Optional[str] = None) -> dict[str, RGBDFrame]: ...
+
+    def send_arm_motion(self, arm_id: str, cmd: ActionCommand) -> CommandResult: ...
+
+    def send_coupled_motion(
+        self,
+        arm_cmds: Mapping[str, ActionCommand],
+        *,
+        group_cmd_id: Optional[str] = None,
+        allow_close_approach: bool = False,
+    ) -> CoupledMotionResult: ...
+
+    def wait_for_cmd(self, cmd_id: str, timeout_s: float = 10.0) -> CommandResult: ...
+
+    def soft_hold_arm(self, arm_id: str, reason: str = "") -> RobotState: ...
+
+    def compliant_retract_arm(
+        self, arm_id: str, distance_m: float = 0.05, reason: str = ""
+    ) -> RobotState: ...
+
+    def hard_estop(self, reason: str = "") -> RobotState: ...
+
+    def arm_view(self, arm_id: str, *, owns_parent: bool = False) -> RobotHAL: ...
+
+    def check_goal(self) -> tuple[bool, dict[str, Any]]: ...
 
 
 @runtime_checkable

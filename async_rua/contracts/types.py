@@ -37,6 +37,8 @@ CommandStatus = Literal[
     "aborted",
     "rejected_stale_epoch",
     "rejected_barrier",
+    "rejected_estop",
+    "rejected_collision",
     "noop",
 ]
 TriggerReason = Literal[
@@ -225,6 +227,28 @@ class RobotState:
 
 
 @dataclass(slots=True)
+class MultiArmState:
+    """Consistent snapshot of the arms and their shared safety state."""
+
+    monotonic_ns: int
+    arms: dict[str, RobotState]
+    coupled_cmd_id: Optional[str] = None
+    coupled_arm_ids: tuple[str, ...] = ()
+    min_inter_arm_dist_m: Optional[float] = None
+    estop_latched: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "monotonic_ns": self.monotonic_ns,
+            "arms": {arm: state.to_dict() for arm, state in self.arms.items()},
+            "coupled_cmd_id": self.coupled_cmd_id,
+            "coupled_arm_ids": list(self.coupled_arm_ids),
+            "min_inter_arm_dist_m": self.min_inter_arm_dist_m,
+            "estop_latched": self.estop_latched,
+        }
+
+
+@dataclass(slots=True)
 class WorldSnapshot:
     """Time-aligned atomic world snapshot (<= 30 ms multi-modal alignment tolerance)."""
 
@@ -370,6 +394,32 @@ class CommandResult:
             ),
             "duration_ms": round(float(self.duration_ms), 2),
             "monotonic_ns": int(self.monotonic_ns),
+        }
+
+
+@dataclass(slots=True)
+class CoupledMotionResult:
+    """Atomic dispatch outcome, including the result for each member command."""
+
+    group_cmd_id: str
+    arm_ids: tuple[str, ...]
+    epoch_ids: dict[str, int]
+    status: CommandStatus
+    message: str = ""
+    arm_results: dict[str, CommandResult] = field(default_factory=dict)
+    duration_ms: float = 0.0
+    monotonic_ns: int = field(default_factory=now_ns)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "group_cmd_id": self.group_cmd_id,
+            "arm_ids": list(self.arm_ids),
+            "epoch_ids": dict(self.epoch_ids),
+            "status": self.status,
+            "message": self.message,
+            "arm_results": {arm: result.to_dict() for arm, result in self.arm_results.items()},
+            "duration_ms": round(float(self.duration_ms), 2),
+            "monotonic_ns": self.monotonic_ns,
         }
 
 
