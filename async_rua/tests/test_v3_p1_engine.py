@@ -495,3 +495,81 @@ def test_v3_streaming_engine_wallclock_overlap_700ms():
         assert len(ctx.get_rcr_lines()) == 5
 
     asyncio.run(episode())
+
+
+def test_tier1_blending_and_ref_ambiguous_recovery():
+    class _BlendHAL(_StepHAL):
+        def __init__(self, mode="immediate"):
+            super().__init__(duration_ms=400)
+            self.mode = mode
+            self.queued = None
+
+        def send_motion(self, cmd):
+            assert not self.guard.estop_latched
+            assert cmd.epoch_id == self.guard.epoch_id == self.min_epoch_id
+            if self.in_flight is not None:
+                assert self.in_flight.tier == "T1_BLENDABLE" and cmd.tier == "T1_BLENDABLE"
+                prev_id = self.in_flight.cmd_id
+                if self.mode == "immediate":
+                    self.dispatched.append(cmd)
+                    self.starts.append(time.monotonic())
+                    self.results[prev_id] = CommandResult(prev_id, self.in_flight.epoch_id, "completed")
+                    self.settled[prev_id] = time.monotonic()
+                    self.in_flight = InFlightStatus(cmd.cmd_id, self.duration_ms, self.eef_pose[:], .12,
+                                                    cmd.name, cmd.tier, cmd.epoch_id, started_ns=now_ns())
+                    return CommandResult(cmd.cmd_id, cmd.epoch_id, "blended", message=f"blended_from:{prev_id}")
+                self.queued = cmd
+                return CommandResult(cmd.cmd_id, cmd.epoch_id, "blended", message="queued_for_corner_blend")
+            return super().send_motion(cmd)
+
+        def step(self, ms=50, grasp_ok=True):
+            super().step(ms=ms, grasp_ok=grasp_ok)
+            if self.in_flight is None and self.queued is not None:
+                cmd = self.queued
+                self.queued = None
+                self.dispatched.append(cmd)
+                self.starts.append(time.monotonic())
+                self.in_flight = InFlightStatus(cmd.cmd_id, self.duration_ms, self.eef_pose[:], .12,
+                                                cmd.name, cmd.tier, cmd.epoch_id, started_ns=now_ns())
+                self.motion_mode = "moving"
+
+    # 1. ref_ambiguous upgrades recovery tier to S2 and records available IDs in !FLUSH.
+    obj = _object("o1", .44)
+    ctx = AppendOnlyContextManagerV3("pick", [obj])
+    hal_ref = _StepHAL()
+    eng_ref = _engine(hal_ref, context=ctx, binder=LateBinder([obj]))
+    eng_ref.feed(eng_ref.begin_turn(), "approach(o9.top)", complete=True)
+    assert eng_ref.guard.last_flush_event.reason == "ref_ambiguous"
+    assert eng_ref.recovery_tier == "S2"
+    assert "obj=o1:cup" in ctx.get_rcr_lines()[-1]
+
+    # 2. Tier 1 -> Tier 1 blending works in both immediate and queued HAL handoff modes.
+    for mode in ("immediate", "queued"):
+        hal = _BlendHAL(mode=mode)
+        hal.holding = True
+        eng = _engine(hal, binder=LateBinder([obj]), enable_blending=True, blend_window_ms=260.0)
+        turn = eng.begin_turn()
+        eng.feed(turn, "lift(dz=80)\ncarry(o1.top,dz=100)", complete=True)
+        assert len(hal.dispatched) == 1 and hal.dispatched[0].name == "lift"
+        assert hal.dispatched[0].blend_radius_m == pytest.approx(0.025)
+        hal.step(200)  # remaining_time_ms=200 <= 260 -> triggers corner blend
+        eng.tick()
+        if mode == "queued":
+            assert eng.metrics.blended_commands == 0
+            hal.step(200)  # lift finishes -> HAL launches queued carry
+            eng.tick()
+        assert eng.metrics.blended_commands == 1
+        assert eng.queue.active is not None and eng.queue.active.name == "carry"
+        assert eng.metrics.idle_gaps_ms[-1] == 0.0
+        hal.step(400)
+        eng.tick()
+        assert not eng.queue and len(hal.dispatched) == 2
+
+    # 3. Approach postcondition tolerance accepts 15 mm OSC settling without spurious failure.
+    hal_tol = _StepHAL()
+    eng_tol = _engine(hal_tol, binder=LateBinder([obj]))
+    eng_tol.feed(eng_tol.begin_turn(), "approach(o1.top,dz=80)", complete=True)
+    hal_tol.step(900)
+    hal_tol.eef_pose[0] += 0.015  # 15 mm offset (within 22 mm tolerance)
+    eng_tol.tick()
+    assert eng_tol.guard.flush_count == 0

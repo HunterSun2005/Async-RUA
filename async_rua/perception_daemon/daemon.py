@@ -76,6 +76,7 @@ class PerceptionConfig:
     sam3_url: str = DEFAULT_SAM3_URL
     sam3_request_timeout_s: float = DEFAULT_SAM3_TIMEOUT_S
     sam3_max_prompts_per_tick: Optional[int] = None
+    sam3_prompt_fallback: bool = False
     parallel_cameras: Optional[bool] = None
     task_instruction: Optional[str] = None
     table_z: float = 0.0
@@ -213,6 +214,7 @@ class PerceptionDaemon:
                 default_prompts=self._expected_labels,
                 request_timeout_s=cfg.sam3_request_timeout_s,
                 max_prompts_per_tick=cfg.sam3_max_prompts_per_tick,
+                prompt_fallback=cfg.sam3_prompt_fallback,
             )
         elif cfg.segmenter_backend == "color_depth":
             self._segmenter = ColorDepthSegmenter(table_z=cfg.table_z)

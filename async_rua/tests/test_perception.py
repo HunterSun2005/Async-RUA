@@ -1315,3 +1315,72 @@ def test_perception_recorder_uses_live_epoch_provider() -> None:
     assert moved_events and any(e.epoch_id == 3 for e in moved_events), (
         f"Expected target_moved with epoch_id=3, got {moved_events}"
     )
+
+
+def test_sam3_visual_container_fallback_and_cross_prompt_dedup() -> None:
+    from async_rua.perception_daemon.segmenters import extract_query_labels_from_instruction
+
+    assert "layer" not in extract_query_labels_from_instruction(
+        "Pick the akita black bowl in the top layer of the wooden cabinet and place it on the plate"
+    )
+
+    h, w = 48, 64
+    rgb = np.full((h, w, 3), 120, dtype=np.uint8)
+    expected_id = sam3_image_id(rgb)
+
+    def _png(y0: int, y1: int, x0: int, x1: int) -> str:
+        arr = np.zeros((h, w), dtype=np.uint8)
+        arr[y0:y1, x0:x1] = 255
+        buf = io.BytesIO()
+        Image.fromarray(arr, mode="L").save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    mask_bowl = _png(6, 20, 6, 20)
+    mask_can = _png(6, 20, 26, 40)
+    mask_ramekin = _png(26, 40, 26, 40)
+    queried: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/image":
+            return httpx.Response(200, json={"image_id": expected_id})
+        if request.url.path == "/segment":
+            body = json.loads(request.content.decode("utf-8"))
+            txt = body["text"]
+            queried.append(txt)
+            if txt == "black bowl":
+                return httpx.Response(200, json={"masks": [{"png_b64": mask_bowl, "score": 0.72, "box": [6, 6, 19, 19], "area": 196}]})
+            if txt == "soup can":
+                return httpx.Response(200, json={"masks": [{"png_b64": mask_can, "score": 0.70, "box": [26, 6, 39, 19], "area": 196}]})
+            if txt == "small bowl":
+                # Returns both the already-matched black bowl (higher raw score!) and the true ramekin.
+                return httpx.Response(
+                    200,
+                    json={
+                        "masks": [
+                            {"png_b64": mask_bowl, "score": 0.90, "box": [6, 6, 19, 19], "area": 196},
+                            {"png_b64": mask_ramekin, "score": 0.65, "box": [26, 26, 39, 39], "area": 196},
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"masks": []})
+        return httpx.Response(404, json={"error": "not found"})
+
+    cal = _look_at_calibration("agentview", eye=(0.9, 0.0, 0.6), target=(0.45, 0.0, 0.0), width=w, height=h)
+    frame = RGBDFrame(
+        cam_name="agentview",
+        monotonic_ns=now_ns(),
+        rgb=rgb,
+        depth=np.ones((h, w), dtype=np.float32),
+        rgb_jpeg=b"",
+        calibration=cal,
+    )
+    with Sam3Segmenter("http://127.0.0.1:18300", transport=httpx.MockTransport(handler), prompt_fallback=True) as sam:
+        dets = sam.segment(frame, expected_labels=["ramekin", "akita black bowl", "alphabet soup"])
+    # Direct hit ("akita black bowl" via "black bowl") beats visual fallback ("ramekin" via "small bowl")
+    # on the shared mask_bowl outline, while ramekin keeps mask_ramekin and alphabet soup hits "soup can".
+    assert "soup can" in queried
+    assert [(d.label, d.bbox_2d) for d in dets] == [
+        ("ramekin", (26, 26, 39, 39)),
+        ("akita black bowl", (6, 6, 19, 19)),
+        ("alphabet soup", (26, 6, 39, 19)),
+    ]

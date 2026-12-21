@@ -199,11 +199,13 @@ class StreamingEpisode:
             # do not stall at 0.03 m/s or false-abort on normal rim contact.
             handlers.update(dict.fromkeys(("arc", "push_pull", "insert"), dispatch_local))
         sam3_mode = self.cfg.perception_backend == "sam3"
+        blend_enabled = mode == "async_m2" and self.cfg.hal_backend in ("libero", "mujoco")
         self.engine = engine = StreamingEngineV3(
             self.hal, guard=self.guard, context=context, binder=self.binder, recorder=self.recorder,
             handlers=handlers,
             default_min_id_conf=0.30 if sam3_mode else 0.45,
             default_max_geometry_age_ms=5000.0 if sam3_mode else 500.0,
+            enable_blending=blend_enabled,
         )
         bootstrap_s = (now_ns() - start)/1e9
         self.guard.on_flush(lambda event: self.perception.request_keyframe())
@@ -247,16 +249,30 @@ class StreamingEpisode:
                         and (not engine.queue or (lookahead and len(engine.queue) == 1 and engine.queue.active))
                         and engine.should_lookahead(category)):
                     tier = engine.recovery_tier if recovery else category
+                    last_flush = self.guard.last_flush_event
+                    ref_ambiguous_recovery = bool(
+                        recovery and last_flush is not None and last_flush.reason == "ref_ambiguous"
+                    )
+                    if ref_ambiguous_recovery and sam3_mode:
+                        # Give the flush-requested SAM3 keyframe a short window to land so
+                        # newly detected objects enter the scene table before re-planning.
+                        prev_ns = self.scene_ns
+                        wait_until = now_ns() + 350_000_000
+                        while now_ns() < wait_until and self.perception.latest_perception_ns == prev_ns:
+                            await asyncio.sleep(.02)
+                    state = self._refresh()
                     images, seqs = self._images(tier)
                     if not self.steps:
                         seqs = initial_seqs
-                    state = self._refresh()
                     snap = WorldSnapshot(state.monotonic_ns, self.guard.epoch_id, {}, self.scene,
                                          state.eef_pose, state.gripper_width, state.wrench_6d,
                                          state.in_flight_cmd, is_holding_object=state.is_holding_object,
                                          eef_speed_mps=state.eef_speed_mps)
                     tcp = tuple(round(x*1000) for x in state.eef_pose[:3])
                     delta = f"tcp={tcp} holding={int(state.is_holding_object)} width={round(state.gripper_width*1000)}"
+                    if ref_ambiguous_recovery:
+                        valid = ",".join(f"{o.short_id}:{o.label}" for o in self.scene if o.status != "stale")
+                        delta += f" valid_ids=[{valid}]"
                     turn = engine.begin_turn(category, objects=self.scene, delta_text=delta,
                                              images=images, frame_seqs=seqs)
                     self.vision = "S0"

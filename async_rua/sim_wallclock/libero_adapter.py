@@ -1527,6 +1527,8 @@ class LiberoRuaHarnessAdapter:
         """Atomically advance the minimum accepted epoch_id (monotonic)."""
         with self._lock:
             self._min_epoch_id = max(self._min_epoch_id, int(new_epoch))
+            if self._queued_blend_cmd is not None and self._queued_blend_cmd.epoch_id < self._min_epoch_id:
+                self._abort_queued_blend_locked("stale_epoch")
             return self._min_epoch_id
 
     def reset_min_epoch(self, epoch: int = 1) -> None:

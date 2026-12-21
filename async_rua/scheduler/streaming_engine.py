@@ -312,10 +312,19 @@ class StreamingEngineV3:
                  recorder: EventRecorder | None = None, clock_ns: Callable[[], int] = now_ns,
                  handlers: Mapping[str, Callable[[PlanSegment, ActionCommand], CommandResult]] | None = None,
                  default_min_id_conf: float = 0.45,
-                 default_max_geometry_age_ms: float = 500.0):
+                 default_max_geometry_age_ms: float = 500.0,
+                 enable_blending: bool = False,
+                 blend_window_ms: float = 260.0,
+                 blend_radius_m: float = 0.03,
+                 approach_goal_tolerance_m: float = 0.022):
         self.hal, self.context, self.recorder = hal, context, recorder
         self._default_min_id_conf = float(default_min_id_conf)
         self._default_max_geometry_age_ms = float(default_max_geometry_age_ms)
+        self._enable_blending = bool(enable_blending)
+        self._blend_window_ms = float(blend_window_ms)
+        self._blend_radius_m = float(blend_radius_m)
+        self._approach_goal_tolerance_m = float(approach_goal_tolerance_m)
+        self._queued_blend_seg_id: str | None = None
         self.guard = guard or EpochFlushGuardV3(hal, recorder, clock_ns=clock_ns)
         self.guard.attach_hal(hal)
         self._lock = self.guard.dispatch_lock
@@ -350,15 +359,40 @@ class StreamingEngineV3:
     def _key(seg: PlanSegment) -> tuple[str, str]:
         return (seg.ref.obj_id or seg.ref.geom_id or str(seg.ref) if seg.ref else "here", seg.name)
 
+    def _valid_object_summary(self) -> list[str]:
+        reg = self.binder.registry
+        objs: Iterable[Any]
+        if isinstance(reg, ObjectRegistry):
+            objs = reg.get_objects(now_ts_ns=self.clock())
+        elif isinstance(reg, Mapping):
+            objs = reg.values()
+        else:
+            objs = reg
+        out: list[str] = []
+        for obj in objs:
+            if getattr(obj, "status", "tracked") == "stale":
+                continue
+            sid = getattr(obj, "short_id", None) or getattr(obj, "obj_id", "")
+            lbl = str(getattr(obj, "label", "")).replace(" ", "_")
+            if sid:
+                out.append(f"{sid}:{lbl}" if lbl else str(sid))
+            if len(out) >= 8:
+                break
+        return out
+
     def _on_flush(self, event: FlushEvent) -> None:
         with self._lock:
+            self._queued_blend_seg_id = None
             active = self.queue.active
             retry = None
             if active and event.level == "L2_COMPLIANT_ABORT":
                 key = self._key(active)
                 retry = self.guard.retries.record(*key)
                 self._retry[key] = retry
-            self.recovery_tier = retry.vision_tier if retry else "S1"
+            if event.reason == "ref_ambiguous":
+                self.recovery_tier = "S2"
+            else:
+                self.recovery_tier = retry.vision_tier if retry else "S1"
             dropped = self.queue.purge(event.new_epoch, keep_active=event.level == "L0_REPLAN")
             if active and not self.queue.active:
                 self._idle_since = self.clock()
@@ -367,7 +401,10 @@ class StreamingEngineV3:
                     self._finish_turn(turn, discard=True)
             self._event = event.level
             if self.context:
-                self.context.record_flush(event, dropped, retry_count=retry.count if retry else 0)
+                changed = self._valid_object_summary() if event.reason == "ref_ambiguous" else ()
+                self.context.record_flush(
+                    event, dropped, changed_objs=changed, retry_count=retry.count if retry else 0,
+                )
 
     def horizon_ms(self, state: RobotState) -> float:
         with self._lock:
@@ -463,7 +500,7 @@ class StreamingEngineV3:
                           conditioned_on=c.parent_seg_id, proposed_ns=self.clock(),
                           origin="lookahead" if turn.speculative else "policy")
         if line.name == "approach":
-            seg.post = [Predicate("at_goal", {"tolerance_m": .01})]
+            seg.post = [Predicate("at_goal", {"tolerance_m": self._approach_goal_tolerance_m})]
         elif line.name == "grasp":
             seg.post = [Predicate("holding"), Predicate("width_in", {"min": .001, "max": .079})]
         elif line.name == "release" or (line.name == "place" and line.args.get("release", 1)):
@@ -550,6 +587,68 @@ class StreamingEngineV3:
                          registry_version=seg.binding.registry_version, id_conf=seg.binding.id_conf)
         return True
 
+    def _promote_blended(self, active: PlanSegment, nxt: PlanSegment, state: RobotState) -> PlanSegment:
+        self._queued_blend_seg_id = None
+        self._settle(active, True, state)
+        self.queue.transition(nxt, "committed")
+        self.queue.transition(nxt, "active")
+        self.metrics.idle_gaps_ms.append(0.0)
+        self.metrics.blended_commands += 1
+        if self.metrics.ttfa_s is None and nxt.tier != "T0_READONLY":
+            self.metrics.ttfa_s = (nxt.started_ns - self._start) / 1e9
+        turn = self._pending.get(nxt.plan_id)
+        if turn:
+            turn.consumed = True
+            if turn.elapsed_s is not None:
+                self._finish_turn(turn)
+        return nxt
+
+    def _try_blend_next(self, active: PlanSegment, flight, state: RobotState) -> PlanSegment | None:
+        if (not self._enable_blending or self._queued_blend_seg_id is not None
+                or active.tier != "T1_BLENDABLE" or active.post
+                or len(self.queue) < 2 or state.motion_mode in ("estop", "compliant_retract")):
+            return None
+        nxt = self.queue.items[1]
+        epoch = self.guard.epoch_id
+        if (nxt.tier != "T1_BLENDABLE" or nxt.conditioned_on or nxt.state != "bound"
+                or nxt.epoch_id != epoch or nxt.name in ("py", "arc", "push_pull", "look", "probe")):
+            return None
+        dist = (math.dist(state.eef_pose[:3], flight.planned_end_pose[:3])
+                if len(flight.planned_end_pose) >= 3 else float("inf"))
+        if flight.remaining_time_ms > self._blend_window_ms and dist > self._blend_radius_m:
+            return None
+        if nxt.binding and not nxt.binding.frozen and not self._bind(nxt, state):
+            return None
+        if not commit_ready(nxt, state, epoch, self.clock()) or parent_ready(nxt, self._outcomes) is not True:
+            return None
+        cmd = nxt.to_action_command()
+        ok, _reason = self.guard.validate_command(cmd, state)
+        if not ok:
+            return None
+        handler = self.handlers.get(nxt.name)
+        try:
+            result = handler(nxt, cmd) if handler else self.hal.send_motion(cmd)
+        except Exception:
+            self.guard.trigger_flush("L1_SOFT_HOLD", "dispatch_error", state)
+            raise
+        if epoch != self.guard.epoch_id:
+            return None
+        if result.status == "rejected_stale_epoch" or result.epoch_id != epoch:
+            self.metrics.stale_commands += 1
+            self.guard.trigger_flush("L0_REPLAN", "dispatch_rejected", state)
+            return None
+        if result.status == "blended":
+            if str(result.message).startswith("blended_from:"):
+                return self._promote_blended(active, nxt, state)
+            if result.message == "queued_for_corner_blend":
+                self._queued_blend_seg_id = nxt.seg_id
+                return None
+            return self._promote_blended(active, nxt, state)
+        if result.status == "accepted":
+            return self._promote_blended(active, nxt, state)
+        self.guard.trigger_flush("L0_REPLAN", "dispatch_rejected", state)
+        return None
+
     def tick(self, state: RobotState | None = None) -> PlanSegment | None:
         """Poll completed commands without waiting. Release the next head on this same tick."""
         with self._lock:
@@ -560,7 +659,15 @@ class StreamingEngineV3:
             if self.guard.check_safety(state, active.to_action_command() if active else None):
                 return None
             flight = state.in_flight_cmd
+            if active and flight and self._queued_blend_seg_id and flight.cmd_id == self._queued_blend_seg_id:
+                nxt = self.queue.items[1] if len(self.queue) >= 2 else None
+                if nxt is not None and nxt.seg_id == self._queued_blend_seg_id:
+                    active = self._promote_blended(active, nxt, state)
+                else:
+                    self._queued_blend_seg_id = None
             if active and not flight:
+                queued_id = self._queued_blend_seg_id
+                self._queued_blend_seg_id = None
                 result = self.hal.wait_for_cmd(active.seg_id, timeout_s=0)
                 if result.cmd_id != active.seg_id or result.epoch_id not in (0, active.epoch_id):
                     return None
@@ -571,6 +678,22 @@ class StreamingEngineV3:
                 if active.state == "failed":
                     return None
                 active = None
+                if queued_id and self.queue and self.queue.items[0].seg_id == queued_id:
+                    q_seg = self.queue.items[0]
+                    q_res = self.hal.wait_for_cmd(q_seg.seg_id, timeout_s=0)
+                    if q_res.cmd_id == q_seg.seg_id and q_res.epoch_id in (0, q_seg.epoch_id):
+                        self.queue.transition(q_seg, "committed")
+                        self.queue.transition(q_seg, "active")
+                        self.metrics.idle_gaps_ms.append(0.0)
+                        self.metrics.blended_commands += 1
+                        turn = self._pending.get(q_seg.plan_id)
+                        if turn:
+                            turn.consumed = True
+                            if turn.elapsed_s is not None:
+                                self._finish_turn(turn)
+                        self._settle(q_seg, q_res.status == "completed", state)
+                        if q_seg.state == "failed":
+                            return None
             if active and flight:
                 if active.seg_id != flight.cmd_id:
                     return None
@@ -588,6 +711,12 @@ class StreamingEngineV3:
                         return None
                     newly_bound = seg
                 delay += seg.est_ms_p50
+
+            if active and flight:
+                blended = self._try_blend_next(active, flight, state)
+                if blended is not None:
+                    return blended
+                return None
 
             if active or flight or not self.queue or state.motion_mode in ("estop", "compliant_retract"):
                 return None

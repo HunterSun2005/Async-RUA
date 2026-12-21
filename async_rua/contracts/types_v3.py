@@ -163,4 +163,5 @@ class PlanSegment:
         elif self.name in ("look", "probe", "arc", "py"):
             args.update(wire)
         return ActionCommand(self.seg_id, self.epoch_id, self.tier, name, args,
+                             blend_radius_m=0.025 if self.tier == "T1_BLENDABLE" else 0.0,
                              stop_on_force_n=min(8.0, args.get("force_limit_n", 8.0)))

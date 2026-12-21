@@ -370,6 +370,7 @@ class AsyncRUARunner:
                 rate_hz=cfg.perception_rate_hz,
                 segmenter_backend=cfg.perception_backend,
                 sam3_url=cfg.sam3_url,
+                sam3_prompt_fallback=cfg.perception_backend == "sam3",
                 stale_timeout_ms=6000 if cfg.perception_backend == "sam3" else 2000,
                 seed=cfg.seed,
                 lazy_jpeg=True,

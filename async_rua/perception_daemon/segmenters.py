@@ -244,8 +244,47 @@ _NON_OBJECT_HEADS: frozenset[str] = frozenset(
         "table", "tabletop", "floor", "ground", "surface", "workspace",
         "scene", "camera", "view", "side", "edge", "corner", "spot",
         "position", "location", "area", "way",
+        "layer", "tier", "level", "section", "compartment",
     }
 )
+
+# Open-vocabulary visual-container hypernyms used ONLY as a fallback when SAM3 returns
+# zero masks for both the exact noun phrase and its modifier-dropped head noun
+# (e.g. packaged foods whose visual appearance is a can/box/bottle/carton, or rare
+# kitchenware like a ramekin). Specific compound cues come first for higher precision.
+_VISUAL_CONTAINER_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "soup": ("soup can", "can"),
+    "beans": ("can",),
+    "tuna": ("can",),
+    "corn": ("can",),
+    "spam": ("can", "box"),
+    "cheese": ("cheese box", "box", "package"),
+    "butter": ("butter box", "box", "package"),
+    "pudding": ("pudding box", "box", "package"),
+    "macaroni": ("box", "carton", "package"),
+    "pasta": ("box", "package"),
+    "spaghetti": ("box", "package"),
+    "cereal": ("box", "carton"),
+    "cookies": ("cookie box", "box", "package"),
+    "crackers": ("box", "package"),
+    "chocolate": ("box", "package"),
+    "milk": ("milk carton", "carton", "bottle"),
+    "juice": ("juice carton", "carton", "bottle"),
+    "ketchup": ("ketchup bottle", "bottle"),
+    "mustard": ("mustard bottle", "bottle"),
+    "sauce": ("sauce bottle", "jar", "bottle"),
+    "dressing": ("bottle",),
+    "mayonnaise": ("jar", "bottle"),
+    "jam": ("jar",),
+    "honey": ("jar", "bottle"),
+    "oil": ("bottle",),
+    "wine": ("wine bottle", "bottle"),
+    "soda": ("can", "bottle"),
+    "water": ("bottle",),
+    "ramekin": ("small bowl", "cup", "bowl"),
+    "caddy": ("basket", "container", "tray"),
+    "coaster": ("pad", "mat"),
+}
 
 _BARE_ADJECTIVES: frozenset[str] = frozenset(
     set(_COLOR_MODIFIERS)
@@ -1076,6 +1115,7 @@ class Sam3Segmenter:
         on_robot_threshold: float = ON_ROBOT,
         robot_score_threshold: float = ROBOT_SCORE,
         remember_images: int = 256,
+        prompt_fallback: bool = False,
         cancel_event: Optional[threading.Event] = None,
         http_client: Optional[httpx.Client] = None,
         transport: Optional[httpx.BaseTransport] = None,
@@ -1101,6 +1141,7 @@ class Sam3Segmenter:
         self.on_robot_threshold = float(on_robot_threshold)
         self.robot_score_threshold = float(robot_score_threshold)
         self._remember = int(remember_images)
+        self.prompt_fallback = bool(prompt_fallback)
         self.cancel_event: threading.Event = (
             cancel_event if cancel_event is not None else threading.Event()
         )
@@ -1462,19 +1503,28 @@ class Sam3Segmenter:
             if not self._has(key):
                 self._upload(rgb, key)
 
+            prompt_results: list[tuple[bool, list[Detection2D]]] = []
             for label, text_prompt in prompts:
                 if self.cancel_event.is_set():
                     return []
-                candidates = [text_prompt]
+                direct_candidates = [text_prompt]
                 words = text_prompt.split()
-                if len(words) >= 2:
-                    # Open-vocab fallback: drop unrecognized leading modifiers (e.g. "akita black bowl" -> "black bowl" -> "bowl").
-                    for drop in range(1, min(3, len(words))):
-                        sub = " ".join(words[drop:])
-                        if sub and sub not in candidates:
-                            candidates.append(sub)
+                visual_candidates: list[str] = []
+                if self.prompt_fallback:
+                    if len(words) >= 2:
+                        # Open-vocab fallback: drop unrecognized leading modifiers (e.g. "akita black bowl" -> "black bowl" -> "bowl").
+                        for drop in range(1, min(3, len(words))):
+                            sub = " ".join(words[drop:])
+                            if sub and sub not in direct_candidates:
+                                direct_candidates.append(sub)
+                    head_word = words[-1].lower() if words else ""
+                    for cue in _VISUAL_CONTAINER_FALLBACKS.get(head_word, ()):
+                        if cue not in direct_candidates and cue not in visual_candidates:
+                            visual_candidates.append(cue)
+
                 masks: list[dict[str, Any]] = []
-                for cand in candidates:
+                used_visual_fallback = False
+                for cand in direct_candidates:
                     if self.cancel_event.is_set():
                         return []
                     body = {
@@ -1487,16 +1537,52 @@ class Sam3Segmenter:
                     masks = data.get("masks", [])
                     if masks:
                         break
-                detections.extend(
-                    self._decode_and_filter_masks(
-                        masks,
-                        rgb=rgb,
-                        label=label,
-                        rm=rm,
-                        min_score=self.min_score,
-                        max_results=None,
-                    )
+                if not masks and visual_candidates:
+                    for cand in visual_candidates:
+                        if self.cancel_event.is_set():
+                            return []
+                        body = {
+                            "image_id": key,
+                            "text": cand,
+                            "max_masks": self.max_masks_per_prompt,
+                            "min_score": self.min_score,
+                        }
+                        data = self._post_segment_with_reupload(rgb, key, body)
+                        masks = data.get("masks", [])
+                        if masks:
+                            used_visual_fallback = True
+                            break
+                dets = self._decode_and_filter_masks(
+                    masks,
+                    rgb=rgb,
+                    label=label,
+                    rm=rm,
+                    min_score=self.min_score,
+                    max_results=None,
                 )
+                if dets:
+                    prompt_results.append((used_visual_fallback, dets))
+
+            # Cross-prompt mask deduplication: prefer direct hits over visual-container
+            # fallbacks and higher confidence on ties so a fallback prompt (e.g. "ramekin" -> "bowl")
+            # never duplicates an already-segmented object under a second label.
+            ranked: list[tuple[int, float, int, Detection2D]] = []
+            seq = 0
+            for used_fb, dets in prompt_results:
+                for det in dets:
+                    ranked.append((1 if used_fb else 0, -det.score, seq, det))
+                    seq += 1
+            ranked.sort(key=lambda item: (item[0], item[1], item[2]))
+            kept_masks: list[np.ndarray] = []
+            deduped: list[tuple[int, Detection2D]] = []
+            cross_prompt_iou = min(SAME_OUTLINE_IOU, 0.75)
+            for _fb_rank, _neg_score, orig_idx, det in ranked:
+                if any(_mask_iou(det.mask, prev) > cross_prompt_iou for prev in kept_masks):
+                    continue
+                kept_masks.append(det.mask)
+                deduped.append((orig_idx, det))
+            deduped.sort(key=lambda item: item[0])
+            detections = [det for _, det in deduped]
         except _Sam3Cancelled:
             return []
 
