@@ -411,22 +411,49 @@ def _extract_fsdp_adapter_state(net, *, is_main: bool) -> dict:
     visited_ids: set[int] = set()
     extracted: dict = {}
     for mod_name, unit in reversed(units):
-        owned_rel: set[str] = set()
+        owned_full: set[str] = set()
         for p_name, p in unit.named_parameters(recurse=True):
             if id(p) not in visited_ids:
                 visited_ids.add(id(p))
                 full = _clean_fsdp_key(f"{mod_name}.{p_name}" if mod_name else p_name)
                 if "lora_" in full or "modules_to_save" in full:
-                    owned_rel.add(p_name)
-        if not owned_rel:
+                    owned_full.add(full)
+        if not owned_full:
             continue
         with FSDP.summon_full_params(unit, recurse=False, writeback=False, rank0_only=True):
             if is_main:
                 for p_name, p in unit.named_parameters(recurse=True):
-                    if p_name in owned_rel:
-                        full = _clean_fsdp_key(f"{mod_name}.{p_name}" if mod_name else p_name)
+                    full = _clean_fsdp_key(f"{mod_name}.{p_name}" if mod_name else p_name)
+                    if full in owned_full:
                         extracted[full] = p.detach().cpu().clone()
     return extracted
+
+
+def _save_fsdp_peft_adapter(peft_model, adapter_state: dict, target_dir: Path, adapter_name: str = "default") -> None:
+    """Serialize gathered FSDP adapter weights on rank 0 without invoking FSDP state_dict() hooks."""
+    from safetensors.torch import save_file
+
+    peft_config = peft_model.peft_config[adapter_name]
+    out_state: dict = {}
+    lora_token = f".{adapter_name}."
+    mts_token = f".modules_to_save.{adapter_name}."
+    for key, tensor in adapter_state.items():
+        if mts_token in key:
+            clean_key = key.replace(mts_token, ".", 1)
+        elif lora_token in key:
+            clean_key = key.replace(lora_token, ".", 1)
+        else:
+            clean_key = key
+        out_state[clean_key] = tensor.contiguous()
+    if not out_state:
+        raise ValueError("extracted FSDP adapter state dict is empty")
+    save_file(out_state, str(target_dir / "adapter_model.safetensors"), metadata={"format": "pt"})
+    prev_inf = peft_config.inference_mode
+    peft_config.inference_mode = True
+    try:
+        peft_config.save_pretrained(str(target_dir))
+    finally:
+        peft_config.inference_mode = prev_inf
 
 
 def _save_adapter_dir(net, processor, dest: Path, *, is_fsdp: bool, is_main: bool,
@@ -458,14 +485,14 @@ def _save_adapter_dir(net, processor, dest: Path, *, is_fsdp: bool, is_main: boo
             if stage.exists():
                 shutil.rmtree(stage)
             stage.mkdir(parents=True, exist_ok=True)
-            net.module.save_pretrained(stage, state_dict=adapter_state, safe_serialization=True)
+            _save_fsdp_peft_adapter(net.module, adapter_state, stage)
             processor.save_pretrained(stage)
             if dest.exists():
                 shutil.rmtree(dest)
             stage.rename(dest)
         else:
             dest.mkdir(parents=True, exist_ok=True)
-            net.module.save_pretrained(dest, state_dict=adapter_state, safe_serialization=True)
+            _save_fsdp_peft_adapter(net.module, adapter_state, dest)
             processor.save_pretrained(dest)
         del adapter_state
         gc.collect()
@@ -609,6 +636,8 @@ def _evaluate_validation(net, processor, val_path: Path, val_shards, *, rank: in
 
 def _build_model_and_optimizer(model, cfg: QLoRAConfigV3, *, rank: int, local_rank: int,
                                world_size: int, is_fsdp: bool, device, dist_mod=None):
+    # Prevent Transformers 5 from attempting network hub-kernel downloads during offline training.
+    os.environ.setdefault("USE_HUB_KERNELS", "0")
     import torch
     from peft import LoraConfig, get_peft_model
     from transformers import AutoConfig, AutoModelForImageTextToText
@@ -647,7 +676,9 @@ def _build_model_and_optimizer(model, cfg: QLoRAConfigV3, *, rank: int, local_ra
             fc_kwargs["torch_dtype"] = torch.bfloat16
         with torch.device("meta"):
             base = AutoModelForImageTextToText.from_config(model_cfg, **fc_kwargs)
-            base.to(dtype=torch.bfloat16)
+        for p in base.parameters():
+            if p.dtype != torch.bfloat16:
+                p.data = p.data.to(dtype=torch.bfloat16)
     else:
         load_kwargs = dict(
             dtype=torch.bfloat16,
@@ -663,7 +694,10 @@ def _build_model_and_optimizer(model, cfg: QLoRAConfigV3, *, rank: int, local_ra
     # Freeze in place to retain the large non-quantized embeddings and ViT in BF16.
     base.requires_grad_(False)
     if cfg.gradient_checkpointing:
-        base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        if hasattr(base, "activation_checkpointing_enable"):
+            base.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
+        else:
+            base.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         if hasattr(base, "enable_input_require_grads"):
             base.enable_input_require_grads()
 
@@ -693,8 +727,8 @@ def _build_model_and_optimizer(model, cfg: QLoRAConfigV3, *, rank: int, local_ra
         from torch.distributed.fsdp import FullyShardedDataParallel as FSDP, MixedPrecision, ShardingStrategy
 
         for p in net.parameters():
-            if p.requires_grad and p.dtype != torch.bfloat16 and not p.is_meta:
-                p.data = p.data.to(torch.bfloat16)
+            if p.requires_grad and p.dtype != torch.bfloat16:
+                p.data = p.data.to(dtype=torch.bfloat16)
         if cfg.precision == "nf4" and dist_mod is not None:
             # Ensure identical initial LoRA / merger weights across ranks before FSDP sharding.
             for p in net.parameters():
@@ -713,10 +747,12 @@ def _build_model_and_optimizer(model, cfg: QLoRAConfigV3, *, rank: int, local_ra
         )
 
         def _meta_init_fn(mod):
+            # FSDP invokes param_init_fn per submodule; never call recursive mod.to()
+            # on container modules whose children may still hold meta tensors.
             if (any(p.is_meta for p in mod.parameters(recurse=False))
                     or any(b.is_meta for b in mod.buffers(recurse=False))):
                 return mod.to_empty(device=device, recurse=False)
-            return mod.to(device=device)
+            return mod
 
         net = FSDP(
             net,
@@ -772,11 +808,17 @@ def train(dataset, model, output, cfg, *, official_sft=False, val_dataset=None):
     created_pg = False
     if is_fsdp and not dist.is_initialized():
         torch.cuda.set_device(local_rank)
-        dist.init_process_group(backend="nccl", timeout=datetime.timedelta(minutes=30))
+        pg_kwargs = dict(backend="nccl", timeout=datetime.timedelta(minutes=30))
+        if "device_id" in inspect.signature(dist.init_process_group).parameters:
+            pg_kwargs["device_id"] = torch.device(f"cuda:{local_rank}")
+        dist.init_process_group(**pg_kwargs)
         created_pg = True
     elif not is_fsdp:
         torch.cuda.set_device(local_rank)
     device = torch.device(f"cuda:{local_rank}")
+    # Pre-create PyTorch's CUDA JIT kernel cache dir so multi-rank launches don't race in mkdir().
+    kernel_cache = Path(os.environ.get("TORCH_CUDA_KERNEL_CACHE_PATH") or (Path.home() / ".cache/torch/kernels"))
+    kernel_cache.mkdir(parents=True, exist_ok=True)
 
     try:
         torch.manual_seed(cfg.seed)
