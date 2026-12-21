@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 import math
+import multiprocessing
 import shutil
 from collections import Counter
 from dataclasses import asdict
@@ -24,11 +25,12 @@ from async_rua.contracts.types_v3 import PlanSegment
 from async_rua.perception_daemon.affordance import compute_affordances
 from async_rua.perception_daemon.spatial_graph import annotate_relations
 from async_rua.scheduler.action_line_parser import parse_action_line
-from async_rua.scheduler.streaming_engine import LateBinder
+from async_rua.scheduler.streaming_engine import BindingError, LateBinder
 from async_rua.tools import check_metadata, dataset_output, read_jsonl, scene_objects, write_row
 from async_rua.tools.import_official import SOURCE, identity
 from async_rua.tools.official_cells import Decisions, Unsupported
 from async_rua.tools.official_recovery import pinched_body, plan_repair, recover_trace, retained, run_repair
+from async_rua.tools.reannotate_v2 import bind_v25, reground_episode_v25, verify_reground_geometry
 from async_rua.tools.transpile_trace import transpile_episode
 
 
@@ -285,28 +287,32 @@ def bind_line(sim, text, snap, holding, index):
 
 
 def physical_replay(server, ep):
+    return _replay_commands(server, ep.trace, ep.lines, ep.snapshot_indices, bind_line)
+
+
+def _replay_commands(server, trace, lines, indices, bind):
     from rua_harness.kernel.host import Stop
 
-    host, digest = _reset(server, ep.trace)
-    if digest != ep.trace["init_state_sha256"]:
+    host, digest = _reset(server, trace)
+    if digest != trace["init_state_sha256"]:
         raise ValueError("initial state changed")
     holding = host.holding
-    retained_at = {a["index"] for a in ep.trace.get("adjustments", []) if a["kind"] == "bilateral_contact"}
+    retained_at = {a["index"] for a in trace.get("adjustments", []) if a["kind"] == "bilateral_contact"}
     body = None
-    for i, (text, index) in enumerate(zip(ep.lines, ep.snapshot_indices, strict=True)):
-        cmd = bind_line(server.sim, text, ep.trace["snapshots"][index], holding, i)
+    for i, (text, index) in enumerate(zip(lines, indices, strict=True)):
+        cmd = bind(server.sim, text, trace["snapshots"][index], holding, i)
         terminal = False
         try:
             _execute_line(host, cmd)
         except Stop:
-            if not server.sim.success or i != len(ep.lines)-1:
+            if not server.sim.success or i != len(lines)-1:
                 return False
             terminal = True
-        if i+1 < len(ep.lines) or index in retained_at:
+        if i+1 < len(lines) or index in retained_at:
             # Contact corrections always use one action per RPC. Recheck the final
             # corrected move too, even if the environment stops on that move.
-            end = ep.snapshot_indices[i+1] if i+1 < len(ep.lines) else index+1
-            expected = ep.trace["snapshots"][end]["holding"]
+            end = indices[i+1] if i+1 < len(lines) else index+1
+            expected = trace["snapshots"][end]["holding"]
             current = host.holding
             if retained_at:
                 contact = pinched_body(server.sim)
@@ -322,6 +328,109 @@ def physical_replay(server, ep):
         if terminal:
             return True
     return False
+
+
+def _geometry_passes(audit):
+    maximum = audit["max_err_m"] if "max_err_m" in audit else audit["max_grasp_place_err_m"]
+    return not audit.get("unbound_indices") and maximum <= .010 + 1e-12
+
+
+def physical_replay_v25(server, ep_view):
+    """Require terminal simulator success when a server is supplied."""
+    if server is None:
+        return not ep_view.get("unresolved_grasps") and _geometry_passes(verify_reground_geometry(ep_view))
+    from rua_harness.kernel.host import CallFailed
+
+    def bind(sim, text, snap, holding, i):
+        state = RobotState(0, _pose(sim), [0.]*6, 0., float(sim.finger_width()),
+                           [0.]*6, is_holding_object=bool(holding))
+        return bind_v25(ep_view, i, state)
+
+    try:
+        return _replay_commands(server, ep_view, ep_view["lines"], ep_view["snapshot_indices"], bind)
+    except (BindingError, Unsupported, CallFailed):
+        return False
+
+
+class LadderRejected(Unsupported):
+    """No v2.5 encoding passed verification."""
+
+
+def resolve_ladder_v25(ep, cache_entry, *, server=None, seed=0):
+    """Stop at the first passing encoding. Once physics fails, replay every retry."""
+    replay = False
+    for level in ("L0", "L1", "L2"):
+        try:
+            view = reground_episode_v25(ep, cache_entry, seed=seed, ladder_level=level)
+        except BindingError:
+            continue
+        audit = view.get("geometry_audit") or verify_reground_geometry(view)
+        if audit.get("unbound_indices") or view.get("unresolved_grasps") or not view["lines"]:
+            continue
+        replay = replay or (server is not None and audit["needs_physics_replay"])
+        if replay:
+            if not physical_replay_v25(server, view):
+                continue
+        elif not _geometry_passes(audit):
+            continue
+        view["v25_physics_verified"] = replay
+        return view
+    raise LadderRejected(f"no v25 encoding verified for {ep['episode_id']}")
+
+
+def _replay_batch(batch):
+    from rua_harness.benches.libero.server import Server
+
+    server = Server()
+    verified = []
+    try:
+        for ep, entry, seed in batch:
+            try:
+                verified.append(resolve_ladder_v25(ep, entry, server=server, seed=seed))
+            except LadderRejected:
+                continue
+    finally:
+        server.op_close()
+    return verified
+
+
+def run_parallel_ladder_v25(episodes, cache, *, workers=8, seed=0):
+    """Group expensive resets by task, reuse one Server per batch, preserve input order."""
+    episodes = list(episodes.values() if isinstance(episodes, dict) else episodes)
+    cache = cache or {}
+    accepted, pending = {}, {}
+    for ep in episodes:
+        eid = ep["episode_id"]
+        entry = cache.get(eid)
+        try:
+            if workers <= 0:
+                accepted[eid] = resolve_ladder_v25(ep, entry, seed=seed)
+                continue
+            view = reground_episode_v25(ep, entry, seed=seed)
+        except (LadderRejected, BindingError):
+            continue
+        if view.get("unresolved_grasps"):
+            continue
+        if view["geometry_audit"]["needs_physics_replay"]:
+            pending.setdefault(ep["task_id"], []).append((ep, entry, seed))
+        elif view["lines"]:
+            accepted[eid] = dict(view, v25_physics_verified=False)
+    if pending:
+        batches = [[] for _ in range(min(workers, len(pending)))]
+        for group in sorted(pending.values(), key=len, reverse=True):
+            min(batches, key=len).extend(group)
+        if workers == 1:
+            results = [_replay_batch(batches[0])]
+        else:
+            with multiprocessing.get_context("spawn").Pool(len(batches)) as pool:
+                results = pool.map(_replay_batch, batches, chunksize=1)
+        for batch in results:
+            accepted.update((v["episode_id"], v) for v in batch)
+    views = [accepted[e["episode_id"]] for e in episodes if e["episode_id"] in accepted]
+    histogram = Counter(v["ladder_level"] for v in views)
+    if len(views) < len(episodes):
+        histogram["rejected"] = len(episodes)-len(views)
+    return views, dict(histogram)
 
 
 def run_one(episode, directory, *, relaxed_sim=False, repair=None, recover_missing=False):

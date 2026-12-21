@@ -47,6 +47,7 @@ from PIL import Image
 
 from async_rua.context_manager.kv_prompt_v3 import AppendOnlyContextManagerV3
 from async_rua.tools import check_metadata, estimate_tokens, read_jsonl, task_identity
+from async_rua.tools.import_official import V25_SFT_DATASET
 
 
 @dataclass(frozen=True)
@@ -169,10 +170,16 @@ def validate_pack(row, *, train=True, official_sft=False):
     check_metadata(row, train=train, official_sft=official_sft)
     messages = row["messages"]
     sections = row["sections"]
-    expected = AppendOnlyContextManagerV3("")
+    v25 = row.get("dataset") == V25_SFT_DATASET
+    valid_prefixes = {AppendOnlyContextManagerV3("").get_static_prefix_hash()}
+    if not v25:
+        # Published v1 and v2 SFT packs retain the protocol shipped with their release.
+        valid_prefixes.update(("2d04d30ae48c741939f6f1b2cfc440b7634a2e605ece1b0d6845be8e81097f82",
+                               "8fa7c67802c404e654b4e614caa69112d3760492563515d55cf640cd4c4e27dc"))
     if (sections[:2] != ["S1", "S2"] or len(sections) != len(messages)
-            or messages[0] != expected.build_messages()[0]
-            or row["s1_sha256"] != expected.get_static_prefix_hash()):
+            or row["s1_sha256"] not in valid_prefixes
+            or hashlib.sha256(json.dumps(messages[0], ensure_ascii=False,
+                                         separators=(",", ":")).encode()+b"\n").hexdigest() != row["s1_sha256"]):
         raise ValueError("S1 global prefix changed")
     roles = [m["role"] for m in messages]
     mask = [int(r == "assistant") for r in roles]
@@ -192,8 +199,10 @@ def validate_pack(row, *, train=True, official_sft=False):
         mask[3] = 0
     elif any(m["content"] == "s1 move failed" for m in messages):
         raise ValueError("unmasked failure")
-    if row["assistant_only"] is not True or row["loss_mask"] != mask or any(
-            type(v) is not int for v in row["loss_mask"]):
+    supplied = row["loss_mask"]
+    if (row["assistant_only"] is not True or len(supplied) != len(mask) or not any(supplied)
+            or any(type(v) is not int or v not in (0, allowed) for v, allowed in zip(supplied, mask))
+            or (not v25 and supplied != mask)):
         raise ValueError("bad assistant mask")
     turns = {t["assistant_index"]: t for t in row["turns"]}
     if (not turns or len(turns) != len(row["turns"])

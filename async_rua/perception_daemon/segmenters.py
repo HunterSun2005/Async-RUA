@@ -1113,7 +1113,7 @@ class Sam3Segmenter:
         default_prompts: Optional[Sequence[str]] = None,
         request_timeout_s: Optional[float] = None,
         timeout_s: Optional[float] = None,
-        min_score: float = 0.25,
+        min_score: float = 0.35,
         max_masks_per_prompt: int = 4,
         max_prompts_per_tick: Optional[int] = None,
         min_pixels: int = MIN_PIXELS,
@@ -1349,7 +1349,7 @@ class Sam3Segmenter:
         points: Optional[list[tuple[float, float]]] = None,
         labels: Optional[list[int]] = None,
         box: Optional[tuple[float, float, float, float]] = None,
-        min_score: float = 0.25,
+        min_score: float = 0.35,
         max_results: int = 8,
         robot_mask: Optional[np.ndarray] = None,
         multimask: Optional[bool] = None,
@@ -1563,7 +1563,7 @@ class Sam3Segmenter:
                     rgb=rgb,
                     label=label,
                     rm=rm,
-                    min_score=self.min_score,
+                    min_score=max(self.min_score, 0.42) if used_visual_fallback else self.min_score,
                     max_results=None,
                 )
                 if dets:
@@ -1581,7 +1581,7 @@ class Sam3Segmenter:
             ranked.sort(key=lambda item: (item[0], item[1], item[2]))
             kept_masks: list[np.ndarray] = []
             deduped: list[tuple[int, Detection2D]] = []
-            cross_prompt_iou = min(SAME_OUTLINE_IOU, 0.75)
+            cross_prompt_iou = min(SAME_OUTLINE_IOU, 0.55)
             for _fb_rank, _neg_score, orig_idx, det in ranked:
                 if any(_mask_iou(det.mask, prev) > cross_prompt_iou for prev in kept_masks):
                     continue

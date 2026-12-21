@@ -118,8 +118,37 @@ def _f1(pairs):
     return statistics.mean(scores)
 
 
+def _bound_position(action, row):
+    """Resolve a comparable endpoint in metres only when its geometry is available."""
+    if not action:
+        return None
+    state = MockRobotHAL().get_state()
+    if "eef_pose" in row:
+        state = replace(state, eef_pose=row["eef_pose"])
+    if action.name == "lift":
+        if "eef_pose" not in row:
+            return None
+        return (*state.eef_pose[:2], state.eef_pose[2]+action.args.get("dz", 120)/1000)
+    ref = action.ref
+    if not ref or (ref.kind == "here" and "eef_pose" not in row):
+        return None
+    binder = LateBinder(scene_objects(row), geometry=row.get("geometry"), clock_ns=lambda: 0)
+    seg = PlanSegment("s", "g0", 1, 0, "move", "T1_BLENDABLE", ref, action.args)
+    seg.requirements.min_id_conf = .30
+    try:
+        point = list(binder.bind(seg, state).xyz_m)
+    except BindingError:
+        return None
+    dz = action.args.get("dz", {"approach": 80, "carry": 100, "place": 10}.get(action.name, 0))
+    point[2] += (dz-action.args.get("depth", 0))/1000
+    return tuple(x+d/1000 for x, d in zip(point, action.args.get("dxyz", (0, 0, 0))))
+
+
 def evaluate_g0(source, *, tokenizer=None):
     valid = correct = references = matched = escapes = primitives = estimates = 0
+    ref_obj_total = ref_obj_correct = 0
+    done_pairs = []
+    bound_errors = []
     tokens, errors, decisions = [], [], []
     for row in _rows(source):
         if row.get("split") == "train":
@@ -143,6 +172,8 @@ def evaluate_g0(source, *, tokenizer=None):
         tokens.append(count)
         correct += bool(predicted and predicted[0].name == truth[0].name)
         decisions.append((truth[0].name == "keep", predicted[0].name == "keep" if predicted else None))
+        done_pairs.append((any(a.name == "done" for a in truth),
+                           any(a.name == "done" for a in predicted)))
         escapes += sum(a.name == "py" for a in predicted)
         primitives += len(predicted)
         for j, expected in enumerate(truth):
@@ -150,16 +181,29 @@ def evaluate_g0(source, *, tokenizer=None):
             if expected.ref:
                 references += 1
                 matched += bool(actual and _identity(expected.ref) == _identity(actual.ref))
+                if expected.ref.obj_id:
+                    ref_obj_total += 1
+                    ref_obj_correct += bool(actual and actual.ref and actual.ref.obj_id == expected.ref.obj_id)
             if expected.ref or expected.name == "lift":
                 errors.append(_geom_error(expected, actual, row))
+                if any(k in row for k in ("objects", "scene_objects", "geometry", "eef_pose")):
+                    a, b = _bound_position(expected, row), _bound_position(actual, row)
+                    if a is not None and b is not None:
+                        bound_errors.append(100*math.dist(a, b))
     n = len(tokens)
     if not n:
         raise ValueError("no held-out predictions")
+    done_tp = sum(a and b for a, b in done_pairs)
+    done_f1 = 2 * done_tp / max(sum(a for a, _ in done_pairs) + sum(b for _, b in done_pairs), 1)
     metrics = dict(parse_valid_rate=valid/n, output_tokens_p50=statistics.median(tokens),
                    first_primitive_acc=correct/n, ref_acc=matched/references if references else 0.,
                    geom_err_median_cm=statistics.median(errors) if errors else 1e6,
                    geom_err_p90_cm=_p90(errors) if errors else 1e6, keep_append_f1=_f1(decisions),
-                   py_escape_rate=escapes/max(primitives, 1))
+                   py_escape_rate=escapes/max(primitives, 1),
+                   ref_obj_acc=ref_obj_correct/ref_obj_total if ref_obj_total else 0.,
+                   done_f1=done_f1,
+                   geom_err_bound_p90_cm=_p90(bound_errors) if bound_errors else None,
+                   geom_bound_pairs=len(bound_errors))
     return dict(**_gate("G0", metrics, G0_LIMITS), turns=n, estimated_token_counts=estimates)
 
 

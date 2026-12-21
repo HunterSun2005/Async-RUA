@@ -41,6 +41,27 @@ class TranspiledEpisode:
                 "turns": self.turns}
 
 
+def canonical_turns(lines, snapshot_indices, rpcs):
+    """Return half-open ranges. Teacher RPC turns do not constrain the live planner."""
+    if len(lines) != len(snapshot_indices):
+        raise ValueError("line/snapshot index mismatch")
+    result = []
+    start = 0
+    for i, line in enumerate(lines):
+        action = parse_action_line(line)
+        if action.name == "py":
+            raise ValueError("Python action in verified path")
+        if i > start and action.tier == "T0_READONLY":
+            result.append((start, i))
+            start = i
+        if action.tier in ("T0_READONLY", "T2_BARRIER") or i+1-start == 3:
+            result.append((start, i+1))
+            start = i+1
+    if start < len(lines):
+        result.append((start, len(lines)))
+    return result
+
+
 def _mm(vec):
     return "(" + ",".join(str(round(1000*x)) for x in vec) + ")"
 

@@ -30,6 +30,10 @@ Trust tracked objects in the live 3D scene table and act immediately; do NOT sta
 with replan(), look() or probe() unless the target object is missing or occluded.
 T2 needs settlement. Predictions are conditional. Only settled outcomes count.
 On !FLUSH discard invalid plans. Change strategy on try=2/2. Stop on L3.
+Finish with done("ok") once the goal is visibly reached and never repeat relative lifts.
+If grasp settles failed with holding=0 and width<10, call release(w=80) before re-approaching.
+Disambiguate same-label objects with spatial relations and roles.
+Prefer place(ref,dz) over move followed by release.
 Example pick:
 approach(o1.rim,dz=80)
 grasp(o1.rim,mode="rim")
@@ -121,7 +125,7 @@ class AppendOnlyContextManagerV3:
 
     def prepare_delta(self, objects: Iterable[SceneObjectV3], queue: Iterable[PlanSegment],
                       h_ms: float, predict_next_on: str = "-", *,
-                      predicted_tcp: Sequence[float] | None = None) -> tuple[str, dict[str, XYZ]]:
+                      predicted_tcp: Sequence[float] | None = None, refresh: Sequence[str] = ()) -> tuple[str, dict[str, XYZ]]:
         """Snapshot just the moved objects. A discarded preview cannot move the baseline."""
         queue = tuple(queue)
         flight = next((seg for seg in queue if seg.state == "active"), None)
@@ -133,7 +137,7 @@ class AppendOnlyContextManagerV3:
         with self._lock:
             for obj in objects:
                 old = self._positions.get(obj.short_id)
-                if old is None or math.dist(old, obj.pos_xyz) > 0.01 + 1e-12:
+                if obj.short_id in refresh or old is None or math.dist(old, obj.pos_xyz) > 0.01 + 1e-12:
                     lines.append(_row(obj))
                     positions[obj.short_id] = tuple(obj.pos_xyz)
         if flight:

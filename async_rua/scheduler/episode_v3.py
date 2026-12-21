@@ -19,7 +19,7 @@ from async_rua.flush_guard.epoch_guard_v3 import EpochFlushGuardV3
 from async_rua.perception_daemon import PerceptionDaemon
 from async_rua.perception_daemon.affordance import enrich_scene
 from async_rua.perception_daemon.frame_buffer import encode_rgb_jpeg
-from async_rua.perception_daemon.spatial_graph import annotate_relations
+from async_rua.perception_daemon.spatial_graph import LIBERO_FRAME, annotate_relations, frame_from_calibration
 from async_rua.perception_daemon.wrist_refiner import WristRefiner
 from async_rua.recorder import TimelineRecorder
 from .action_line_parser import ActionLineParseError
@@ -38,6 +38,7 @@ class StreamingEpisode:
         self.ids: dict[str, str] = {}
         self.frames = {}
         self.frame_sizes: dict[tuple[str, int], tuple[int, int]] = {}
+        self._pinned_frames: set[tuple[str, int]] = set()
         self.scene = []
         self.scene_ns = -1
         self.binder = LateBinder(frames=self.frames, frame_sizes=self.frame_sizes)
@@ -54,7 +55,13 @@ class StreamingEpisode:
         state = self.hal.get_state()
         if self.scene_ns != self.perception.latest_perception_ns:
             objects, self.scene_ns = self.perception.get_scene_objects()
-            self.scene = annotate_relations(enrich_scene(objects, ids=self.ids, tcp_xyz=state.eef_pose[:3]))
+            frames = self.perception.latest_frames()
+            primary = frames.get("agentview") or next(iter(frames.values()), None)
+            s_frame = frame_from_calibration(primary.calibration) if primary is not None else LIBERO_FRAME
+            self.scene = annotate_relations(
+                enrich_scene(objects, ids=self.ids, tcp_xyz=state.eef_pose[:3]),
+                frame=s_frame,
+            )
             self.binder.registry = self.scene
         return state
 
@@ -88,15 +95,21 @@ class StreamingEpisode:
         images, seqs = [], {}
         for cam in cam_order:
             frame = frames[cam]
-            self.frames[cam, frame.frame_seq] = frame
-            self.frame_sizes[cam, frame.frame_seq] = (size, size)
+            key = (cam, frame.frame_seq)
+            self.frames[key] = frame
+            self.frame_sizes[key] = (size, size)
+            if initial:
+                self._pinned_frames.add(key)
             seqs[cam] = frame.frame_seq
             images.append(self._encode_resized_jpeg(frame, size))
-        # Keep a few turns of frame identities for queued, late-bound pixel references.
-        while len(self.frames) > 8:
-            key = next(iter(self.frames))
-            del self.frames[key]
-            self.frame_sizes.pop(key, None)
+        # Keep a few turns of frame identities for queued, late-bound pixel references,
+        # without evicting the pinned initial task-card frame.
+        while len(self.frames) > 8 + len(self._pinned_frames):
+            evict = next((k for k in self.frames if k not in self._pinned_frames), None)
+            if evict is None:
+                break
+            del self.frames[evict]
+            self.frame_sizes.pop(evict, None)
         return images, seqs
 
     def _observe(self, seg: PlanSegment, cmd: ActionCommand) -> CommandResult:
@@ -291,7 +304,7 @@ class StreamingEpisode:
                     state = self._refresh()
                     images, seqs = self._images(tier)
                     if not self.steps:
-                        seqs = initial_seqs
+                        seqs = {**initial_seqs, **seqs}
                     snap = WorldSnapshot(state.monotonic_ns, self.guard.epoch_id, {}, self.scene,
                                          state.eef_pose, state.gripper_width, state.wrench_6d,
                                          state.in_flight_cmd, is_holding_object=state.is_holding_object,
@@ -299,7 +312,12 @@ class StreamingEpisode:
                     tcp = tuple(round(x*1000) for x in state.eef_pose[:3])
                     delta = f"tcp={tcp} holding={int(state.is_holding_object)} width={round(state.gripper_width*1000)}"
                     if ref_ambiguous_recovery:
-                        valid = ",".join(f"{o.short_id}:{o.label}" for o in self.scene if o.status != "stale")
+                        min_conf = engine._default_min_id_conf
+                        valid = ",".join(
+                            f"{o.short_id}:{o.label}"
+                            for o in self.scene
+                            if o.status != "stale" and o.id_conf >= min_conf
+                        )
                         delta += f" valid_ids=[{valid}]"
                     turn = engine.begin_turn(category, objects=self.scene, delta_text=delta,
                                              images=images, frame_seqs=seqs)

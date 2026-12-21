@@ -15,7 +15,7 @@ from async_rua.flush_guard.epoch_guard_v3 import EpochFlushGuardV3
 from async_rua.perception_daemon.affordance import compute_affordances, enrich_scene
 from async_rua.perception_daemon.daemon import PerceptionDaemon
 from async_rua.perception_daemon.gpu_lease import GpuLease
-from async_rua.perception_daemon.spatial_graph import annotate_relations
+from async_rua.perception_daemon.spatial_graph import LIBERO_FRAME, TABLE_XY_FRAME, annotate_relations
 from async_rua.perception_daemon.wrist_refiner import WristRefiner
 from async_rua.primitives import make_command
 from async_rua.primitives.local import Articulation, GuardedDescent, Insertion, RimCompliance
@@ -40,7 +40,7 @@ def test_multi_bowl_support_and_anchors():
         start = time.perf_counter_ns()
         scene = enrich_scene(reversed(objects), ids=ids, tcp_xyz=(.4, -.1, .2))
         mid = time.perf_counter_ns()
-        annotate_relations(scene)
+        annotate_relations(scene, frame=TABLE_XY_FRAME)
         end = time.perf_counter_ns()
         timings.append((end-start, end-mid))
     total_ns, graph_ns = np.median(timings, axis=0)

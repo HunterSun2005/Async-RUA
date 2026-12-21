@@ -858,4 +858,30 @@ def fuse_multiview_detections(
             )
         )
 
-    return fused
+    return suppress_cross_label_ghosts(fused)
+
+
+def suppress_cross_label_ghosts(
+    fused: Sequence[FusedObservation3D],
+    *,
+    dist_m: float = 0.035,
+    z_dist_m: float = 0.035,
+    low_conf: float = 0.50,
+) -> list[FusedObservation3D]:
+    """Suppress low-confidence cross-label duplicates sitting on the same 3D centroid."""
+    ordered = sorted(fused, key=lambda o: (-o.conf, -o.num_points, o.label))
+    kept: list[FusedObservation3D] = []
+    for cand in ordered:
+        duplicate = False
+        cx, cy, cz = cand.pos_xyz
+        for prev in kept:
+            if _labels_compatible(cand.label, prev.label):
+                continue
+            px, py, pz = prev.pos_xyz
+            if math.hypot(cx - px, cy - py) <= dist_m and abs(cz - pz) <= z_dist_m:
+                if cand.conf <= low_conf or cand.conf <= prev.conf * 0.85:
+                    duplicate = True
+                    break
+        if not duplicate:
+            kept.append(cand)
+    return kept
