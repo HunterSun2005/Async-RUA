@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import math
 from dataclasses import replace
 from typing import TYPE_CHECKING
+
+from PIL import Image
 
 from async_rua.context_manager.kv_prompt_v3 import AppendOnlyContextManagerV3
 from async_rua.contracts import (
@@ -41,9 +44,10 @@ class StreamingEpisode:
         self.next_servo_ns = 0
         self.engine: StreamingEngineV3
         self.done = False
-        self.vision = "S0"
+        self.vision = "S2"
         self.steps = self.aborts = 0
         self.replies = []
+        self._seen_settled_barriers: set[str] = set()
 
     def _refresh(self) -> RobotState:
         state = self.hal.get_state()
@@ -53,16 +57,39 @@ class StreamingEpisode:
             self.binder.registry = self.scene
         return state
 
-    def _images(self, count: int) -> tuple[list[bytes], dict[str, int]]:
-        if not count or not self.cfg.include_images_in_prompt:
+    @staticmethod
+    def _encode_resized_jpeg(frame, size: int) -> bytes:
+        img = Image.fromarray(frame.rgb).convert("RGB")
+        if img.size != (size, size):
+            img = img.resize((size, size), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=82)
+        return buf.getvalue()
+
+    def _images(self, tier: str, *, initial: bool = False) -> tuple[list[bytes], dict[str, int]]:
+        if not self.cfg.include_images_in_prompt or (not initial and tier == "S0"):
             return [], {}
         frames = self.perception.latest_frames()
+        if not frames:
+            return [], {}
+        if initial:
+            # Match training S2 task card: 1 agentview frame at 384x384 (fallback to first cam).
+            cam_order = ["agentview"] if "agentview" in frames else sorted(frames)[:1]
+            size = 384
+        elif tier == "S1":
+            cam_order = ["wrist"] if "wrist" in frames else sorted(frames)[:1]
+            size = 256
+        else:
+            preferred = [c for c in ("wrist", "agentview") if c in frames]
+            extras = [c for c in sorted(frames) if c not in preferred]
+            cam_order = (preferred + extras)[:2]
+            size = 384
         images, seqs = [], {}
-        for cam in sorted(frames, key=lambda c: c != "wrist")[:count]:
+        for cam in cam_order:
             frame = frames[cam]
             self.frames[cam, frame.frame_seq] = frame
             seqs[cam] = frame.frame_seq
-            images.append(frame.rgb_jpeg or encode_rgb_jpeg(frame.rgb))
+            images.append(self._encode_resized_jpeg(frame, size))
         # Keep a few turns of frame identities for queued, late-bound pixel references.
         while len(self.frames) > 8:
             del self.frames[next(iter(self.frames))]
@@ -155,9 +182,10 @@ class StreamingEpisode:
         timeout = min(self.task.timeout_s, self.cfg.timeout_s)
         deadline = start + timeout * 1e9
         self.perception.start()
-        seeded = await self.perception.wait_until_seeded(min(.8, timeout))
+        seed_timeout = min(4.0 if self.cfg.perception_backend == "sam3" else .8, timeout)
+        seeded = await self.perception.wait_until_seeded(seed_timeout)
         self._refresh()
-        images, initial_seqs = self._images(2)
+        images, initial_seqs = self._images("S2", initial=True)
         context = AppendOnlyContextManagerV3(self.task.instruction, self.scene, images)
         handlers = {"look": self._observe, "probe": self._observe, "done": self._finish,
                     "approach": self._approach}
@@ -166,10 +194,16 @@ class StreamingEpisode:
             def dispatch_local(seg, cmd):
                 return send_local(cmd, rim=seg.name == "grasp" and seg.args.get("mode") == "rim")
 
-            handlers.update(dict.fromkeys(("arc", "push_pull", "grasp", "place", "insert"), dispatch_local))
+            # Use local force-feedback FSMs for articulated/insertion primitives; keep
+            # grasp/place on the calibrated HAL send_motion controller so LIBERO descents
+            # do not stall at 0.03 m/s or false-abort on normal rim contact.
+            handlers.update(dict.fromkeys(("arc", "push_pull", "insert"), dispatch_local))
+        sam3_mode = self.cfg.perception_backend == "sam3"
         self.engine = engine = StreamingEngineV3(
             self.hal, guard=self.guard, context=context, binder=self.binder, recorder=self.recorder,
             handlers=handlers,
+            default_min_id_conf=0.30 if sam3_mode else 0.45,
+            default_max_geometry_age_ms=5000.0 if sam3_mode else 500.0,
         )
         bootstrap_s = (now_ns() - start)/1e9
         self.guard.on_flush(lambda event: self.perception.request_keyframe())
@@ -196,13 +230,24 @@ class StreamingEpisode:
                 if self.steps >= self.cfg.max_steps and not engine.queue and job is None:
                     break
                 recovery = last_epoch != self.guard.epoch_id
-                category = "recovery" if recovery else self.vision
+                # Upgrade idle turns after a T2_BARRIER settles so the policy sees fresh grasp/place images,
+                # while keeping in-flight lookahead turns at S0 (fast, 0-image streaming).
+                for rcr in context.get_rcr_lines():
+                    parts = rcr.split()
+                    if (len(parts) == 3 and parts[1] in ("grasp", "place", "release", "insert", "push_pull")
+                            and parts[0] not in self._seen_settled_barriers):
+                        self._seen_settled_barriers.add(parts[0])
+                        if not engine.queue and self.vision == "S0":
+                            self.vision = "S2"
+                if not engine.queue and self.steps > 0 and self.vision == "S0":
+                    self.vision = "S1"
+                category = "recovery" if recovery else ("S0" if engine.queue.active and self.vision == "S2" else self.vision)
                 lookahead = self.cfg.enable_lookahead is not False and mode == "async_m2"
                 if (job is None and self.steps < self.cfg.max_steps and not self.done
                         and (not engine.queue or (lookahead and len(engine.queue) == 1 and engine.queue.active))
                         and engine.should_lookahead(category)):
                     tier = engine.recovery_tier if recovery else category
-                    images, seqs = self._images({"S0": 0, "S1": 1, "S2": 2}[tier])
+                    images, seqs = self._images(tier)
                     if not self.steps:
                         seqs = initial_seqs
                     state = self._refresh()

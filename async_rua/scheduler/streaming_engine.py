@@ -310,8 +310,12 @@ class StreamingEngineV3:
     def __init__(self, hal: RobotHAL, *, guard: EpochFlushGuardV3 | None = None,
                  binder: LateBinder | None = None, context: AppendOnlyContextManagerV3 | None = None,
                  recorder: EventRecorder | None = None, clock_ns: Callable[[], int] = now_ns,
-                 handlers: Mapping[str, Callable[[PlanSegment, ActionCommand], CommandResult]] | None = None):
+                 handlers: Mapping[str, Callable[[PlanSegment, ActionCommand], CommandResult]] | None = None,
+                 default_min_id_conf: float = 0.45,
+                 default_max_geometry_age_ms: float = 500.0):
         self.hal, self.context, self.recorder = hal, context, recorder
+        self._default_min_id_conf = float(default_min_id_conf)
+        self._default_max_geometry_age_ms = float(default_max_geometry_age_ms)
         self.guard = guard or EpochFlushGuardV3(hal, recorder, clock_ns=clock_ns)
         self.guard.attach_hal(hal)
         self._lock = self.guard.dispatch_lock
@@ -437,7 +441,11 @@ class StreamingEngineV3:
 
     def _propose(self, turn: StreamingTurn, line: ParsedActionLine) -> PlanSegment:
         parent = self.queue.items[-1] if self.queue else None
-        c = CommitConditions(turn.epoch_id)
+        c = CommitConditions(
+            turn.epoch_id,
+            min_id_conf=self._default_min_id_conf,
+            max_geometry_age_ms=self._default_max_geometry_age_ms,
+        )
         if parent and parent.tier == "T2_BARRIER":
             c.parent_seg_id = parent.seg_id
             c.required_parent_outcome = "done"

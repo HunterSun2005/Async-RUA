@@ -1465,16 +1465,31 @@ class Sam3Segmenter:
             for label, text_prompt in prompts:
                 if self.cancel_event.is_set():
                     return []
-                body = {
-                    "image_id": key,
-                    "text": text_prompt,
-                    "max_masks": self.max_masks_per_prompt,
-                    "min_score": self.min_score,
-                }
-                data = self._post_segment_with_reupload(rgb, key, body)
+                candidates = [text_prompt]
+                words = text_prompt.split()
+                if len(words) >= 2:
+                    # Open-vocab fallback: drop unrecognized leading modifiers (e.g. "akita black bowl" -> "black bowl" -> "bowl").
+                    for drop in range(1, min(3, len(words))):
+                        sub = " ".join(words[drop:])
+                        if sub and sub not in candidates:
+                            candidates.append(sub)
+                masks: list[dict[str, Any]] = []
+                for cand in candidates:
+                    if self.cancel_event.is_set():
+                        return []
+                    body = {
+                        "image_id": key,
+                        "text": cand,
+                        "max_masks": self.max_masks_per_prompt,
+                        "min_score": self.min_score,
+                    }
+                    data = self._post_segment_with_reupload(rgb, key, body)
+                    masks = data.get("masks", [])
+                    if masks:
+                        break
                 detections.extend(
                     self._decode_and_filter_masks(
-                        data.get("masks", []),
+                        masks,
                         rgb=rgb,
                         label=label,
                         rm=rm,

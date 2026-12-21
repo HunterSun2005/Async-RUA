@@ -366,8 +366,14 @@ class AsyncRUARunner:
         lease = GpuLease()
         perception = PerceptionDaemon(
             self.hal, gpu_lease=lease, task_instruction=task.instruction,
-            config=PerceptionConfig(rate_hz=cfg.perception_rate_hz, segmenter_backend=cfg.perception_backend,
-                                    sam3_url=cfg.sam3_url, seed=cfg.seed, lazy_jpeg=True),
+            config=PerceptionConfig(
+                rate_hz=cfg.perception_rate_hz,
+                segmenter_backend=cfg.perception_backend,
+                sam3_url=cfg.sam3_url,
+                stale_timeout_ms=6000 if cfg.perception_backend == "sam3" else 2000,
+                seed=cfg.seed,
+                lazy_jpeg=True,
+            ),
             recorder=recorder, epoch_provider=lambda: guard.epoch_id,
         )
         client, owned = self._build_inference_client()
