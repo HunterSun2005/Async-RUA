@@ -46,6 +46,8 @@ class StreamingEpisode:
         self.next_servo_ns = 0
         self.engine: StreamingEngineV3
         self.done = False
+        self._done_requested_ns: int | None = None
+        self._done_settle_ns: int = 500_000_000
         self.vision = "S2"
         self.steps = self.aborts = 0
         self.replies = []
@@ -102,9 +104,9 @@ class StreamingEpisode:
                 self._pinned_frames.add(key)
             seqs[cam] = frame.frame_seq
             images.append(self._encode_resized_jpeg(frame, size))
-        # Keep a few turns of frame identities for queued, late-bound pixel references,
+        # Keep several turns of frame identities for queued, late-bound pixel references,
         # without evicting the pinned initial task-card frame.
-        while len(self.frames) > 8 + len(self._pinned_frames):
+        while len(self.frames) > 24 + len(self._pinned_frames):
             evict = next((k for k in self.frames if k not in self._pinned_frames), None)
             if evict is None:
                 break
@@ -143,7 +145,12 @@ class StreamingEpisode:
         return CommandResult(cmd.cmd_id, cmd.epoch_id, "completed")
 
     def _finish(self, seg: PlanSegment, cmd: ActionCommand) -> CommandResult:
-        self.done = True
+        state = self.hal.get_state()
+        if state.is_holding_object:
+            self.guard.trigger_flush("L0_REPLAN", "done_while_holding", state)
+            return CommandResult(cmd.cmd_id, cmd.epoch_id, "noop")
+        if self._done_requested_ns is None:
+            self._done_requested_ns = now_ns()
         return CommandResult(cmd.cmd_id, cmd.epoch_id, "completed")
 
     def _approach(self, seg: PlanSegment, cmd: ActionCommand) -> CommandResult:
@@ -247,6 +254,7 @@ class StreamingEpisode:
             default_min_id_conf=0.30 if sam3_mode else 0.45,
             default_max_geometry_age_ms=5000.0 if sam3_mode else 500.0,
             enable_blending=blend_enabled,
+            queue_max_depth=4,
         )
         bootstrap_s = (now_ns() - start)/1e9
         self.guard.on_flush(lambda event: self.perception.request_keyframe())
@@ -256,6 +264,11 @@ class StreamingEpisode:
         try:
             while now_ns() < deadline and not self.guard.estop_latched:
                 state = self._refresh()
+                if (self._done_requested_ns is not None
+                        and not engine.queue
+                        and state.in_flight_cmd is None
+                        and now_ns() - self._done_requested_ns >= self._done_settle_ns):
+                    self.done = True
                 if self.hal.check_goal()[0] or episode_over() or self.done:
                     break
                 self._servo(state)
@@ -286,7 +299,8 @@ class StreamingEpisode:
                     self.vision = "S1"
                 category = "recovery" if recovery else ("S0" if engine.queue.active and self.vision == "S2" else self.vision)
                 lookahead = self.cfg.enable_lookahead is not False and mode == "async_m2"
-                if (job is None and self.steps < self.cfg.max_steps and not self.done
+                if (job is None and self.steps < self.cfg.max_steps
+                        and not self.done and self._done_requested_ns is None
                         and (not engine.queue or (lookahead and len(engine.queue) == 1 and engine.queue.active))
                         and engine.should_lookahead(category)):
                     tier = engine.recovery_tier if recovery else category

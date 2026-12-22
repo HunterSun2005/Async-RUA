@@ -31,6 +31,10 @@ Category = Literal["S0", "S1", "S2", "recovery"]
 Registry = ObjectRegistry | Mapping[str, SceneObject] | Sequence[SceneObjectV3]
 
 
+class RetryBudgetExceeded(ActionLineParseError):
+    """Raised when a segment exceeds its L2 retry budget (distinct from syntax/plan errors)."""
+
+
 def _quantile(samples: Iterable[float], q: float) -> float:
     ordered = sorted(samples)
     return ordered[math.ceil(q * len(ordered)) - 1]
@@ -202,10 +206,22 @@ class LateBinder:
         if frame.robot_mask is not None and frame.robot_mask[v, u]:
             raise BindingError("ref_ambiguous")
         valid = patch[np.isfinite(patch) & (patch > 0)]
-        if len(valid) < 3 or np.ptp(valid) > .02:
-            raise BindingError("ref_ambiguous")
-        xyz = back_project_pixels([u], [v], [np.median(valid)], frame.calibration)[0]
-        return BoundTarget(tuple(xyz), registry_version=frame.frame_seq, bound_ns=ts,
+        if len(valid) >= 3 and np.ptp(valid) <= .02:
+            depth_m = float(np.median(valid))
+        else:
+            # Edge depth jump fallback: inspect a 5x5 patch and take the foreground cluster.
+            patch5 = frame.depth[max(0, v-2):v+3, max(0, u-2):u+3]
+            valid5 = patch5[np.isfinite(patch5) & (patch5 > 0)]
+            if len(valid5) < 5:
+                raise BindingError("ref_ambiguous")
+            fg_cut = float(np.percentile(valid5, 35))
+            fg = valid5[valid5 <= fg_cut + 0.015]
+            if len(fg) < 3 or np.ptp(fg) > 0.03:
+                raise BindingError("ref_ambiguous")
+            depth_m = float(np.median(fg))
+        xyz = back_project_pixels([u], [v], [depth_m], frame.calibration)[0]
+        bound_xyz = (float(xyz[0]), float(xyz[1]), max(float(xyz[2]), 0.0))
+        return BoundTarget(bound_xyz, registry_version=frame.frame_seq, bound_ns=ts,
                            geometry_age_ms=max(0, (ts - frame.monotonic_ns) / 1e6))
 
     def _resolve(self, ref: RefSpec, state: RobotState, ts: int) -> BoundTarget:
@@ -338,7 +354,8 @@ class StreamingEngineV3:
                  enable_blending: bool = False,
                  blend_window_ms: float = 260.0,
                  blend_radius_m: float = 0.03,
-                 approach_goal_tolerance_m: float = 0.022):
+                 approach_goal_tolerance_m: float = 0.022,
+                 queue_max_depth: int = 3):
         self.hal, self.context, self.recorder = hal, context, recorder
         self._default_min_id_conf = float(default_min_id_conf)
         self._default_max_geometry_age_ms = float(default_max_geometry_age_ms)
@@ -353,7 +370,7 @@ class StreamingEngineV3:
         self.clock = clock_ns
         self.binder = binder or LateBinder(clock_ns=clock_ns)
         self.handlers = dict(handlers or {})
-        self.queue = PlanQueue(clock_ns=clock_ns, on_change=self._lifecycle)
+        self.queue = PlanQueue(max_depth=queue_max_depth, clock_ns=clock_ns, on_change=self._lifecycle)
         self.gate = PredicateBarrierGate(self.guard)
         self.deadline = DeadlineTrigger()
         self.metrics = OverlapMetrics()
@@ -378,8 +395,19 @@ class StreamingEngineV3:
                      name=seg.name, state=seg.state)
 
     @staticmethod
-    def _key(seg: PlanSegment) -> tuple[str, str]:
-        return (seg.ref.obj_id or seg.ref.geom_id or str(seg.ref) if seg.ref else "here", seg.name)
+    def _key(seg: PlanSegment) -> tuple[str, str] | None:
+        if seg.ref is None or seg.ref.kind == "here":
+            return None
+        return (seg.ref.obj_id or seg.ref.geom_id or str(seg.ref), seg.name)
+
+    @staticmethod
+    def _dispatch_reject_reason(result) -> str:
+        msg = str(getattr(result, "message", "") or "").strip()
+        if not msg:
+            return "dispatch_rejected"
+        head = msg.split(":", 1)[0].strip()
+        token = "_".join(head.split())[:30]
+        return f"dispatch_rejected:{token}" if token else "dispatch_rejected"
 
     def _valid_object_summary(self) -> list[str]:
         reg = self.binder.registry
@@ -409,8 +437,9 @@ class StreamingEngineV3:
             retry = None
             if active and event.level == "L2_COMPLIANT_ABORT":
                 key = self._key(active)
-                retry = self.guard.retries.record(*key)
-                self._retry[key] = retry
+                if key is not None:
+                    retry = self.guard.retries.record(*key)
+                    self._retry[key] = retry
             if event.reason == "ref_ambiguous":
                 self.recovery_tier = "S2"
             else:
@@ -426,6 +455,7 @@ class StreamingEngineV3:
                 changed = self._valid_object_summary() if event.reason == "ref_ambiguous" else ()
                 self.context.record_flush(
                     event, dropped, changed_objs=changed, retry_count=retry.count if retry else 0,
+                    retry_budget=self.guard.retries.budget,
                 )
 
     def horizon_ms(self, state: RobotState) -> float:
@@ -530,9 +560,10 @@ class StreamingEngineV3:
             seg.post = [Predicate("holding"), Predicate("width_in", {"min": .001, "max": .079})]
         elif line.name == "release" or (line.name == "place" and line.args.get("release", 1)):
             seg.post = [Predicate("not_holding")]
-        retry = self._retry.get(self._key(seg))
+        key = self._key(seg)
+        retry = self._retry.get(key) if key is not None else None
         if retry and not retry.allowed:
-            raise ActionLineParseError(retry.reason)
+            raise RetryBudgetExceeded(retry.reason)
         self.queue.propose(seg)
         return seg
 
@@ -556,6 +587,9 @@ class StreamingEngineV3:
                     self.tick()
                     if turn is not self.inflight:
                         break
+            except RetryBudgetExceeded:
+                self.guard.trigger_flush("L0_REPLAN", "retry_budget_exceeded", self.hal.get_state())
+                raise
             except (ActionLineParseError, OverflowError):
                 self.guard.trigger_flush("L0_REPLAN", "invalid_plan", self.hal.get_state())
                 raise
@@ -593,6 +627,8 @@ class StreamingEngineV3:
             self.context.record_settled(seg)
         if success:
             self.deadline.durations[seg.name].append((seg.settled_ns - seg.started_ns) / 1e6)
+            self.guard.retries.reset()
+            self._retry.clear()
         else:
             self.guard.trigger_flush("L0_REPLAN", f"{seg.name}_failed", state)
 
@@ -671,7 +707,7 @@ class StreamingEngineV3:
             return self._promote_blended(active, nxt, state)
         if result.status == "accepted":
             return self._promote_blended(active, nxt, state)
-        self.guard.trigger_flush("L0_REPLAN", "dispatch_rejected", state)
+        self.guard.trigger_flush("L0_REPLAN", self._dispatch_reject_reason(result), state)
         return None
 
     def tick(self, state: RobotState | None = None) -> PlanSegment | None:
@@ -755,7 +791,12 @@ class StreamingEngineV3:
             if seg is not newly_bound and seg.binding and not seg.binding.frozen and not self._bind(seg, state):
                 return None
             if not commit_ready(seg, state, epoch, self.clock()) or parent_ready(seg, self._outcomes) is not True:
-                self.guard.trigger_flush("L0_REPLAN", "commit_conditions", state)
+                c_reason = "commit_conditions"
+                if seg.requirements.require_holding is True and not state.is_holding_object:
+                    c_reason = "commit_need_holding"
+                elif seg.requirements.require_holding is False and state.is_holding_object:
+                    c_reason = "commit_need_empty"
+                self.guard.trigger_flush("L0_REPLAN", c_reason, state)
                 return None
             if gated:
                 if self.gate.try_pop_ready(state, epoch, parent_outcomes=self._outcomes) is not seg:
@@ -781,7 +822,7 @@ class StreamingEngineV3:
                 self.metrics.stale_commands += 1
             if (result.status not in ("accepted", "completed", "noop", "blended")
                     or result.cmd_id != seg.seg_id or result.epoch_id != epoch):
-                self.guard.trigger_flush("L0_REPLAN", "dispatch_rejected", state)
+                self.guard.trigger_flush("L0_REPLAN", self._dispatch_reject_reason(result), state)
                 return None
             self.queue.transition(seg, "active")
             gap = (seg.started_ns - self._idle_since) / 1e9

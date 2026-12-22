@@ -2620,7 +2620,17 @@ class LiberoRuaHarnessAdapter:
                 float(ang_vel[2]),
             ]
             self._eef_speed_mps = float(np.linalg.norm(lin_vel))
-            self._wrench_6d = [float(v) for v in wrench_6d]
+            # During stationary gripper_close / gripper_open phases, rigid-body finger squeezing
+            # creates large internal reaction forces on the wrist FT sensor that are not arm collisions.
+            # Keep injected fault-test wrenches intact.
+            if (
+                self._active_exec is not None
+                and self._active_exec.phase in ("gripper_close", "gripper_open")
+                and now_ns() >= self._injected_wrench_until_ns
+            ):
+                self._wrench_6d = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            else:
+                self._wrench_6d = [float(v) for v in wrench_6d]
             if self._clock_mode == "eval_pause_idle":
                 # Publish the timestamp atomically with the wrench. The step counter
                 # advances after this read, and idle refreshes do not step physics.

@@ -92,10 +92,11 @@ DEFAULT_CMD_STOP_ON_FORCE_N: float = 8.0
 #: LIBERO per-primitive L2 contact-force profiles (N). Grasping / pushing an arc / placing legitimately
 #: load the hand more than free-space moves; compliant insertion must stay gentle.
 LIBERO_PRIMITIVE_FORCE_LIMITS: dict[str, float] = {
-    "grasp": 16.0,
-    "arc": 18.0,
-    "push_arc": 18.0,
-    "place_on": 15.0,
+    "grasp": 35.0,
+    "release": 25.0,
+    "arc": 22.0,
+    "push_arc": 22.0,
+    "place_on": 22.0,
     "compliant_insert": 6.0,
 }
 

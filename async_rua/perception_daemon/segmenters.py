@@ -259,7 +259,7 @@ _VISUAL_CONTAINER_FALLBACKS: dict[str, tuple[str, ...]] = {
     "corn": ("can",),
     "spam": ("can", "box"),
     "cheese": ("cheese box", "box", "package"),
-    "butter": ("butter box", "box", "package"),
+    "butter": ("butter box", "yellow box", "box", "package", "carton"),
     "pudding": ("pudding box", "box", "package"),
     "macaroni": ("box", "carton", "package"),
     "pasta": ("box", "package"),
@@ -282,8 +282,15 @@ _VISUAL_CONTAINER_FALLBACKS: dict[str, tuple[str, ...]] = {
     "soda": ("can", "bottle"),
     "water": ("bottle",),
     "ramekin": ("small bowl", "cup", "bowl"),
-    "caddy": ("basket", "container", "tray"),
+    "caddy": ("basket", "container", "tray", "organizer", "holder"),
     "coaster": ("pad", "mat"),
+    "pot": ("moka pot", "coffee pot", "kettle", "pitcher", "silver pot"),
+    "stove": ("burner", "stovetop", "cooktop", "hotplate"),
+    "drawer": ("cabinet drawer", "wooden drawer", "handle", "cabinet"),
+    "cabinet": ("wooden cabinet", "shelf", "cupboard", "drawer"),
+    "microwave": ("oven", "appliance", "box"),
+    "book": ("notebook", "binder", "folder"),
+    "mug": ("cup", "coffee mug"),
     # Industrial / CAD tabletop parts
     "cover": ("white box", "white block", "block"),
     "lid": ("white box", "white block", "block"),
@@ -310,6 +317,30 @@ _GENERIC_UMBRELLA_PLURALS: frozenset[str] = frozenset(
         "targets", "obstacles", "shapes",
     }
 )
+
+_PRESERVE_S_NOUNS: frozenset[str] = frozenset(
+    {
+        "beans", "cookies", "crackers", "chips", "fries", "noodles", "oats",
+        "peas", "nuts", "raisins", "grapes", "berries", "cherries", "strawberries",
+        "glass", "glasses", "scissors", "tongs", "pliers", "thermos", "compass",
+        "mattress", "harness", "chassis", "brass", "grass", "chess", "dress",
+        "press", "gas", "bus", "lens", "cactus", "citrus", "asparagus", "hummus",
+        "couscous", "series", "species",
+    }
+)
+
+
+def _singularize_head_token(tok: str) -> str:
+    """Conservatively singularize a plural English head noun (e.g. 'pots' -> 'pot', 'boxes' -> 'box')."""
+    if len(tok) <= 3 or "_" in tok or tok in _PRESERVE_S_NOUNS:
+        return tok
+    if tok.endswith("ies") and len(tok) > 4:
+        return tok[:-3] + "y"
+    if tok.endswith(("ches", "shes", "xes", "zes")) and len(tok) > 4:
+        return tok[:-2]
+    if tok.endswith("s") and not tok.endswith(("ss", "us", "is", "os")):
+        return tok[:-1]
+    return tok
 
 _PUNCT_SPLIT_RE = re.compile(r"[,.;:!?()\[\]\"/]+")
 _POSSESSIVE_RE = re.compile(r"'s\b")
@@ -390,6 +421,8 @@ def extract_query_labels_from_instruction(instruction: str) -> list[str]:
         if "divider" in tokens and tokens[-1] in ("divider", "wall", "barrier", "panel"):
             phrase = "divider"
         else:
+            if "_" not in " ".join(tokens):
+                tokens[-1] = _singularize_head_token(tokens[-1])
             phrase = " ".join(tokens)
 
         head = tokens[-1]
@@ -1113,7 +1146,7 @@ class Sam3Segmenter:
         default_prompts: Optional[Sequence[str]] = None,
         request_timeout_s: Optional[float] = None,
         timeout_s: Optional[float] = None,
-        min_score: float = 0.35,
+        min_score: float = 0.30,
         max_masks_per_prompt: int = 4,
         max_prompts_per_tick: Optional[int] = None,
         min_pixels: int = MIN_PIXELS,
@@ -1349,7 +1382,7 @@ class Sam3Segmenter:
         points: Optional[list[tuple[float, float]]] = None,
         labels: Optional[list[int]] = None,
         box: Optional[tuple[float, float, float, float]] = None,
-        min_score: float = 0.35,
+        min_score: float = 0.30,
         max_results: int = 8,
         robot_mask: Optional[np.ndarray] = None,
         multimask: Optional[bool] = None,
@@ -1563,7 +1596,7 @@ class Sam3Segmenter:
                     rgb=rgb,
                     label=label,
                     rm=rm,
-                    min_score=max(self.min_score, 0.42) if used_visual_fallback else self.min_score,
+                    min_score=max(self.min_score, 0.34) if used_visual_fallback else self.min_score,
                     max_results=None,
                 )
                 if dets:
@@ -1581,7 +1614,7 @@ class Sam3Segmenter:
             ranked.sort(key=lambda item: (item[0], item[1], item[2]))
             kept_masks: list[np.ndarray] = []
             deduped: list[tuple[int, Detection2D]] = []
-            cross_prompt_iou = min(SAME_OUTLINE_IOU, 0.55)
+            cross_prompt_iou = min(SAME_OUTLINE_IOU, 0.75)
             for _fb_rank, _neg_score, orig_idx, det in ranked:
                 if any(_mask_iou(det.mask, prev) > cross_prompt_iou for prev in kept_masks):
                     continue

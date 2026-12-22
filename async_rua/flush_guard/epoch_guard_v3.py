@@ -62,21 +62,29 @@ class RetryBudget:
         return RetryDecision(count, self.budget, "S2" if count >= 2 else "S1",
                              "REJECT_RETRY_BUDGET" if count > self.budget else "")
 
+    def reset(self, key: tuple[str, str] | None = None) -> None:
+        with self._lock:
+            if key is None:
+                self._counts.clear()
+            else:
+                self._counts.pop(key, None)
+
 
 class EpochFlushGuardV3(EpochFlushGuard):
     """Serialize epoch transitions with HAL submission using the v1 dispatch lock."""
 
     def __init__(self, hal: RobotHAL | None = None, recorder: EventRecorder | None = None,
-                 **kwargs: Any):
+                 *, retry_budget: int = 2, **kwargs: Any):
         defaults = dict(default_l2_force_limit_n=14, l2_sustain_ms=100, retract_distance_m=0.025,
                         l3_force_limit_n=55, l3_sustain_ms=150, l3_consecutive_breaches=3,
                         l1_displacement_threshold_m=0.05, primitive_force_limits=LIBERO_PRIMITIVE_FORCE_LIMITS)
         super().__init__(hal, recorder, **{**defaults, **kwargs})
-        self.retries = RetryBudget()
+        self.retries = RetryBudget(budget=retry_budget)
 
     @classmethod
     def for_libero(cls, *args: Any, **kwargs: Any) -> EpochFlushGuardV3:
-        kwargs.setdefault("l2_sustain_ms", 100)
+        kwargs.setdefault("l2_sustain_ms", 200)
+        kwargs.setdefault("retry_budget", 3)
         return super().for_libero(*args, **kwargs)
 
     @property

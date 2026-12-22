@@ -406,12 +406,12 @@ def test_episode_probe_refreshes_scene_and_binder_from_text_and_cached_pixel(pro
 def test_episode_probe_pixel_falls_back_to_latest_after_cache_eviction(probe_episode):
     episode, engine, sam, frame = probe_episode
     sam.segment_prompt.return_value = []
-    for seq in range(19, 28):
+    for seq in range(19, 44):
         latest = replace(frame, frame_seq=seq)
         episode.perception.latest_frames.return_value = {"agentview": latest}
         episode._images("S1")
     assert episode.frames.keys() == episode.frame_sizes.keys()
-    assert len(episode.frames) == 8 and ("agentview", 19) not in episode.frame_sizes
+    assert len(episode.frames) == 24 and ("agentview", 19) not in episode.frame_sizes
     assert episode.frame_sizes["agentview", 27] == (256, 256)
     engine.feed(engine.begin_turn(), "probe(px(agent,100,200,f=19))", complete=True)
     sam.segment_prompt.assert_called_once_with(latest, points=[(200, 400)], labels=[1])

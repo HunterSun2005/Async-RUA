@@ -149,6 +149,7 @@ def evaluate_g0(source, *, tokenizer=None):
     ref_obj_total = ref_obj_correct = 0
     done_pairs = []
     bound_errors = []
+    contact_errors, hover_errors = [], []
     tokens, errors, decisions = [], [], []
     for row in _rows(source):
         if row.get("split") == "train":
@@ -185,7 +186,12 @@ def evaluate_g0(source, *, tokenizer=None):
                     ref_obj_total += 1
                     ref_obj_correct += bool(actual and actual.ref and actual.ref.obj_id == expected.ref.obj_id)
             if expected.ref or expected.name == "lift":
-                errors.append(_geom_error(expected, actual, row))
+                err = _geom_error(expected, actual, row)
+                errors.append(err)
+                if expected.name in ("grasp", "place", "insert", "push_pull", "arc"):
+                    contact_errors.append(err)
+                elif expected.name in ("approach", "lift", "carry", "move"):
+                    hover_errors.append(err)
                 if any(k in row for k in ("objects", "scene_objects", "geometry", "eef_pose")):
                     a, b = _bound_position(expected, row), _bound_position(actual, row)
                     if a is not None and b is not None:
@@ -202,6 +208,8 @@ def evaluate_g0(source, *, tokenizer=None):
                    py_escape_rate=escapes/max(primitives, 1),
                    ref_obj_acc=ref_obj_correct/ref_obj_total if ref_obj_total else 0.,
                    done_f1=done_f1,
+                   geom_err_contact_median_cm=statistics.median(contact_errors) if contact_errors else None,
+                   geom_err_hover_median_cm=statistics.median(hover_errors) if hover_errors else None,
                    geom_err_bound_p90_cm=_p90(bound_errors) if bound_errors else None,
                    geom_bound_pairs=len(bound_errors))
     return dict(**_gate("G0", metrics, G0_LIMITS), turns=n, estimated_token_counts=estimates)
