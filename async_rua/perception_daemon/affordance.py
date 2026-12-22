@@ -41,9 +41,18 @@ def principal_yaw(points: np.ndarray, fallback: float) -> float:
     return .5 * math.atan2(2 * xy_cov, xx - yy)
 
 
+_RIM_GRASP_LABELS = ("bowl", "cup", "mug", "pot", "pan", "rim")
+_MUG_CUP_LABELS = ("cup", "mug", "pot")
+_SURFACE_NO_RIM_LABELS = (
+    "plate", "tray", "basket", "stove", "burner", "table", "cabinet",
+    "shelf", "drawer", "microwave", "caddy", "rack", "mat", "pad", "coaster", "fixture",
+)
+
+
 def compute_affordances(obj: SceneObject, short_id: str = "o1", *,
                         frame: RGBDFrame | None = None, points: np.ndarray | None = None,
-                        tcp_xyz: XYZ = (0., 0., 0.)) -> SceneObjectV3:
+                        tcp_xyz: XYZ = (0., 0., 0.),
+                        affordance_profile: str = "v26") -> SceneObjectV3:
     out = SceneObjectV3.from_v1(obj, short_id=short_id)
     out.version = obj.last_seen_ns
     x, y, z = obj.pos_xyz
@@ -70,13 +79,28 @@ def compute_affordances(obj: SceneObject, short_id: str = "o1", *,
     out.grasp_width, out.grasp_yaw = width, yaw
     anchors = out.anchors
     anchors["top"] = (x, y, top)
+    anchors["grip"] = (x, y, max(z, top - 0.025))
     label = obj.label.lower()
-    if any(s in label for s in ("bowl", "cup", "mug", "pot", "plate", "pan", "tray", "basket", "rim")):
-        out.rim_z = top
-        rim = dict(north=(x, y+d/2, top), south=(x, y-d/2, top),
-                   east=(x+w/2, y, top), west=(x-w/2, y, top))
-        anchors.update({"rim_" + k: v for k, v in rim.items()})
-        anchors["rim"] = anchors["rim_nearest"] = min(rim.values(), key=lambda p: math.dist(p, tcp_xyz))
+    if affordance_profile == "legacy":
+        if any(s in label for s in ("bowl", "cup", "mug", "pot", "plate", "pan", "tray", "basket", "rim")):
+            out.rim_z = top
+            rim = dict(north=(x, y+d/2, top), south=(x, y-d/2, top),
+                       east=(x+w/2, y, top), west=(x-w/2, y, top))
+            anchors.update({"rim_" + k: v for k, v in rim.items()})
+            anchors["rim"] = anchors["rim_nearest"] = min(rim.values(), key=lambda p: math.dist(p, tcp_xyz))
+    else:
+        if (any(s in label for s in _RIM_GRASP_LABELS)
+                and not any(s in label for s in _SURFACE_NO_RIM_LABELS)):
+            drop_z = min(0.016, 0.25 * h) if any(s in label for s in _MUG_CUP_LABELS) else min(0.012, 0.25 * h)
+            inset_xy = min(0.004, 0.06 * min(w, d))
+            rim_z = max(z, top - drop_z)
+            rx = max(0.005, w / 2 - inset_xy)
+            ry = max(0.005, d / 2 - inset_xy)
+            out.rim_z = rim_z
+            rim = dict(north=(x, y+ry, rim_z), south=(x, y-ry, rim_z),
+                       east=(x+rx, y, rim_z), west=(x-rx, y, rim_z))
+            anchors.update({"rim_" + k: v for k, v in rim.items()})
+            anchors["rim"] = anchors["rim_nearest"] = min(rim.values(), key=lambda p: math.dist(p, tcp_xyz))
     if "handle" in label or "knob" in label:
         anchors["handle"] = obj.pos_xyz
     elif any(s in label for s in ("mug", "pan", "drawer", "door", "cabinet", "pot")):
@@ -87,11 +111,12 @@ def compute_affordances(obj: SceneObject, short_id: str = "o1", *,
 
 
 def enrich_scene(objects: Iterable[SceneObject], *, ids: dict[str, str] | None = None,
-                 tcp_xyz: XYZ = (0., 0., 0.)) -> list[SceneObjectV3]:
+                 tcp_xyz: XYZ = (0., 0., 0.),
+                 affordance_profile: str = "v26") -> list[SceneObjectV3]:
     """Pass the same id table across ticks so disappearing tracks never renumber survivors."""
     ids = {} if ids is None else ids
     scene = []
     for obj in sorted(objects, key=lambda o: o.obj_id):
         key = ids.setdefault(obj.obj_id, f"o{len(ids)+1}")
-        scene.append(compute_affordances(obj, key, tcp_xyz=tcp_xyz))
+        scene.append(compute_affordances(obj, key, tcp_xyz=tcp_xyz, affordance_profile=affordance_profile))
     return scene

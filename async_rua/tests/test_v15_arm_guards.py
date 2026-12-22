@@ -522,9 +522,10 @@ def test_epoch_guard_primitive_force_profiles_and_wrench_forwarding() -> None:
     g = EpochFlushGuard.for_libero(hal=MockRobotHAL())
     assert g.l2_force_limit_n == pytest.approx(14.0)
     prims = g.primitive_force_limits
-    assert prims["grasp"] == pytest.approx(16.0)
-    assert prims["arc"] == pytest.approx(18.0)
-    assert prims["place_on"] == pytest.approx(15.0)
+    assert prims["grasp"] == pytest.approx(35.0)
+    assert prims["release"] == pytest.approx(25.0)
+    assert prims["arc"] == pytest.approx(22.0)
+    assert prims["place_on"] == pytest.approx(22.0)
     assert prims["compliant_insert"] == pytest.approx(6.0)
     assert prims == LIBERO_PRIMITIVE_FORCE_LIMITS
     assert EpochFlushGuard(hal=MockRobotHAL()).primitive_force_limits == {}
@@ -535,8 +536,8 @@ def test_epoch_guard_primitive_force_profiles_and_wrench_forwarding() -> None:
     place = _cmd("place_on", "T2_BARRIER")
     assert g.l2_force_limit_for(None) == pytest.approx(14.0)
     assert g.l2_force_limit_for(move) == pytest.approx(14.0)
-    assert g.l2_force_limit_for(grasp) == pytest.approx(16.0)
-    assert g.l2_force_limit_for(place) == pytest.approx(15.0)
+    assert g.l2_force_limit_for(grasp) == pytest.approx(35.0)
+    assert g.l2_force_limit_for(place) == pytest.approx(22.0)
     assert g.l2_force_limit_for(insert) == pytest.approx(6.0)
     # Explicit tightening (< 8 N) always wins (never looser than the primitive profile).
     assert g.l2_force_limit_for(_cmd("grasp", "T2_BARRIER", 5.0)) == pytest.approx(5.0)
@@ -578,7 +579,7 @@ def test_epoch_guard_primitive_force_profiles_and_wrench_forwarding() -> None:
     # Overrides merge on top of the LIBERO profiles; invalid limits are rejected.
     g3 = EpochFlushGuard.for_libero(hal=MockRobotHAL(), primitive_force_limits={"grasp": 20.0})
     assert g3.l2_force_limit_for(grasp) == pytest.approx(20.0)
-    assert g3.l2_force_limit_for(place) == pytest.approx(15.0)
+    assert g3.l2_force_limit_for(place) == pytest.approx(22.0)
     with pytest.raises(ValueError):
         EpochFlushGuard(hal=MockRobotHAL(), primitive_force_limits={"grasp": -1.0})
 

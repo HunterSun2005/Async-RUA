@@ -17,6 +17,8 @@ SFT_DATASET = "fast_rua_libero_pro_p0"
 ASYNC_SFT_DATASET = "v3_official_pro_sft"
 V2_SFT_DATASET = "v3_official_pro_sft_v2"
 V25_SFT_DATASET = "v3_official_pro_sft_v25"
+V26_SFT_DATASET = "v3_official_pro_sft_v26"
+V26_SLICES = ("premature_done_guard", "l2_replan_retry", "dispatch_rejected_recovery")
 _ASYNC_AUGMENTATIONS = frozenset({
     "lookahead_resample",
     "post_t2_spec",
@@ -43,10 +45,19 @@ def identity(meta):
 
 def check_sft_metadata(row):
     """Accept only the separate, verified upstream training experiment."""
+    dataset = row.get("dataset")
+    if dataset == V26_SFT_DATASET and row["source"] != SOURCE:
+        # Mixed v2.6 training also admits the ordinary P2 training suites.
+        from async_rua.tools import check_metadata
+        check_metadata(row, train=True)
+        if row.get("source_split", "train") != "train" or row.get("p2_split", "train") != "train":
+            raise ValueError("held-out source split")
+        if row["source"] == "mujoco_3w_press" and row.get("seal_success") is not True:
+            raise ValueError("unverified 3W press pack")
+        return
     suite, _, _ = identity(dict(benchmark="libero", episode=row["episode_id"], task=row["task_id"],
                                 seed=row["seed"], episode_success=row.get("source_success")))
-    dataset = row.get("dataset")
-    if (dataset not in (SFT_DATASET, ASYNC_SFT_DATASET, V2_SFT_DATASET, V25_SFT_DATASET)
+    if (dataset not in (SFT_DATASET, ASYNC_SFT_DATASET, V2_SFT_DATASET, V25_SFT_DATASET, V26_SFT_DATASET)
             or row["source"] != SOURCE or row["suite"] != suite
             or row.get("p2_split") != "eval" or row.get("source_split") != "train"
             or row["split"] not in ("train", "validation")
@@ -60,9 +71,11 @@ def check_sft_metadata(row):
     elif aug == "verified_path":
         if row.get("parent_physics_verified") is not True:
             raise ValueError("unverified official SFT path")
-    elif ((dataset in (ASYNC_SFT_DATASET, V2_SFT_DATASET, V25_SFT_DATASET) and aug in _ASYNC_AUGMENTATIONS)
-          or (dataset in (V2_SFT_DATASET, V25_SFT_DATASET) and aug in ("px_missing_target", "probe_missing_target"))
-          or (dataset == V25_SFT_DATASET and aug in ("grasp_miss_retry", "done_terminal"))):
+    elif ((dataset != SFT_DATASET and aug in _ASYNC_AUGMENTATIONS)
+          or (dataset in (V2_SFT_DATASET, V25_SFT_DATASET, V26_SFT_DATASET)
+              and aug in ("px_missing_target", "probe_missing_target"))
+          or (dataset in (V25_SFT_DATASET, V26_SFT_DATASET) and aug in ("grasp_miss_retry", "done_terminal"))
+          or (dataset == V26_SFT_DATASET and aug in V26_SLICES)):
         if row.get("parent_physics_verified") is not True or row.get("async_augmented") is not True:
             raise ValueError("unverified async official SFT path")
     else:

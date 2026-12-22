@@ -47,7 +47,7 @@ from PIL import Image
 
 from async_rua.context_manager.kv_prompt_v3 import AppendOnlyContextManagerV3
 from async_rua.tools import check_metadata, estimate_tokens, read_jsonl, task_identity
-from async_rua.tools.import_official import V25_SFT_DATASET
+from async_rua.tools.import_official import V25_SFT_DATASET, V26_SFT_DATASET
 
 
 @dataclass(frozen=True)
@@ -170,7 +170,7 @@ def validate_pack(row, *, train=True, official_sft=False):
     check_metadata(row, train=train, official_sft=official_sft)
     messages = row["messages"]
     sections = row["sections"]
-    v25 = row.get("dataset") == V25_SFT_DATASET
+    v25 = row.get("dataset") in (V25_SFT_DATASET, V26_SFT_DATASET)
     valid_prefixes = {AppendOnlyContextManagerV3("").get_static_prefix_hash()}
     if not v25:
         # Published v1 and v2 SFT packs retain the protocol shipped with their release.

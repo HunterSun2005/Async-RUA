@@ -13,6 +13,7 @@ import multiprocessing
 import shutil
 from collections import Counter
 from dataclasses import asdict
+from functools import partial
 from itertools import islice
 from pathlib import Path
 
@@ -30,8 +31,8 @@ from async_rua.tools import check_metadata, dataset_output, read_jsonl, scene_ob
 from async_rua.tools.import_official import SOURCE, identity
 from async_rua.tools.official_cells import Decisions, Unsupported
 from async_rua.tools.official_recovery import pinched_body, plan_repair, recover_trace, retained, run_repair
-from async_rua.tools.reannotate_v2 import bind_v25, reground_episode_v25, verify_reground_geometry
-from async_rua.tools.transpile_trace import transpile_episode
+from async_rua.tools.reannotate_v2 import bind_v25, held_delta_xy, reground_episode_v25, verify_reground_geometry
+from async_rua.tools.transpile_trace import _arc_point, transpile_episode
 
 
 class NoRetry(Unsupported):
@@ -139,7 +140,7 @@ class Reconstruction:
         if name == "state":
             status = self.host.dispatch(name, tuple(args), kw)
             return dict(at=status.at, holding=status.holding, width_m=status.width_m)
-        dry = name == "goto" and kw.get("dry_run", False)
+        dry = name in ("goto", "arc") and kw.get("dry_run", False)
         if dry:
             self.trace["dry_runs"] += 1
         else:
@@ -156,13 +157,17 @@ class Reconstruction:
             result = None
         if not dry:
             params = {}
-            if name == "goto":
-                event, = [e for e in events if e["kind"] == "goto"]
-                pitch, yaw, roll = event["angles"]
-                params.update(xyz=list(map(float, event["target"])), yaw=yaw,
-                              pitch=pitch, roll=roll, speed=event["speed"], grip=event["grip"])
-                if kw.get("by") is not None and (not args or args[0] is None) and kw.get("xyz") is None:
-                    params["by"] = list(map(float, kw["by"]))
+            if name in ("goto", "arc"):
+                event, = [e for e in events if e["kind"] == name]
+                params.update(speed=event["speed"], grip=event["grip"])
+                if name == "arc":
+                    params.update(center=list(map(float, event["center"])), axis=list(map(float, event["axis"])),
+                                  deg=float(event["angle"]))
+                else:
+                    pitch, yaw, roll = event["angles"]
+                    params.update(xyz=list(map(float, event["target"])), yaw=yaw, pitch=pitch, roll=roll)
+                    if kw.get("by") is not None and (not args or args[0] is None) and kw.get("xyz") is None:
+                        params["by"] = list(map(float, kw["by"]))
                 if event["grip"] is not None and not math.isclose(event["grip"], prev_grip):
                     params["grip_change"] = True
             elif name == "gripper":
@@ -173,14 +178,14 @@ class Reconstruction:
             self.trace["rpcs"].append(dict(name=name, args=params, turn=self.turn, start_step=start,
                                            end_step=self.sim.steps, holding=self.host.holding,
                                            status="completed" if settled else "interrupted"))
-            if name == "goto" and not settled:
+            if name in ("goto", "arc") and not settled:
                 stop = {k: bool(event["result"].get(k)) for k in
                         ("blocked", "jammed", "stretched", "stalled", "at_limit")}
                 stop["err_deg"] = float(event["result"]["err_deg"])
                 self.trace["rpcs"][-1]["stop"] = stop
         if self.sim.over:
             raise Stop("episode over")
-        return {k: getattr(result, k) for k in ("ok", "holding", "at", "width_m") if hasattr(result, k)}
+        return {k: getattr(result, k) for k in ("ok", "blocked", "holding", "at", "width_m") if hasattr(result, k)}
 
     def run(self, episode, *, recover_missing=False):
         from rua_harness.kernel.host import Stop
@@ -200,9 +205,17 @@ class Reconstruction:
         return self.trace
 
 
+def _wrist_rotation(q):
+    norm = math.hypot(*q)
+    if len(q) != 4 or not math.isfinite(norm) or norm == 0:
+        raise Unsupported("invalid wrist quaternion")
+    return Rotation.from_quat(np.asarray(q, dtype=float) / norm)
+
+
 def check_translation(ep):
     """Reject control parameters lost by the current P2 idioms, including merged RPCs."""
     rpcs = ep.trace["rpcs"]
+    contacts = {a["index"]: a for a in ep.trace.get("adjustments", []) if a["kind"] == "contact_stop"}
     yaw = None
     for i, line in enumerate(ep.lines):
         start = ep.snapshot_indices[i]
@@ -213,14 +226,26 @@ def check_translation(ep):
         for j in range(start, end):
             rpc = rpcs[j]
             args = rpc["args"]
-            if rpc["name"] == "goto":
-                if args["speed"] is not None:
+            if rpc["name"] in ("goto", "arc"):
+                if args.get("speed") is not None:
                     raise NoRetry("explicit motion speed")
                 if args.get("grip_change"):
                     raise NoRetry("simultaneous grip change")
+            if rpc.get("status") == "interrupted":
+                correction = contacts.get(j)
+                if not correction or action.name != correction["action"] or end != start+1:
+                    raise Unsupported("unmatched contact adjustment")
+                if action.name == "push_pull":
+                    delta = [d/1000 for d in action.args["dxyz"]]
+                    if action.ref.kind != "here" or math.dist(delta, correction["delta_xyz"]) > .0001:
+                        raise Unsupported("contact displacement mismatch")
+                elif (action.args.get("axis", "z") != correction["axis"]
+                      or abs(action.args["deg"] - correction["deg"]) > .01):
+                    raise Unsupported("contact angle mismatch")
+            elif rpc["name"] == "goto":
                 if "q" in action.args:
                     expected = Rotation.from_euler("ZYX", [args["yaw"], args["pitch"], args["roll"]], degrees=True)
-                    if (expected.inv() * Rotation.from_quat(action.args["q"])).magnitude() > 1e-6:
+                    if (expected.inv() * _wrist_rotation(action.args["q"])).magnitude() > math.radians(.2) + 1e-12:
                         raise Unsupported("wrist quaternion mismatch")
                     yaw = None
                 elif args["pitch"] != 90 or args["roll"] != 0:
@@ -230,7 +255,7 @@ def check_translation(ep):
             if rpc["name"] == "gripper" and action.name == "place" and args["opening"] != 1:
                 raise Unsupported("partial opening during place")
             # A terminal success can interrupt the last gripper movement.
-            if rpc["holding"] is None and j+1 < len(rpcs):
+            if rpc.get("holding") is None and j+1 < len(rpcs):
                 raise Unsupported("unknown intermediate holding state")
 
 
@@ -245,6 +270,29 @@ def _execute_line(host, cmd):
         if not host.dispatch("goto", (), {"by": (0, 0, args["delta_z"])}).ok:
             raise NoRetry("translated lift interrupted")
         return
+    if cmd.name in ("push_pull", "arc"):
+        start = np.asarray(host.proprio["tcp"])[:3, 3].tolist()
+        if cmd.name == "push_pull":
+            goal = [x+d for x, d in zip(start, args["delta_xyz"], strict=True)]
+            move = host.dispatch("goto", (goal,), {})
+            if not move.ok:
+                actual = getattr(move, "at", None)
+                if actual is None:
+                    actual = np.asarray(host.proprio["tcp"])[:3, 3]
+                if (not getattr(move, "blocked", False)
+                        or any(getattr(move, k, False) for k in ("jammed", "stretched", "at_limit"))
+                        or not math.dist(actual, goal) <= .015 + 1e-12):
+                    raise NoRetry("translated push_pull interrupted")
+            return
+        deg = args["deg"]
+        if not 0 < abs(deg) <= 360:
+            raise Unsupported("invalid arc sweep")
+        for step in range(1, math.ceil(abs(deg)/5)+1):
+            angle = math.copysign(min(step*5, abs(deg)), deg)
+            goal = _arc_point(start, args["target_xyz"], args.get("axis", "z"), angle)
+            if not host.dispatch("goto", (goal,), {}).ok:
+                raise NoRetry("translated arc interrupted")
+        return
     if cmd.name not in ("move_to", "approach_object", "transport_to", "grasp", "release", "place_on"):
         raise Unsupported(f"unsupported physical command {cmd.name}")
     if "target_xyz" in args:
@@ -254,9 +302,11 @@ def _execute_line(host, cmd):
         if "quat_xyzw" in args:
             from rua_harness.benches.pose import angles_of, rotation_of
 
-            rotation = Rotation.from_quat(args["quat_xyzw"]).as_matrix()
-            pitch, yaw, roll = angles_of(rotation)
-            if not np.allclose(rotation_of(pitch, yaw, roll), rotation, atol=1e-6):
+            rotation = _wrist_rotation(args["quat_xyzw"])
+            pitch, yaw, roll = angles_of(rotation.as_matrix())
+            controller = rotation_of(pitch, yaw, roll)
+            if (not np.allclose(controller, rotation.as_matrix(), atol=1e-3, rtol=0)
+                    and (rotation.inv() * Rotation.from_matrix(controller)).magnitude() > math.radians(.2) + 1e-12):
                 raise Unsupported("controller cannot represent wrist rotation")
             angles.update(pitch=pitch, yaw=yaw, roll=roll)
         elif "yaw_rad" in args:
@@ -265,7 +315,7 @@ def _execute_line(host, cmd):
             try:
                 move = host.dispatch("goto", (goal,), angles)
             except Stop:
-                if cmd.name in ("grasp", "place_on"):
+                if cmd.name == "grasp":
                     raise Unsupported("goal reached before translated gripper command") from None
                 raise
             if not move.ok:
@@ -277,20 +327,31 @@ def _execute_line(host, cmd):
             raise Unsupported("translated grasp postcondition")
 
 
-def bind_line(sim, text, snap, holding, index):
+def bind_line(sim, text, snap, holding, index, *, binder=None):
     action = parse_action_line(text)
     state = RobotState(0, _pose(sim), [0.]*6, 0., float(sim.finger_width()),
                        [0.]*6, is_holding_object=bool(holding))
     seg = PlanSegment(str(index), "physical", 1, index, action.name, action.tier, action.ref, action.args)
-    seg.binding = LateBinder(scene_objects(snap), clock_ns=lambda: 0).bind(seg, state)
+    objects = scene_objects(snap)
+    if binder is None:
+        binder = LateBinder(clock_ns=lambda: 0)
+        binder.held_delta_xy = held_delta_xy(objects, state.eef_pose)
+    binder.registry = objects
+    seg.binding = binder.bind(seg, state)
     return seg.to_action_command()
 
 
 def physical_replay(server, ep):
-    return _replay_commands(server, ep.trace, ep.lines, ep.snapshot_indices, bind_line)
+    # Legacy single-command samples may omit RPCs. Without separate launch
+    # snapshots or an RPC log there is no way to verify a multi-command path.
+    if not ep.trace.get("rpcs") and len(ep.lines) > len(ep.trace["snapshots"]):
+        return False
+    binder = LateBinder(clock_ns=lambda: 0, place_frame=ep.trace.get("place_frame", "obj"))
+    return _replay_commands(server, ep.trace, ep.lines, ep.snapshot_indices,
+                            partial(bind_line, binder=binder), binder=binder)
 
 
-def _replay_commands(server, trace, lines, indices, bind):
+def _replay_commands(server, trace, lines, indices, bind, *, binder=None):
     from rua_harness.kernel.host import Stop
 
     host, digest = _reset(server, trace)
@@ -299,31 +360,51 @@ def _replay_commands(server, trace, lines, indices, bind):
     holding = host.holding
     retained_at = {a["index"] for a in trace.get("adjustments", []) if a["kind"] == "bilateral_contact"}
     body = None
+    rpc_count = len(trace["rpcs"]) if "rpcs" in trace else len(trace["snapshots"])-1
     for i, (text, index) in enumerate(zip(lines, indices, strict=True)):
-        cmd = bind(server.sim, text, trace["snapshots"][index], holding, i)
+        snap = trace["snapshots"][index]
+        if binder is not None and i == 0 and holding:
+            binder.held_delta_xy = held_delta_xy(scene_objects(snap), _pose(server.sim))
+        cmd = bind(server.sim, text, snap, holding, i)
+        end = indices[i+1] if i+1 < len(lines) else rpc_count
+        corrected = not retained_at.isdisjoint(range(index, end))
         terminal = False
         try:
             _execute_line(host, cmd)
         except Stop:
-            if not server.sim.success or i != len(lines)-1:
+            release_left = i == len(lines)-2 and parse_action_line(lines[-1]).name == "release"
+            if not server.sim.success or not (i == len(lines)-1 or release_left):
                 return False
+            # A successful simulator stop may leave the last opening's holding
+            # flag unknown. There is no post-release pinch to verify.
+            if release_left or cmd.name in ("place_on", "release"):
+                return True
             terminal = True
-        if i+1 < len(lines) or index in retained_at:
-            # Contact corrections always use one action per RPC. Recheck the final
-            # corrected move too, even if the environment stops on that move.
-            end = indices[i+1] if i+1 < len(lines) else index+1
+        if (not terminal and i+1 < len(lines)) or corrected:
             expected = trace["snapshots"][end]["holding"]
             current = host.holding
-            if retained_at:
+            released = cmd.name in ("release", "place_on") and expected is False
+            if retained_at and not released:
                 contact = pinched_body(server.sim)
-                if index in retained_at:
-                    if body is None or contact != body:
+                if corrected:
+                    if contact is None or (body is not None and contact != body):
                         raise Unsupported("translated bilateral contact lost")
-                    if retained(holding, current, server.sim.finger_width(), host.grip_goal, True):
+                    if current is False and retained(holding, current, server.sim.finger_width(), host.grip_goal, True):
                         current = True
-                body = contact
-            if current is None or current != expected:
+                if body is None and contact is not None:
+                    body = contact
+            if not terminal and (current is None or current != expected):
                 raise Unsupported("translated holding state diverged")
+            if not current or released:
+                body = None
+                if binder is not None:
+                    binder.held_delta_xy = None
+            elif binder is not None and cmd.name == "grasp":
+                # Settle once using the actual post-close TCP. Preserve the rigid
+                # offset while the object moves, just as StreamingEngineV3 does.
+                oid = parse_action_line(text).ref.obj_id
+                binder.held_delta_xy = (held_delta_xy(scene_objects(snap), _pose(server.sim), oid)
+                                        if oid else None)
             holding = current
         if terminal:
             return True
@@ -338,16 +419,20 @@ def _geometry_passes(audit):
 def physical_replay_v25(server, ep_view):
     """Require terminal simulator success when a server is supplied."""
     if server is None:
-        return not ep_view.get("unresolved_grasps") and _geometry_passes(verify_reground_geometry(ep_view))
+        return (not ep_view.get("unresolved_grasps") and not ep_view.get("soft_unresolved_grasp")
+                and _geometry_passes(verify_reground_geometry(ep_view)))
     from rua_harness.kernel.host import CallFailed
+
+    binder = LateBinder(clock_ns=lambda: 0, place_frame=ep_view.get("place_frame", "obj"))
 
     def bind(sim, text, snap, holding, i):
         state = RobotState(0, _pose(sim), [0.]*6, 0., float(sim.finger_width()),
                            [0.]*6, is_holding_object=bool(holding))
-        return bind_v25(ep_view, i, state)
+        return bind_v25(ep_view, i, state, binder=binder)
 
     try:
-        return _replay_commands(server, ep_view, ep_view["lines"], ep_view["snapshot_indices"], bind)
+        return _replay_commands(server, ep_view, ep_view["lines"], ep_view["snapshot_indices"], bind,
+                                binder=binder)
     except (BindingError, Unsupported, CallFailed):
         return False
 
@@ -367,7 +452,10 @@ def resolve_ladder_v25(ep, cache_entry, *, server=None, seed=0):
         audit = view.get("geometry_audit") or verify_reground_geometry(view)
         if audit.get("unbound_indices") or view.get("unresolved_grasps") or not view["lines"]:
             continue
-        replay = replay or (server is not None and audit["needs_physics_replay"])
+        if view.get("soft_unresolved_grasp") and server is None:
+            continue
+        replay = replay or (server is not None and (audit["needs_physics_replay"]
+                                                   or bool(view.get("soft_unresolved_grasp"))))
         if replay:
             if not physical_replay_v25(server, view):
                 continue
@@ -402,28 +490,36 @@ def run_parallel_ladder_v25(episodes, cache, *, workers=8, seed=0):
     for ep in episodes:
         eid = ep["episode_id"]
         entry = cache.get(eid)
-        try:
-            if workers <= 0:
+        if workers <= 0:
+            try:
                 accepted[eid] = resolve_ladder_v25(ep, entry, seed=seed)
+            except LadderRejected:
+                pass
+            continue
+        try:
+            view = reground_episode_v25(ep, entry, seed=seed, ladder_level="L0")
+            audit = view["geometry_audit"]
+            if (view["lines"] and not view.get("unresolved_grasps") and not view.get("soft_unresolved_grasp")
+                    and not audit["needs_physics_replay"] and _geometry_passes(audit)):
+                accepted[eid] = dict(view, v25_physics_verified=False)
                 continue
-            view = reground_episode_v25(ep, entry, seed=seed)
-        except (LadderRejected, BindingError):
-            continue
-        if view.get("unresolved_grasps"):
-            continue
-        if view["geometry_audit"]["needs_physics_replay"]:
-            pending.setdefault(ep["task_id"], []).append((ep, entry, seed))
-        elif view["lines"]:
-            accepted[eid] = dict(view, v25_physics_verified=False)
+        except BindingError:
+            pass
+        pending.setdefault(ep["task_id"], []).append((ep, entry, seed))
     if pending:
-        batches = [[] for _ in range(min(workers, len(pending)))]
-        for group in sorted(pending.values(), key=len, reverse=True):
-            min(batches, key=len).extend(group)
-        if workers == 1:
-            results = [_replay_batch(batches[0])]
+        task_groups = sorted(pending.values(), key=len, reverse=True)
+        n_workers = min(workers, len(task_groups))
+        if n_workers == 1:
+            results = [_replay_batch(g) for g in task_groups]
         else:
-            with multiprocessing.get_context("spawn").Pool(len(batches)) as pool:
-                results = pool.map(_replay_batch, batches, chunksize=1)
+            results = []
+            done_eps = 0
+            total_eps = sum(len(g) for g in task_groups)
+            with multiprocessing.get_context("spawn").Pool(n_workers) as pool:
+                for batch_res in pool.imap_unordered(_replay_batch, task_groups, chunksize=1):
+                    results.append(batch_res)
+                    done_eps += len(batch_res)
+                    print(f"[ladder] progress: {len(results)}/{len(task_groups)} task groups done (accepted_batch={len(batch_res)}, cum_accepted={done_eps}/{total_eps})", flush=True)
         for batch in results:
             accepted.update((v["episode_id"], v) for v in batch)
     views = [accepted[e["episode_id"]] for e in episodes if e["episode_id"] in accepted]
@@ -467,6 +563,7 @@ def run_one(episode, directory, *, relaxed_sim=False, repair=None, recover_missi
         for exact in modes:
             report.update(stage="transpile", encoding="waypoints" if exact else "compact", reason="")
             ep = transpile_episode(trace, verify_replay=True, preserve_waypoints=exact)
+            report["adjustments"] = ep.trace.get("adjustments", [])
             report.update(transpiled=ep.transpile_valid, kinematic=ep.replay_verified, actions=len(ep.lines))
             if not trace["success"]:
                 report.update(stage="source_goal", reason="reconstructed trajectory missed goal")

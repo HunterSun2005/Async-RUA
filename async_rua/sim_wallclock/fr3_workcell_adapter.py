@@ -770,10 +770,20 @@ class Fr3WorkcellWallClockHAL(_MultiArmControl[_ArmChannel]):
                 waypoints.append(clamp(np.array([dest[0], dest[1], max(cur_tip[2], dest[2] + 0.08)])))
             waypoints.append(dest)
             post_grip = 1.0 if bool(args.get("release", True)) else None
+        elif name == "compliant_insert":
+            if "target_xyz" in args:
+                tx, ty, tz = [float(v) for v in args["target_xyz"]]
+            else:
+                tx, ty, tz = float(cur_tip[0]), float(cur_tip[1]), float(cur_tip[2]) + float(args.get("delta_z", -0.02))
+            dest = clamp(np.array([tx, ty, tz]))
+            if math.hypot(cur_tip[0] - dest[0], cur_tip[1] - dest[1]) > 0.015:
+                waypoints.append(clamp(np.array([dest[0], dest[1], max(cur_tip[2], dest[2] + 0.08)])))
+            waypoints.append(dest)
+            post_grip = None  # Keep holding/pressing after compliant insertion.
         else:
             raise ValueError(f"Unsupported Fr3Workcell command: {name!r}")
 
-        settle = 4 if post_grip is None else (22 if post_grip < 0.5 else 12)
+        settle = 10 if name == "compliant_insert" else (4 if post_grip is None else (22 if post_grip < 0.5 else 12))
         return _ActiveMotion(
             cmd,
             ts,

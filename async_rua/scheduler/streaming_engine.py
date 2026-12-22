@@ -155,13 +155,16 @@ class LateBinder:
                  geometry: Mapping[str, BoundTarget | XYZ] | None = None,
                  frames: Mapping[tuple[str, int], RGBDFrame] | None = None,
                  frame_sizes: Mapping[tuple[str, int], tuple[int, int]] | None = None,
-                 clock_ns: Callable[[], int] = now_ns):
+                 clock_ns: Callable[[], int] = now_ns,
+                 place_frame: Literal["obj", "tcp"] = "obj"):
         self.registry = registry
         self.aliases = dict(aliases or {})
         self.geometry = geometry if geometry is not None else {}
         self.frames = frames if frames is not None else {}
         self.frame_sizes = frame_sizes if frame_sizes is not None else {}
         self.clock = clock_ns
+        self.place_frame: Literal["obj", "tcp"] = place_frame
+        self.held_delta_xy: tuple[float, float] | None = None
 
     def _object(self, key: str) -> SceneObjectV3:
         track = self.aliases.get(key, key)
@@ -247,9 +250,14 @@ class LateBinder:
                 return BoundTarget(tuple(value), target_id=ref.geom_id, bound_ns=ts)
         if ref.kind in ("anchor", "offset") and ref.obj_id:
             obj = self._object(ref.obj_id)
-            xyz = obj.anchors.get(ref.anchor)
+            if ref.anchor in ("rim", "rim_nearest"):
+                rim_pts = [obj.anchors[k] for k in ("rim_north", "rim_south", "rim_east", "rim_west") if k in obj.anchors]
+                xyz = min(rim_pts, key=lambda p: math.dist(p, state.eef_pose[:3])) if rim_pts else obj.anchors.get(ref.anchor)
+            else:
+                xyz = obj.anchors.get(ref.anchor)
             if xyz is None:
-                z = {"center": obj.pos_xyz[2], "top": obj.top_z, "rim": obj.rim_z}.get(ref.anchor)
+                z = {"center": obj.pos_xyz[2], "top": obj.top_z, "rim": obj.rim_z,
+                     "grip": max(obj.pos_xyz[2], obj.top_z - 0.025)}.get(ref.anchor)
                 if z is None:
                     raise BindingError("ref_ambiguous")
                 xyz = (*obj.pos_xyz[:2], z)
@@ -264,7 +272,8 @@ class LateBinder:
                     off = Rotation.from_euler("z", obj.grasp_yaw).apply(off)
                 xyz = tuple(xyz + off)
             age = max(obj.age_ms, (ts - obj.last_seen_ns) / 1e6 if obj.last_seen_ns else 0)
-            return BoundTarget(xyz, obj.grasp_yaw, registry_version=obj.version, id_conf=obj.id_conf,
+            # Never inject noisy SAM3 PCA grasp_yaw into commands that did not specify yaw/q.
+            return BoundTarget(xyz, None, registry_version=obj.version, id_conf=obj.id_conf,
                                bound_ns=ts, target_id=obj.obj_id, geometry_age_ms=age)
         raise BindingError("ref_ambiguous")
 
@@ -285,13 +294,24 @@ class LateBinder:
             raise BindingError("ref_ambiguous")
         if "off" in seg.args:
             target = replace(target, xyz_m=tuple(x+d/1000 for x, d in zip(target.xyz_m, seg.args["off"])))
+        raw_xyz = target.xyz_m
+        target = replace(target, raw_xyz_m=raw_xyz)
+        if (self.place_frame == "obj" and seg.name in ("carry", "place", "insert")
+                and state.is_holding_object and self.held_delta_xy is not None):
+            dx, dy = self.held_delta_xy
+            x, y, z = target.xyz_m
+            target = replace(target, xyz_m=(x - dx, y - dy, z), obj_compensated=True)
         if "yaw" in seg.args:
             yaw = seg.args["yaw"]
             target = replace(target, yaw_rad=math.radians(yaw / 10 if isinstance(yaw, int) else yaw))
         if "q" in seg.args:
             target = replace(target, quat_xyzw=seg.args["q"])
-        if seg.binding and math.dist(seg.binding.xyz_m, target.xyz_m) > c.max_target_shift_m:
-            raise BindingError("target_moving")
+        # Always compare true uncompensated object drift so switching into object-centric
+        # compensation never hides a real target_moving displacement.
+        if seg.binding:
+            prev_raw = seg.binding.raw_xyz_m if seg.binding.raw_xyz_m is not None else seg.binding.xyz_m
+            if math.dist(prev_raw, raw_xyz) > c.max_target_shift_m:
+                raise BindingError("target_moving")
         c.required_target_id = target.target_id
         return target
 
@@ -405,8 +425,13 @@ class StreamingEngineV3:
         msg = str(getattr(result, "message", "") or "").strip()
         if not msg:
             return "dispatch_rejected"
-        head = msg.split(":", 1)[0].strip()
-        token = "_".join(head.split())[:30]
+        parts = [p.strip() for p in msg.split(":", 1)]
+        head = "_".join(parts[0].split())[:22]
+        detail = "_".join(parts[1].split())[:18] if len(parts) > 1 else ""
+        if detail and head.startswith("invalid_primitive"):
+            token = f"invalid_arg_{detail}"[:30]
+        else:
+            token = head
         return f"dispatch_rejected:{token}" if token else "dispatch_rejected"
 
     def _valid_object_summary(self) -> list[str]:
@@ -629,6 +654,19 @@ class StreamingEngineV3:
             self.deadline.durations[seg.name].append((seg.settled_ns - seg.started_ns) / 1e6)
             self.guard.retries.reset()
             self._retry.clear()
+            if seg.name == "grasp" and state.is_holding_object and seg.binding and seg.binding.target_id:
+                try:
+                    obj = self.binder._object(seg.binding.target_id)
+                    dx = float(obj.pos_xyz[0]) - float(state.eef_pose[0])
+                    dy = float(obj.pos_xyz[1]) - float(state.eef_pose[1])
+                    if math.hypot(dx, dy) <= 0.08:
+                        self.binder.held_delta_xy = (dx, dy)
+                    else:
+                        self.binder.held_delta_xy = None
+                except BindingError:
+                    self.binder.held_delta_xy = None
+            elif not state.is_holding_object or seg.name == "release":
+                self.binder.held_delta_xy = None
         else:
             self.guard.trigger_flush("L0_REPLAN", f"{seg.name}_failed", state)
 

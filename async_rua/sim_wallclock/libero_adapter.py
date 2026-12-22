@@ -3078,7 +3078,12 @@ class LiberoRuaHarnessAdapter:
 
     def _dispatch_motion(self, cmd: ActionCommand) -> CommandResult:
         ts = now_ns()
-        ok, err_msg = validate_primitive_args(cmd.name, cmd.args, move_bounds=self._move_bounds)
+        eff_move_bounds = (
+            self._move_bounds
+            if self._move_bounds is not None
+            else (self._workspace_bounds if self._clock_mode == "wallclock_realtime" else None)
+        )
+        ok, err_msg = validate_primitive_args(cmd.name, cmd.args, move_bounds=eff_move_bounds)
         if not ok:
             with self._lock:
                 res = CommandResult(
@@ -3366,11 +3371,7 @@ class LiberoRuaHarnessAdapter:
                 )
 
             args = cmd.args or {}
-            target_rot = (
-                _topdown_tool_rot(float(args["yaw_rad"]))
-                if args.get("yaw_rad") is not None
-                else cur_rot.copy()
-            )
+            target_rot = self._resolve_cmd_target_rot(args, cur_rot)
             self._cmd_events[cmd.cmd_id] = threading.Event()
 
             if cmd.name in ("move_to", "approach_object", "lift", "transport_to"):
@@ -3622,6 +3623,20 @@ class LiberoRuaHarnessAdapter:
 
         raise ValueError(f"Unexpected Tier 1 primitive {name!r}")
 
+    @staticmethod
+    def _resolve_cmd_target_rot(args: Mapping[str, Any], cur_rot: np.ndarray) -> np.ndarray:
+        """Resolve commanded tool orientation: explicit quat_xyzw > explicit yaw_rad > cur_rot."""
+        q = args.get("quat_xyzw")
+        if q is not None:
+            q_arr = np.asarray(q, dtype=np.float64).reshape(-1)
+            if q_arr.size == 4 and np.all(np.isfinite(q_arr)):
+                nrm = float(np.linalg.norm(q_arr))
+                if nrm > 1e-6:
+                    return Rotation.from_quat(q_arr / nrm).as_matrix()
+        if args.get("yaw_rad") is not None:
+            return _topdown_tool_rot(float(args["yaw_rad"]))
+        return cur_rot.copy()
+
     def _launch_tier1_locked(
         self,
         cmd: ActionCommand,
@@ -3634,11 +3649,7 @@ class LiberoRuaHarnessAdapter:
         cur_rot = self._tcp_pose_4x4[:3, :3].copy()
         cur_vel = np.asarray(self._eef_vel[:3], dtype=np.float64)
         args = cmd.args or {}
-        target_rot = (
-            _topdown_tool_rot(float(args["yaw_rad"]))
-            if args.get("yaw_rad") is not None
-            else cur_rot.copy()
-        )
+        target_rot = self._resolve_cmd_target_rot(args, cur_rot)
         speed_mps = float(args.get("speed_mps", DEFAULT_CRUISE_SPEED_MPS))
         waypoints = self._build_tier1_waypoints(cmd.name, cur_pos, args)
         eff_blend_r = float(cmd.blend_radius_m if blend_zone_m is None else blend_zone_m)

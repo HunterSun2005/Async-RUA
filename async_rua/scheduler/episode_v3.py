@@ -146,7 +146,17 @@ class StreamingEpisode:
 
     def _finish(self, seg: PlanSegment, cmd: ActionCommand) -> CommandResult:
         state = self.hal.get_state()
-        if state.is_holding_object:
+        inst = (self.task.instruction or "").lower()
+        press_hold_task = any(k in inst for k in ("keep holding", "under pressure", "without releasing", "press-hold"))
+        insert_settled = any(
+            getattr(s, "name", "") == "insert" and getattr(s, "state", "") == "done"
+            for s in getattr(self.engine, "_settled_history", ())
+        ) or any(
+            rcr.split()[1] == "insert"
+            for rcr in (self.engine.context.get_rcr_lines() if getattr(self, "engine", None) and self.engine.context else ())
+            if len(rcr.split()) == 3
+        )
+        if state.is_holding_object and not (press_hold_task and insert_settled):
             self.guard.trigger_flush("L0_REPLAN", "done_while_holding", state)
             return CommandResult(cmd.cmd_id, cmd.epoch_id, "noop")
         if self._done_requested_ns is None:

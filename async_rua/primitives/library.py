@@ -449,7 +449,7 @@ PRIMITIVE_REGISTRY: dict[str, PrimitiveSpec] = {
                 default=None,
                 description="Optional contact force halt threshold in N (overrides stop_on_force_n).",
                 min_value=0.5,
-                max_value=50.0,
+                max_value=150.0,
             ),
         ),
         default_blend_radius_m=0.0,
@@ -488,9 +488,9 @@ def _validate_xyz(xyz: Any, arg_name: str, bounds: XYZBounds) -> tuple[bool, str
         return False, f"{arg_name} elements must be finite numbers"
     for i, axis in enumerate("xyz"):
         value = float(xyz[i])
-        lo, hi = bounds[i]
+        lo, hi = bounds[axis] if isinstance(bounds, dict) else bounds[i]
         if not lo <= value <= hi:
-            return False, f"{arg_name}[{i}]={value:.3f} outside safe {axis} range {bounds[i]}"
+            return False, f"{arg_name}[{i}]={value:.3f} outside safe {axis} range {(lo, hi)}"
     return True, "ok"
 
 

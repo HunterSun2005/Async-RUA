@@ -81,13 +81,14 @@ def test_scene_all_snapshots_rigid_and_deterministic(parent):
 @pytest.mark.parametrize("motion", ["move", "approach", "grasp", "arc", "carry", "place"])
 def test_bounded_ref_no_fallthrough(motion):
     objects = [_obj(1, "cube", 0)]
-    radius = .10 if motion in ("carry", "place") else .08
+    radius = .14 if motion in ("carry", "place") else .15 if motion == "move" else .08
     point = (radius+.0001, 0, .07)
     assert resolve_ref_v25((radius, 0, .07), objects, motion=motion)
     assert resolve_ref_v25(point, objects, motion=motion) is None
     hit = dict(u=25, v=92, xy_err_mm=15, dz_mm=-15)
     assert resolve_ref_v25(point, objects, motion=motion, pixel_hit=hit) == ("px(agentview,25,92)", 0)
-    assert resolve_ref_v25(point, objects, motion=motion, pixel_hit=dict(hit, xy_err_mm=16)) is None
+    limit = 20 if motion in ("grasp", "approach") else 15
+    assert resolve_ref_v25(point, objects, motion=motion, pixel_hit=dict(hit, xy_err_mm=limit+1)) is None
     deep = resolve_ref_v25(point, objects, motion=motion, pixel_hit=dict(hit, dz_mm=16))
     assert bool(deep) == (motion != "move")
 
@@ -97,7 +98,8 @@ def test_roles_quantization_and_surface_clearance():
     assert resolve_ref_v25((.02, 0, .07), objects, role_oid="o1") == ("o1.top", 0)
     assert resolve_ref_v25((.033, -.011, .077), objects, role_oid="o1") == ("o1.top+(35,-10,5)", 0)
     assert resolve_ref_v25((.033, 0, .07), objects, role_oid="o1", offset_quant_mm=1)[0] == "o1.top+(33,0,0)"
-    assert resolve_ref_v25((.09, 0, .07), objects, role_oid="o1") is None
+    assert resolve_ref_v25((.09, 0, .07), objects, role_oid="o1") == ("o1.top+(90,0,0)", 0)
+    assert resolve_ref_v25((.151, 0, .07), objects, role_oid="o1") is None
     assert resolve_ref_v25((0, 0, .064), objects, motion="place") == ("o1.center", 14)
     assert resolve_ref_v25((0, 0, .01), objects, motion="place")[1] == 0
     assert resolve_ref_v25((.04, 0, .9), objects[:1], motion="carry") == ("o1.top+(40,0,0)", 830)
@@ -114,8 +116,12 @@ def test_waypoint_fold_and_geometry(view, parent):
     assert verify_reground_geometry(view)["max_grasp_place_err_m"] == pytest.approx(.031)
     parent["rpcs"][4]["args"]["xyz"][2] = .04
     low = reground_episode_v25(parent, _cache(parent))
-    assert low["lines"][-1].endswith("dz=0)")
-    assert low["geometry_audit"]["max_grasp_place_err_m"] == pytest.approx(.01)
+    assert low["lines"][-1] == "place(o2.top,dz=0)"
+    assert low["geometry_audit"]["max_grasp_place_err_m"] == pytest.approx(.03)
+    assert low["geometry_audit"]["needs_physics_replay"]
+    deeper = reground_episode_v25(parent, _cache(parent), ladder_level="L1")
+    assert deeper["lines"][-1] == "place(o2.center,dz=0)"
+    assert deeper["geometry_audit"]["max_grasp_place_err_m"] == pytest.approx(.01)
 
 
 @pytest.mark.parametrize("explicit", [True, False])
@@ -132,7 +138,7 @@ def test_lift_and_nonvertical_segments(parent, explicit):
     result = reground_episode_v25(parent, _cache(parent))
     assert result["lines"][2] == "lift(dz=120)"
     assert "q=(" in result["lines"][3]
-    assert result["lines"][3].startswith("move(here,off=")
+    assert result["lines"][3].startswith("move(o2.top+(0,0,110),q=")
     assert result["lines"][-1] == "release(w=80)"
     assert not any("xyz(" in line or re.search(r"move\(o.*off=", line) for line in result["lines"])
 

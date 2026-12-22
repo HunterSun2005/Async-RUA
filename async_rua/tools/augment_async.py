@@ -22,7 +22,7 @@ from async_rua.perception_daemon.spatial_graph import annotate_relations
 from async_rua.scheduler.action_line_parser import parse_action_line, parse_action_lines
 from async_rua.scheduler.streaming_engine import BindingError, LateBinder
 from async_rua.tools import check_metadata, dataset_output, read_jsonl, scene_objects, task_identity, write_row
-from async_rua.tools.import_official import SOURCE as OFFICIAL_SOURCE, V25_SFT_DATASET
+from async_rua.tools.import_official import SOURCE as OFFICIAL_SOURCE, V25_SFT_DATASET, V26_SFT_DATASET, V26_SLICES
 from async_rua.tools.transpile_trace import _fmt_compact_number, canonical_turns
 
 RATIOS = dict(lookahead_resample=.35, post_t2_spec=.15, heartbeat_keep=.12,
@@ -32,9 +32,14 @@ RATIOS = dict(lookahead_resample=.35, post_t2_spec=.15, heartbeat_keep=.12,
 RATIOS_V2 = dict(lookahead_resample=.25, post_t2_spec=.12, heartbeat_keep=.08,
                  flush_recovery=.15, longtail_robustness=.10,
                  px_missing_target=.18, probe_missing_target=.12)
+# Keep v25's even/odd split of the post-grasp budget, with explicit v26 labels.
+RATIOS_V26 = dict(RATIOS_V2, post_t2_spec=RATIOS_V2["post_t2_spec"]/2,
+                  grasp_miss_retry=RATIOS_V2["post_t2_spec"]/2,
+                  premature_done_guard=.45, l2_replan_retry=.35, dispatch_rejected_recovery=.20)
 
 
 _MISSING_SLICES = {"px_missing_target", "probe_missing_target"}
+MIN_PIXEL_CONF = .35
 
 
 def _hash_number(*parts):
@@ -53,7 +58,7 @@ def _images(snapshot, tier, initial=False):
     images = []
     for cam in cameras:
         path = snapshot["frames"][cam]
-        with Image.open(path) as image:
+        with Image.open(io.BytesIO(path) if isinstance(path, bytes) else path) as image:
             size = 256 if tier == "S1" else 384
             buffer = io.BytesIO()
             image.convert("RGB").resize((size, size), Image.Resampling.LANCZOS).save(buffer, "JPEG", quality=82)
@@ -98,10 +103,13 @@ class _Pack:
         self.drift = None
         self.counterfactual_turn = None
         self.pending = []
+        self.last_settled = None
+        self.held_ids = {o.short_id for o in objects if o.status == "held"}
 
     def settle(self, segments, failed=False):
         for seg in segments:
             seg.state = "failed" if failed else "done"
+            self.last_settled = None if failed else seg.name
             self.ctx.record_settled(seg)
             self.sections.append("S3")
 
@@ -111,6 +119,7 @@ class _Pack:
         reason = reason or default_reason
         purged = [seg.seg_id, *(s.seg_id for s in self.pending)]
         self.pending = []
+        self.last_settled = None
         event = FlushEvent(self.epoch, self.epoch+1, name, reason, snapshot["eef_pose"],
                            [2, 0, 16, 0, 0, 0] if level == 2 else None, purged, 0)
         self.ctx.record_flush(event, retry_count=attempt)
@@ -123,10 +132,21 @@ class _Pack:
         v25 = v25 or self.v25
         reply = "\n".join(lines)
         actions = parse_action_lines(reply)
+        if v25 and any(a.name == "done" and a.args.get("status") == "ok" for a in actions):
+            allowed = _allow_holding_done(self.ep) and self.last_settled == "insert"
+            if (len(actions) != 1 or active or self.pending or not self.last_settled
+                    or self.last_settled == "done"
+                    or snap.get("holding") not in ((0, 1) if allowed else (0,))):
+                raise ValueError("done requires a settled, released terminal observation")
         queue = [active, *self.pending] if active else []
         scene = scene_objects(snap) if objects is None else objects
         if self.drift:
             scene = _shift_scene(scene, *self.drift)
+        if v25:
+            # Opening at the placement pose changes status without moving the object.
+            held = {o.short_id for o in scene if o.status == "held"}
+            refresh = set(refresh) | (self.held_ids ^ held)
+            self.held_ids = held
         end = _predicted_end(active, snap, scene) if active else None
         delta, positions = self.ctx.prepare_delta(scene, queue, h, predict, predicted_tcp=end, refresh=refresh)
         if frame_seq is not None and v25:
@@ -180,6 +200,8 @@ class _Pack:
             row.update(dataset=V25_SFT_DATASET, ladder_level=self.ep.get("ladder_level"),
                        v25_physics_verified=self.ep.get("v25_physics_verified", False),
                        geometry_audit=self.ep.get("geometry_audit"))
+            if _allow_holding_done(self.ep):
+                row["metadata"] = {"allow_holding_done": True}
         messages = self.ctx.build_messages()
         loss_mask = [int(m["role"] == "assistant") for m in messages]
         if self.v25 and self.counterfactual_turn is not None:
@@ -264,7 +286,12 @@ def _without(scene, target):
     return annotate_relations([replace(o, relations=[]) for o in scene if o.short_id != target])
 
 
-def _eligible(actions, *, ep=None, include_v2=False, v25=False):
+def _eligible(actions, *, ep=None, include_v2=False, v25=False, v26=False):
+    if v26:
+        classic = _eligible_v25(actions, ep)
+        if "post_t2_spec" in classic:
+            classic.append("grasp_miss_retry")
+        return classic + list(_events_v26(actions))
     if v25:
         return _eligible_v25(actions, ep)
     kinds = ["longtail_robustness"]
@@ -297,9 +324,32 @@ def verified_turn_v25(pack, ep, start, end, *, seed=0, **kwargs):
     return pack.turn(lines[start:end], snap, tier=tier, **kwargs)
 
 
+def _allow_holding_done(ep):
+    return ep.get("metadata", {}).get("allow_holding_done", ep.get("allow_holding_done")) is True
+
+
+def terminal_eligible(ep):
+    """A launch frame or a missing host holding measurement cannot confirm release."""
+    final = ep["snapshots"][-1]
+    if (ep.get("success") is not True or not ep.get("snapshot_indices")
+            or ep["snapshot_indices"][-1] >= len(ep["snapshots"]) - 1
+            or final.get("in_flight_cmd") or final.get("in_flight")
+            or any(k in final and not final[k] for k in ("success", "terminal", "goal_reached", "settled"))):
+        return False
+    last = parse_action_line(ep["lines"][-1])
+    if last.name == "done":
+        return False
+    return final.get("holding") in (False, 0) or (
+        final.get("holding") in (True, 1) and _allow_holding_done(ep) and last.name == "insert")
+
+
 def terminal_v25(pack, ep, seed, kind, variant):
-    if _hash_number("done", seed, ep["episode_id"], kind, variant) % 10 < 7:
-        pack.turn(['done("ok")'], ep["snapshots"][-1], tier="S2")
+    selected = ep.get("_include_done")
+    if selected is None:
+        selected = _hash_number("done", seed, ep["episode_id"], kind, variant) % 100 < 58
+    if selected and not pack.pending and terminal_eligible(ep):
+        final = ep["snapshots"][-1]
+        pack.turn(['done("ok")'], final, tier="S0" if final.get("_synthetic_release") else "S2")
         return True
     return False
 
@@ -323,8 +373,8 @@ def _missing_classes(actions, ep):
         hits_by_rpc = snap.get("rpc_pixel_hits", {})
         hit = hits_by_rpc.get(str(rpc)) or initial.get("rpc_pixel_hits", {}).get(str(rpc))
         track = next((o for o in scene_objects(snap) if o.short_id == oid), None)
-        if (labels[obj.label.strip().casefold()] != 1 or obj.id_conf < .35 or obj.status != "tracked"
-                or not track or track.id_conf < .35 or track.status != "tracked"
+        if (labels[obj.label.strip().casefold()] != 1 or obj.id_conf < MIN_PIXEL_CONF or obj.status != "tracked"
+                or not track or track.id_conf < MIN_PIXEL_CONF or track.status != "tracked"
                 or not clean_pixel_hit(hit, action.name)):
             blocked.add(oid)
         else:
@@ -420,13 +470,237 @@ def _retry_line(action, clearance):
         expr = f"{ref.obj_id}.{ref.anchor}+({dx},{dy},{dz+clearance})"
         call = ast.parse(action.raw, mode="eval").body
         return action.raw[:call.args[0].col_offset] + expr + action.raw[call.args[0].end_col_offset:]
-    ref = ast.get_source_segment(action.raw, ast.parse(action.raw, mode="eval").body.args[0])
+    ref = _ref_expr(action)
     if action.name == "carry":
         return f'carry({ref},dz={action.args.get("dz", 100)},clear={action.args.get("clear", 180)+clearance})'
     return f'approach({ref},dz={action.args.get("dz", 80)+clearance})'
 
 
-def _augment_v25(ep, actions, kind, seed, variant):
+def _events_v26(actions):
+    """Pair each grasp with its actual opening, including a folded place+release."""
+    grasps = [i for i, a in enumerate(actions) if a.name == "grasp"]
+    events = {}
+    pairs = []
+    for n, g in enumerate(grasps):
+        stop = grasps[n+1] if n+1 < len(grasps) else len(actions)
+        for p in range(g+1, stop):
+            a = actions[p]
+            if (a.name == "place" and a.args.get("release", 1)) or (
+                    a.name == "release" and a.args.get("w", 80) > 0):
+                pairs.append((g, p))
+                break
+    guards = {}
+    if len(pairs) >= 2:
+        guards["A1"] = (pairs[1][0], pairs[0][1])
+    grounded = [(g, p) for g, p in pairs if actions[g].ref.obj_id and
+                any(a.name in ("move", "carry", "place") and a.ref.obj_id
+                    and a.ref.obj_id != actions[g].ref.obj_id for a in actions[g+1:p+1])]
+    if grounded:
+        guards["A2"] = grounded[0]
+        if len(grasps) == 1:
+            guards["A3"] = grounded[0]
+    if guards:
+        events["premature_done_guard"] = guards
+    anchored = [i for i in grasps if actions[i].ref.obj_id]
+    if anchored:
+        events["l2_replan_retry"] = anchored
+    targets = [i for i, a in enumerate(actions) if a.name in ("approach", "move", "carry", "grasp")
+               and a.ref.obj_id]
+    if targets:
+        events["dispatch_rejected_recovery"] = targets
+    return events
+
+
+_OPPOSITE_RIM = dict(rim_west="rim_east", rim_east="rim_west",
+                     rim_north="rim_south", rim_south="rim_north")
+_RETRY_ANCHOR = dict(_OPPOSITE_RIM, grip="center", center="grip", top="grip")
+
+
+def _ref_expr(action):
+    call = ast.parse(action.raw, mode="eval").body
+    node = call.args[0] if call.args else next(k.value for k in call.keywords if k.arg == "ref")
+    return ast.get_source_segment(action.raw, node)
+
+
+def _regrasp(action, scene, *, opposite=False):
+    if not opposite:
+        return [f"approach({_ref_expr(action)},dz=110)", action.raw]
+    oid = action.ref.obj_id
+    obj = next(o for o in scene if o.short_id == oid)
+    anchor = action.ref.anchor
+    if anchor in ("rim", "rim_nearest") and anchor in obj.anchors:
+        sides = [k for k in _OPPOSITE_RIM if k in obj.anchors]
+        if sides:
+            anchor = min(sides, key=lambda k: math.dist(obj.anchors[anchor], obj.anchors[k]))
+    anchor = _RETRY_ANCHOR.get(anchor, anchor)
+    mode = "rim" if anchor.startswith("rim") else ("handle" if anchor == "handle" else "center")
+    ref = f"{oid}.{anchor}"
+    return [f"approach({ref},dz=110)", f'grasp({ref},mode="{mode}",w={action.args.get("w", 0)})']
+
+
+def _dispatch_retry(actions, i, snap):
+    oid = actions[i].ref.obj_id
+    obj = next(o for o in scene_objects(snap) if o.short_id == oid)
+    same = [a for a in actions if a.ref and a.ref.obj_id == oid]
+    if snap.get("holding"):
+        target = next((a for a in same if a.name in ("carry", "place")), actions[i])
+        return f"carry({_ref_expr(target)},dz=100)"
+
+    label = obj.label.casefold().replace("_", " ").replace("-", " ").split()
+    container = any(k in label for k in ("drawer", "cabinet", "bowl", "cup", "mug", "pot", "pan", "basket"))
+    for name in ("grasp", "approach"):
+        for a in same:
+            if a.name == name and (not container or a.ref.anchor == "handle" or a.ref.anchor.startswith("rim")):
+                return f"approach({_ref_expr(a)},dz=90)"
+    if container:
+        anchor = next((k for k in ("rim_nearest", "rim", *_OPPOSITE_RIM, "handle") if k in obj.anchors), None)
+        if not anchor:
+            return f"probe(q={json.dumps(obj.label, ensure_ascii=False)})"
+    else:
+        anchor = "grip" if "grip" in obj.anchors else "top"
+    return f"approach({oid}.{anchor},dz=90)"
+
+
+def _dropped_scene(snap, oid, goal, rng):
+    from async_rua.tools.reannotate_v2 import _translate
+
+    scene = [replace(o, status="tracked" if o.status == "held" else o.status, relations=[])
+             for o in scene_objects(snap)]
+    obj = next(o for o in scene if o.short_id == oid)
+    surface = next(o for o in scene if o.short_id == goal)
+    # Move outwards along the nearest edge, including when already off-centre.
+    margins = [surface.bbox_xyz[k]/2 - abs(obj.pos_xyz[k]-surface.pos_xyz[k]) for k in (0, 1)]
+    axis = min(range(2), key=margins.__getitem__)
+    minimum = max(55, math.floor(1000*margins[axis])+1)
+    # An abort may happen earlier in the transfer, outside a wide tray.
+    delta = minimum+5 if minimum > 80 else rng.randint(minimum, 80)
+    xyz = list(obj.pos_xyz)
+    xyz[axis] += math.copysign(delta/1000, xyz[axis]-surface.pos_xyz[axis])
+    scene[scene.index(obj)] = _translate(obj, xyz, False)
+    for o in annotate_relations(scene):
+        o.relations[:] = [r for r in o.relations if not r.startswith(("on:", "in:"))]
+    return scene, delta
+
+
+def _augment_v26(ep, actions, kind, seed, variant, subtype):
+    events = _events_v26(actions).get(kind)
+    if not events:
+        raise ValueError(f"no eligible action for {kind}")
+    snaps, indices = ep["snapshots"], ep["snapshot_indices"]
+    turns = canonical_turns(ep["lines"], indices, ep.get("rpcs", ()))
+    pack = _Pack(ep, scene_objects(snaps[0]), v25=True)
+    details = {}
+
+    def prefix(i, *, interrupt=False):
+        for left, right in turns:
+            if right <= i:
+                verified_turn_v25(pack, ep, left, right, seed=seed)
+            elif interrupt:
+                return verified_turn_v25(pack, ep, left, i+1, seed=seed, defer=True)
+            else:
+                if left < i:
+                    verified_turn_v25(pack, ep, left, i, seed=seed)
+                break
+
+    def decision(lines, snap, scene, *, tier="S2"):
+        pack.counterfactual_turn = len(pack.turns)
+        pack.turn(lines, snap, tier=tier, objects=scene, refresh=[o.short_id for o in scene])
+
+    if kind == "premature_done_guard":
+        requested = subtype
+        subtype = subtype or list(events)[variant % len(events)]
+        if subtype not in events:
+            raise ValueError(f"no eligible action for {subtype}")
+        g, p = events[subtype]
+        review = snaps[indices[p+1]] if p+1 < len(indices) else snaps[-1]
+        if subtype == "A1":
+            prefix(p+1)
+            # Skip waits or retreat motions belonging to the preceding object.
+            start = g
+            while start > p+1 and g-start < 2:
+                before = actions[start-1]
+                if before.name not in ("approach", "move") or before.ref.obj_id != actions[g].ref.obj_id:
+                    break
+                start -= 1
+            decision(ep["lines"][start:g+1], review, scene_objects(review))
+        else:
+            oid = actions[g].ref.obj_id
+            goal = next(a.ref.obj_id for a in reversed(actions[g+1:p+1])
+                        if a.name in ("place", "carry", "move") and a.ref.obj_id and a.ref.obj_id != oid)
+            rng = random.Random(f"drop/{seed}/{ep['episode_id']}/{variant}/{subtype}")
+            scene, delta = _dropped_scene(review, oid, goal, rng)
+            if subtype == "A3" and (delta > 80 or review.get("holding") not in (False, 0)):
+                if requested:
+                    raise ValueError("A3 requires a released object within 80 mm of the edge")
+                subtype = "A2"
+            details["offset_mm"] = delta
+            if subtype == "A2":
+                # Interrupt a contact motion, never the subsequent gripper opening.
+                impact = next(i for i in range(p, g-1, -1) if actions[i].name in ("place", "move", "grasp"))
+                active = prefix(impact, interrupt=True)
+                contact = dict(snaps[indices[impact]], holding=True)
+                pack.flush(active, contact, 2, 1, reason="force_limit_exceeded: 16.12N > 15.00N")
+                pack.turn(["release(w=80)"], contact, tier="S0")
+            else:
+                prefix(p+1)
+            review = dict(review, holding=False, gripper_width=.08)
+            decision(_regrasp(actions[g], scene), review, scene, tier="S0")
+            # Replay the demonstrated transfer up to this opening, including offsets,
+            # orientations and explicit releases. The displaced scene has no real images.
+            after = snaps[indices[g+1]]
+            held = [replace(o, status="held", relations=[]) if o.short_id == oid else o for o in scene]
+            obj = next(o for o in held if o.short_id == oid)
+            original = next(o for o in scene_objects(after) if o.short_id == oid)
+            tcp = [x + new - old for x, new, old in zip(after["eef_pose"][:3], obj.pos_xyz, original.pos_xyz)]
+            closed = dict(after, holding=True, eef_pose=[*tcp, *after["eef_pose"][3:]])
+            for left, right in turns:
+                if g < left <= p:
+                    snap = closed if left == g+1 else snaps[indices[left]]
+                    pack.turn(ep["lines"][left:right], snap, tier="S0",
+                              objects=held if left == g+1 else None, refresh=[oid])
+        details["subtype"] = subtype
+    elif kind == "l2_replan_retry":
+        g = events[(variant//3) % len(events)]
+        reason = ("force_limit_exceeded", "retry_budget_exceeded", "commit_need_holding")[variant % 3]
+        i = g
+        if reason == "commit_need_holding":
+            i = g+1
+            while i < len(actions) and actions[i].name not in ("carry", "place", "grasp", "release"):
+                i += 1
+            if i == len(actions) or actions[i].name not in ("carry", "place"):
+                i = g
+        snap = snaps[indices[i]]
+        if i == g and reason == "commit_need_holding":
+            prefix(g+1)
+            active = pack.turn(["carry(here,dz=100)"], snap, defer=True)
+        else:
+            active = prefix(i, interrupt=True)
+        force = reason == "force_limit_exceeded"
+        pack.flush(active, snap, 2 if force else 0, 2 if force else 0,
+                   reason="force_limit_exceeded: 18.00N > 15.00N" if force else reason)
+        scene = [replace(o, status="tracked", relations=[]) if o.status == "held" else o
+                 for o in scene_objects(snap)]
+        decision(_regrasp(actions[g], scene, opposite=True), dict(snap, holding=False, gripper_width=.08), scene)
+        details["reason"] = reason
+    else:
+        i = events[(variant//2) % len(events)]
+        prefix(i)
+        snap = snaps[indices[i]]
+        oid = actions[i].ref.obj_id
+        reason = "dispatch_rejected:" + ("invalid_arg_target_xyz" if variant % 2 else "unreachable_target")
+        bad = f"approach({_ref_expr(actions[i])},dz=-900)" if variant % 2 else f"move({oid}.center+(900,0,0))"
+        failed = pack.turn([bad], snap, defer=True)
+        pack.flush(failed, snap, 0, 0, reason=reason)
+        reply = _dispatch_retry(actions, i, snap)
+        decision([reply], snap, scene_objects(snap))
+        details["reason"] = reason
+    row = pack.result(kind, variant)
+    row.update(details, dataset=V26_SFT_DATASET, complete=False, async_augmented=True,
+               counterfactual_turn=pack.counterfactual_turn)
+    return row
+
+
+def _augment_v25(ep, actions, kind, seed, variant, *, v26=False):
     lines, snaps = ep["lines"], ep["snapshots"]
     turns = canonical_turns(lines, ep["snapshot_indices"], ep.get("rpcs", ()))
     rng = random.Random(f"{seed}/{ep['episode_id']}/{kind}/{variant}")
@@ -461,17 +735,18 @@ def _augment_v25(ep, actions, kind, seed, variant):
         else:
             active = verified_turn_v25(pack, ep, a, b, seed=seed, defer_at=i-a)
             pack.counterfactual_turn = len(pack.turns)
-            if kind == "grasp_miss_retry" or (kind == "post_t2_spec" and variant % 2):
+            if kind == "grasp_miss_retry" or (not v26 and kind == "post_t2_spec" and variant % 2):
                 kind = "grasp_miss_retry"
                 failed = dict(snaps[ep["snapshot_indices"][i+1]], gripper_width=.002, holding=False,
                               objects=snap["objects"])
                 pack.settle([active], failed=True)
                 pack.flush(active, failed, 0, 1, reason="grasp_failed")
-                pack.turn(["release(w=80)"], failed, tier="S2")
+                retry_tier = "S0" if v26 else "S2"
+                pack.turn(["release(w=80)"], failed, tier=retry_tier)
                 ref = f"{oid}.{action.ref.anchor}"
                 mode = action.args.get("mode", "rim" if action.ref.anchor.startswith("rim") else "center")
                 pack.turn([f"approach({ref},dz=95)", f'grasp({ref},mode="{mode}")'],
-                          dict(failed, gripper_width=.08), tier="S2")
+                          dict(failed, gripper_width=.08), tier=retry_tier)
             elif kind in ("post_t2_spec", "lookahead_resample"):
                 # Never speculate beyond a queued, unsettled barrier.
                 reply = ["keep()"]
@@ -502,7 +777,7 @@ def _augment_v25(ep, actions, kind, seed, variant):
     return row
 
 
-def augment_episode(ep, kind, *, seed=0, variant=0, profile=None, v25=False):
+def augment_episode(ep, kind, *, seed=0, variant=0, profile=None, v25=False, subtype=None):
     """One coherent counterfactual per pack. Variant alternates positive/negative examples."""
     if hasattr(ep, "to_dict"):
         ep = ep.to_dict()
@@ -512,6 +787,10 @@ def augment_episode(ep, kind, *, seed=0, variant=0, profile=None, v25=False):
     rng = random.Random(f"{seed}/{ep['episode_id']}/{kind}/{variant}")
     lines, snaps = list(ep["lines"]), ep["snapshots"]
     actions = [parse_action_line(s) for s in lines]
+    if kind in V26_SLICES:
+        return _augment_v26(ep, actions, kind, seed, variant, subtype)
+    if profile == "v26":
+        return dict(_augment_v25(ep, actions, kind, seed, variant, v26=True), dataset=V26_SFT_DATASET)
     if v25 or profile == "v25":
         return _augment_v25(ep, actions, kind, seed, variant)
     if not actions or kind not in _eligible(actions, ep=ep, include_v2=kind in _MISSING_SLICES):
@@ -669,10 +948,11 @@ def augment_dataset(source, output, *, seed=0, ratios=None, all_slices=False, su
     summary = Path(summary or str(output)+".stats.json")
     if len({Path(source).resolve(), Path(output).resolve(), summary.resolve()}) != 3:
         raise ValueError("input, output and stats paths must be distinct")
-    v25 = bool(v25 or profile == "v25")
+    v26 = profile == "v26"
+    v25 = bool(v25 or profile == "v25" or v26)
     if ratios is None:
-        ratios = RATIOS_V2 if v25 else RATIOS
-    if (not ratios or set(ratios)-set(RATIOS_V2) or any(not math.isfinite(v) or v < 0 for v in ratios.values())
+        ratios = RATIOS_V26 if v26 else RATIOS_V2 if v25 else RATIOS
+    if (not ratios or set(ratios)-set(RATIOS_V26 if v26 else RATIOS_V2) or any(not math.isfinite(v) or v < 0 for v in ratios.values())
             or not sum(ratios.values())):
         raise ValueError("invalid augmentation weights")
     rng = random.Random(seed)
@@ -688,14 +968,14 @@ def augment_dataset(source, output, *, seed=0, ratios=None, all_slices=False, su
                 skipped += 1
                 continue
             eligible = _eligible([parse_action_line(s) for s in ep["lines"]], ep=ep,
-                                 include_v2=bool(set(ratios)-set(RATIOS)), v25=v25)
+                                 include_v2=bool(set(ratios)-set(RATIOS)), v25=v25, v26=v26)
             choices = [k for k in eligible if ratios.get(k, 0)]
             if not choices:
                 skipped += 1
                 continue
             selected = choices if all_slices else rng.choices(choices, [ratios[k] for k in choices])
             for kind in selected:
-                row = augment_episode(ep, kind, seed=seed, variant=counts[kind], v25=v25)
+                row = augment_episode(ep, kind, seed=seed, variant=counts[kind], v25=v25, profile=profile)
                 write_row(out, row)
                 counts[kind] += 1
                 turns += len(row["turns"])
@@ -713,7 +993,7 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--all-slices", action="store_true")
     p.add_argument("--ratios", type=json.loads, help="JSON object of slice weights")
-    p.add_argument("--profile", choices=("v1", "v2", "v25"), default=None)
+    p.add_argument("--profile", choices=("v1", "v2", "v25", "v26"), default=None)
     p.add_argument("--v25", action="store_true")
     args = vars(p.parse_args(argv))
     print(json.dumps(augment_dataset(args.pop("input"), **args)))

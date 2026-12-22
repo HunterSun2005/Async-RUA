@@ -6,6 +6,7 @@ perform motion. Move and Grip conditions use results from that simulation.
 from __future__ import annotations
 
 import ast
+import math
 import operator
 import re
 from collections import deque
@@ -21,7 +22,11 @@ _THING = re.compile(
 _MISSING = re.compile(r"Thing(?:#(\d+))? '([^'\n]+)' +NOT FOUND:")
 _SPOT = re.compile("Spot " + _POINT + r" from (\w+) \((\d+), (\d+)\)")
 _MASK = re.compile(r"Mask#(\d+) (\w+) '([^'\n]+)' score ")
-_MOTION = {"goto", "gripper", "wait", "state"}
+_MOTION = {"goto", "arc", "gripper", "wait", "state"}
+_NUMERIC = {"math.atan2": math.atan2, "math.radians": math.radians, "math.degrees": math.degrees,
+            "math.sin": math.sin, "math.cos": math.cos, "math.hypot": math.hypot,
+            "math.sqrt": math.sqrt, "abs": abs, "round": round}
+_REDUCE = {"sum": sum, "min": min, "max": max}
 _DISPLAY = object()
 
 
@@ -161,7 +166,7 @@ class Decisions:
             tree.body = _executable_prefix(tree, output)
             self.recoveries.append("source_exception_prefix")
         calls = set(_calls(tree))
-        if (turn["output"] is None and calls & {"robot.goto", "robot.gripper", "robot.wait"}
+        if (turn["output"] is None and calls & {"robot.goto", "robot.arc", "robot.gripper", "robot.wait"}
                 and calls & {"robot.to_world", "robot.measure", "robot.find"}):
             # Ignore only terminal display calls. Keep loop assignments if later code uses them.
             kept = []
@@ -208,7 +213,7 @@ class Decisions:
             if recover_missing and not self.things and (assignment := _measurement_assignment(stmt)):
                 var, arg = assignment
                 if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and output:
-                    if var in self.pending or var in ("robot", "np"):
+                    if var in self.pending or var in ("robot", "np", "math"):
                         raise Unsupported("ambiguous missing measurement")
                     # Drop stale coordinates. Only a fresh, unambiguous
                     # measure(name) can consume the pending label.
@@ -221,7 +226,7 @@ class Decisions:
             raise Unsupported("unmatched observation output")
 
     def _assign(self, target, value):
-        if isinstance(target, ast.Name) and target.id not in ("robot", "np"):
+        if isinstance(target, ast.Name) and target.id not in ("robot", "np", "math"):
             if target.id in self.pending:
                 raise Unsupported("unresolved measurement")
             self.env[target.id] = value
@@ -231,7 +236,7 @@ class Decisions:
         else:
             raise Unsupported("assignment target")
 
-    def _block(self, statements):
+    def _block(self, statements, *, in_loop=False):
         for stmt in statements:
             if isinstance(stmt, ast.Assign):
                 value = self._read(stmt.value)
@@ -240,16 +245,39 @@ class Decisions:
             elif isinstance(stmt, ast.Expr):
                 self._read(stmt.value)
             elif isinstance(stmt, ast.If):
-                self._block(stmt.body if _condition(self._read(stmt.test)) else stmt.orelse)
+                if self._block(stmt.body if _condition(self._read(stmt.test)) else stmt.orelse,
+                               in_loop=in_loop):
+                    return True
+            elif isinstance(stmt, ast.Break) and in_loop:
+                return True
             elif isinstance(stmt, ast.For) and not stmt.orelse:
                 seq = self._read(stmt.iter)
                 if not isinstance(seq, (list, tuple)) or len(seq) > 32:
                     raise Unsupported("loop bounds")
                 for item in seq:
                     self._assign(stmt.target, item)
-                    self._block(stmt.body)
+                    if self._block(stmt.body, in_loop=True):
+                        break
             else:
                 raise Unsupported(type(stmt).__name__)
+        return False
+
+    def _comprehension(self, node):
+        if len(node.generators) != 1:
+            raise Unsupported("comprehension bounds")
+        gen = node.generators[0]
+        seq = self._read(gen.iter)
+        if gen.ifs or gen.is_async or not isinstance(seq, (tuple, list, np.ndarray)) or len(seq) > 32:
+            raise Unsupported("comprehension bounds")
+        before = self.env.copy()
+        items = []
+        try:
+            for item in seq:
+                self._assign(gen.target, item)
+                items.append(self._read(node.elt))
+        finally:
+            self.env = before
+        return tuple(items)
 
     def _read(self, node):
         self.budget -= 1
@@ -276,18 +304,8 @@ class Decisions:
                 if len(items) > 64:
                     raise Unsupported("sequence length")
             return tuple(items)
-        if isinstance(node, ast.ListComp) and len(node.generators) == 1:
-            gen = node.generators[0]
-            seq = self._read(gen.iter)
-            if gen.ifs or gen.is_async or not isinstance(seq, tuple) or len(seq) > 32:
-                raise Unsupported("comprehension bounds")
-            before = self.env.copy()
-            items = []
-            for item in seq:
-                self._assign(gen.target, item)
-                items.append(self._read(node.elt))
-            self.env = before
-            return tuple(items)
+        if isinstance(node, ast.ListComp):
+            return self._comprehension(node)
         if isinstance(node, ast.Subscript):
             if isinstance(node.value, ast.Attribute) and ast.unparse(node.value) == "np.r_":
                 parts = self._read(node.slice)
@@ -349,15 +367,50 @@ class Decisions:
             return float(np.linalg.norm(_vector(self._read(node.args[0]))))
         if ast.unparse(node) == "help(robot.to_world)":
             return _DISPLAY
+        # Preserve the original printed-Thing selector. No source lambda is
+        # evaluated, and the numeric min/max path below never accepts a key.
         if (ast.unparse(fn) == "min" and len(node.args) == 1 and len(node.keywords) == 1
                 and node.keywords[0].arg == "key" and ast.unparse(node.keywords[0].value) == "lambda t: t.top"):
-            return min(self._read(node.args[0]), key=lambda t: _number(t["top"]))
+            things = self._read(node.args[0])
+            if (not isinstance(things, (tuple, list)) or not things
+                    or not all(isinstance(t, dict) and "top" in t for t in things)):
+                raise Unsupported("expected measured Things")
+            return min(things, key=lambda t: _number(t["top"]))
         if isinstance(fn, ast.Name):
             name = fn.id
         elif isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
             name = fn.value.id + "." + fn.attr
         else:
             raise Unsupported("indirect call")
+        if name in _NUMERIC or name in _REDUCE or name == "range":
+            if node.keywords:
+                raise Unsupported("numeric keyword")
+            if name in _REDUCE and len(node.args) == 1 and isinstance(node.args[0], ast.GeneratorExp):
+                gen = node.args[0]
+                if any(call not in _NUMERIC and call != "range" for call in _calls(gen)):
+                    raise Unsupported("non-numeric generator")
+                args = [self._comprehension(gen)]
+            else:
+                args = [self._read(arg) for arg in node.args]
+            try:
+                if name == "range":
+                    if not 1 <= len(args) <= 3 or any(type(x) is not int for x in args):
+                        raise Unsupported("range arguments")
+                    seq = range(*args)
+                    if len(seq) > 32:
+                        raise Unsupported("loop bounds")
+                    return tuple(seq)
+                if name in _REDUCE:
+                    if len(args) == 1 and isinstance(args[0], (list, tuple, np.ndarray)):
+                        args = args[0]
+                    elif name == "sum" or len(args) < 2:
+                        raise Unsupported("numeric sequence")
+                    return _number(_REDUCE[name](_number(x) for x in args))
+                return _number(_NUMERIC[name](*(_number(x) for x in args)))
+            except Unsupported:
+                raise
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise Unsupported(f"invalid {name} arguments") from exc
         if (name == "robot.measure" and len(node.args) == 1 and not node.keywords
                 and isinstance(node.args[0], ast.Name) and node.args[0].id in self.pending):
             label = self.pending.pop(node.args[0].id)

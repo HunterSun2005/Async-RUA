@@ -42,6 +42,8 @@ class BoundTarget:
     frozen: bool = False
     target_id: str | None = None
     geometry_age_ms: float = 0.0
+    obj_compensated: bool = False
+    raw_xyz_m: XYZ | None = None
 
 
 @dataclass(slots=True)
@@ -152,14 +154,14 @@ class PlanSegment:
             args.update(z_offset_m=wire.get("dz", 10) / 1000, release=bool(wire.get("release", 1)))
         elif self.name == "insert":
             args["target_xyz"][2] -= wire["depth"] / 1000
-            args["force_limit_n"] = min(6.0, wire.get("f", 6))
+            args["force_limit_n"] = min(150.0, max(1.0, float(wire.get("f", 6))))
         elif self.name == "wait":
             args["duration_s"] = wire["ms"] / 1000
         elif self.name == "done":
             args["summary"] = str(wire.get("status", ""))
         elif self.name == "push_pull":
             args["delta_xyz"] = [x / 1000 for x in wire["dxyz"]]
-            args["force_limit_n"] = min(18., wire.get("f", 18))
+            args["force_limit_n"] = min(40., float(wire.get("f", 18)))
         elif self.name in ("look", "probe", "arc", "py"):
             args.update(wire)
         return ActionCommand(self.seg_id, self.epoch_id, self.tier, name, args,

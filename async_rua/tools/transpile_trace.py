@@ -19,6 +19,7 @@ from async_rua.flush_guard.epoch_guard_v3 import EpochFlushGuardV3
 from async_rua.scheduler.action_line_parser import parse_action_line, parse_action_lines
 from async_rua.scheduler.streaming_engine import LateBinder, StreamingEngineV3
 from async_rua.tools import dataset_output, estimate_tokens, read_jsonl, scene_objects, write_row
+from async_rua.tools.import_official import SOURCE
 
 
 @dataclass
@@ -123,7 +124,74 @@ def _mode(point, objects):
     return "center"
 
 
-def _motions(trace, *, indexed=False):
+def _arc_axis(axis):
+    if isinstance(axis, str):
+        if axis not in ("x", "y", "z"):
+            raise ValueError("invalid arc axis")
+        return axis, 1
+    nonzero = [j for j, n in enumerate(axis) if n]
+    if len(axis) != 3 or len(nonzero) != 1 or not all(map(math.isfinite, axis)):
+        raise ValueError("unsupported arc axis")
+    j, = nonzero
+    return "xyz"[j], 1 if axis[j] > 0 else -1
+
+
+def _arc_point(start, center, axis, degrees):
+    j = "xyz".index(axis)
+    a, b = (j+1) % 3, (j+2) % 3
+    x, y = start[a]-center[a], start[b]-center[b]
+    angle = math.radians(degrees)
+    point = list(start[:3])
+    point[a] = center[a] + x*math.cos(angle) - y*math.sin(angle)
+    point[b] = center[b] + x*math.sin(angle) + y*math.cos(angle)
+    return point
+
+
+def _contact_motion(trace, i, args, snap, indices):
+    """Use two adjacent *observations*, never an interrupted controller goal."""
+    rpc = trace["rpcs"][i]
+    stop = rpc.get("stop") or {}
+    if (trace.get("success") is not True or trace.get("source_success") is False
+            or not (trace.get("suite", "").startswith("libero") or trace.get("source") in (SOURCE, "official"))
+            or rpc["name"] not in ("goto", "push", "pull", "push_pull", "arc")
+            or not (stop.get("blocked") or stop.get("stalled"))
+            or any(stop.get(k) for k in ("jammed", "stretched", "at_limit"))
+            or args.get("grip_change") or indices[snap:snap+2] != [i, i+1]):
+        return None
+    before, after = trace["snapshots"][snap:snap+2]
+    holding = before.get("holding")
+    if (type(holding) is not bool or after.get("holding") is not holding
+            or rpc.get("holding", holding) is not holding
+            or (holding and before.get("pinched_body") is not None and after.get("pinched_body") is not None
+                and before["pinched_body"] != after["pinched_body"])):
+        return None
+    start, end = (s.get("eef_pose", [])[:3] for s in (before, after))
+    if (len(start) != 3 or len(end) != 3 or not all(map(math.isfinite, (*start, *end)))
+            or math.dist(start, end) < .005 - 1e-12):
+        return None
+    delta = [y-x for x, y in zip(start, end)]
+    adjustment = dict(index=i, kind="contact_stop", start_xyz=start, end_xyz=end, delta_xyz=delta)
+    if "center" in args and (rpc["name"] == "arc" or "deg" in args or "angle" in args):
+        axis, _ = _arc_axis(args.get("axis", "z"))
+        center = args["center"]
+        j = "xyz".index(axis)
+        a, b = (j+1) % 3, (j+2) % 3
+        x, y = start[a]-center[a], start[b]-center[b]
+        u, v = end[a]-center[a], end[b]-center[b]
+        deg = math.degrees(math.atan2(x*v-y*u, x*u+y*v))
+        if min(math.hypot(x, y), math.hypot(u, v)) >= .005 and abs(deg) > 1e-6:
+            adjustment.update(action="arc", center=center, axis=axis, deg=deg)
+            return "arc", dict(center=center, axis=axis, deg=deg, xyz=end), adjustment
+    adjustment.update(action="push_pull")
+    return "push_pull", dict(delta_xyz=delta, xyz=end), adjustment
+
+
+def _push_line(args):
+    mm = ",".join(_fmt_compact_number(x*1000, 3) for x in args["delta_xyz"])
+    return f"push_pull(here,dxyz=({mm}))"
+
+
+def _motions(trace, *, indexed=False, adjustments=None):
     """Normalize relative motion using the TCP immediately before the RPC."""
     snapshots = trace["snapshots"]
     indices = [s.get("rpc_index", j) for j, s in enumerate(snapshots)]
@@ -141,7 +209,16 @@ def _motions(trace, *, indexed=False):
         args.update(rpc.get("kwargs", {}))
         if args.get("dry_run") or rpc.get("status") in ("not_executed", "rejected"):
             continue
-        if rpc.get("status", "completed") not in ("completed", "noop", "ok"):
+        status = rpc.get("status", "completed")
+        if status == "interrupted":
+            contact = _contact_motion(trace, i, args, snap, indices)
+            if contact:
+                name, args, correction = contact
+                tcp = args["xyz"]
+                if adjustments is not None:
+                    adjustments.append(correction)
+                status = "ok"
+        if status not in ("completed", "noop", "ok"):
             raise ValueError(f"unsettled RPC {i}")
         if name == "measure":
             measured = snap
@@ -297,7 +374,11 @@ def compact_action_line(line: str, *, xyz_decimals: int = 1, quat_decimals: int 
 def _mine(episode, *, preserve_waypoints=False):
     trace = episode.trace
     snapshots = trace["snapshots"]
-    motions = list(_motions(trace))
+    corrections = []
+    motions = list(_motions(trace, adjustments=corrections))
+    if corrections:
+        previous = [a for a in trace.get("adjustments", []) if a["kind"] != "contact_stop"]
+        episode.trace = dict(trace, adjustments=previous + corrections)
     holding = snapshots[0].get("holding", False)
 
     def emit(line, index):
@@ -358,6 +439,8 @@ def _mine(episode, *, preserve_waypoints=False):
             else:
                 probe(point, measured, snap)
                 emit(f"move({resolve_anchor(point, objects)}{yaw})", snap)
+        elif name == "push_pull":
+            emit(_push_line(args), snap)
         elif name == "arc":
             axis = args.get("axis", "z")
             degrees = float(args.get("deg", args.get("angle")))
@@ -420,13 +503,9 @@ class _ReplayHAL(MockRobotHAL):
         if cmd.name == "lift":
             self.eef_pose[2] += cmd.args["delta_z"]
         if cmd.name == "arc":
-            axis = "xyz".index(cmd.args.get("axis", "z"))
-            a, b = (axis+1) % 3, (axis+2) % 3
-            x, y = before[a]-self.eef_pose[a], before[b]-self.eef_pose[b]
-            angle = math.radians(cmd.args["deg"])
-            self.eef_pose[a] += x*math.cos(angle)-y*math.sin(angle)
-            self.eef_pose[b] += x*math.sin(angle)+y*math.cos(angle)
-            self.eef_pose[axis] = before[axis]
+            self.eef_pose[:3] = _arc_point(before, self.eef_pose, cmd.args.get("axis", "z"), cmd.args["deg"])
+        if cmd.name == "push_pull":
+            self.eef_pose[:3] = [x+d for x, d in zip(before, cmd.args["delta_xyz"])]
         return CommandResult(cmd.cmd_id, cmd.epoch_id, "completed")
 
 
@@ -441,7 +520,7 @@ def replay_episode(episode):
              else EpochFlushGuardV3(hal))
     engine = StreamingEngineV3(hal, guard=guard, binder=LateBinder(),
                                handlers={name: lambda seg, cmd: hal.send_motion(cmd)
-                                         for name in ("probe", "arc", "py")})
+                                         for name in ("probe", "arc", "push_pull", "py")})
     segments = []
     # The kinematic mock cannot sense a missed grasp or mid-flight drop.
     # Cross-check *all* observed states, including motions compressed into idioms.

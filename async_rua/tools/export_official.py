@@ -5,27 +5,42 @@ import argparse
 import hashlib
 import json
 import random
+import re
 from collections import Counter, defaultdict
+from copy import deepcopy
+from dataclasses import asdict, replace
 from itertools import combinations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from async_rua.perception_daemon.spatial_graph import annotate_relations
 from async_rua.scheduler.action_line_parser import parse_action_line
 from async_rua.tools import check_metadata, read_jsonl, scene_objects, write_row
 from async_rua.tools.augment_async import (
-    RATIOS, RATIOS_V2, _Pack, _eligible, _verified, augment_episode, terminal_v25, verified_turn_v25,
+    MIN_PIXEL_CONF, RATIOS, RATIOS_V2, RATIOS_V26, _Pack, _allow_holding_done, _eligible, _verified, augment_episode,
+    terminal_eligible, terminal_v25, verified_turn_v25,
 )
 from async_rua.tools.import_official import (
-    ASYNC_SFT_DATASET, SFT_DATASET, V2_SFT_DATASET, V25_SFT_DATASET, SOURCE, _turn_counts,
+    ASYNC_SFT_DATASET, SFT_DATASET, V2_SFT_DATASET, V25_SFT_DATASET, V26_SFT_DATASET,
+    SOURCE, V26_SLICES, _turn_counts,
 )
 from async_rua.tools.official_corrections import correction_pair, recovery_pack
 from async_rua.tools.reannotate_v2 import (
-    persistent_scene, persistent_scene_v25, reground_correction_lines_v2, reground_correction_lines_v25,
+    _translate, persistent_scene, persistent_scene_v25, reground_correction_lines_v2, reground_correction_lines_v25,
     reground_episode_v2,
 )
 from async_rua.tools.replay_official import check_translation, run_parallel_ladder_v25
 from async_rua.tools.train_qlora_v3 import QLoRAConfigV3, _images, _token_auditor, validate_pack
 from async_rua.tools.transpile_trace import canonical_turns, compact_action_line, transpile_episode
+
+FIXED_VAL_FAMILIES_V1 = frozenset({
+    "libero_spatial_t5", "libero_object_t0", "libero_object_t1", "libero_goal_t8", "libero_10_t6",
+})
+
+V26_CLASSIC_MINIMUMS = dict(lookahead_resample=150, heartbeat_keep=60, flush_recovery=60,
+                           probe_missing_target=50, px_missing_target=30)
+V26_SLICE_TARGETS = dict(V26_CLASSIC_MINIMUMS, post_t2_spec=80, flush_recovery=80,
+                         probe_missing_target=60, px_missing_target=40, premature_done_guard=150)
 
 
 def _sha256(path):
@@ -33,14 +48,26 @@ def _sha256(path):
         return hashlib.file_digest(fp, "sha256").hexdigest()
 
 
+def _family(ep):
+    task = str(ep["task_id"])
+    variant = re.fullmatch(r"(libero_(?:spatial|object|goal|10))_(?:swap|lan|object|task)_(t\d+)", task)
+    return f"{variant[1]}_{variant[2]}" if variant else task
+
+
+def _text(message):
+    content = message["content"]
+    return content if isinstance(content, str) else content[0]["text"]
+
+
 def _keys(ep):
-    # Keep the same base task together across seeds, swap, lan, object and task variants.
-    base, _, number = ep["task_id"].rsplit("_", 2)
-    text = " ".join(ep["instruction"].lower().split())
-    return ("family:"+base+"_"+number, "instruction:"+text, "initial:"+ep["init_state_sha256"])
+    # Recover the exact task card for external v3 packs, even when metadata disagrees.
+    instruction = (_text(ep["messages"][1]).split("\nS2 scene mm\n")[0].removeprefix("Task ")
+                   if "messages" in ep else ep["instruction"])
+    text = " ".join(instruction.casefold().split())
+    return ("family:"+_family(ep), "instruction:"+text, "initial:"+ep["init_state_sha256"])
 
 
-def partition(episodes, fraction=.1, *, corrections=None):
+def partition(episodes, fraction=.1, *, corrections=None, frozen_val_families=None):
     """Join linked families before choosing a deterministic validation subset in each base suite."""
     if not 0 < fraction < 1:
         raise ValueError("invalid validation fraction")
@@ -65,7 +92,10 @@ def partition(episodes, fraction=.1, *, corrections=None):
     for group in sorted(groups):
         by_base[group.rsplit("_", 1)[0]].append(group)
     validation = set()
-    for names in by_base.values():
+    if frozen_val_families is not None:
+        fixed = {"family:"+f for f in frozen_val_families}
+        validation.update(g for g in groups if linked[g] & fixed)
+    for names in (() if frozen_val_families is not None else by_base.values()):
         if len(names) == 1:
             continue
         # At most ten base tasks per suite. Score all nontrivial group subsets
@@ -93,7 +123,7 @@ def partition(episodes, fraction=.1, *, corrections=None):
 
 def _turns(ep, *, profile=None):
     """Never plan past a gripper barrier or consume the next teacher observation early."""
-    if profile == "v25":
+    if profile in ("v25", "v26"):
         yield from canonical_turns(ep["lines"], ep["snapshot_indices"], ep.get("rpcs", ()))
         return
     indices = ep["snapshot_indices"]
@@ -117,18 +147,21 @@ def _path_pack(ep, turns, *, profile=None, seed=0):
     indices = ep["snapshot_indices"]
     first = turns[0][0]
     initial = ep["snapshots"][indices[first]]
-    pack = _Pack(dict(ep, snapshots=[initial]), scene_objects(initial), v25=profile == "v25")
+    modern = profile in ("v25", "v26")
+    pack = _Pack(dict(ep, snapshots=[initial]), scene_objects(initial), v25=modern)
     for start, end in turns:
-        if profile == "v25":
+        if modern:
             verified_turn_v25(pack, ep, start, end, seed=seed)
         else:
             pack.turn(ep["lines"][start:end], ep["snapshots"][indices[start]], tier="S2")
     complete = turns[-1][1] == len(ep["lines"])
-    terminal = profile == "v25" and complete and terminal_v25(pack, ep, seed, "verified_path", first)
+    terminal = modern and complete and terminal_v25(pack, ep, seed, "verified_path", first)
     row = pack.result("verified_path", first)
     row["action_range"] = [first, turns[-1][1]]
     row["launch_steps"] = [ep["snapshots"][indices[i]]["step"] for i, _ in turns]
-    if profile == "v25":
+    if profile == "v26":
+        row["dataset"] = V26_SFT_DATASET
+    if modern:
         row["complete"] = complete
         if terminal:
             row["launch_steps"].append(ep["snapshots"][-1]["step"])
@@ -234,20 +267,31 @@ def _prepare_episode(ep, *, compact_floats=False, sam3_noise=False, seed=0):
 
 
 def _select_async_slices(actions, count, *, seed=0, split="train", episode_id="", ep=None, v2_slices=False,
-                         v25=False):
-    """Deterministic weighted sampling without replacement from RATIOS."""
+                         v25=False, v26=False, eligible=None):
+    """Draw distinct eligible kinds first, reserving at most one v26 counterfactual."""
     if count <= 0:
         return []
+    if eligible is None:
+        eligible = _eligible(actions, ep=ep, include_v2=(v2_slices or v25), v25=v25, v26=v26)
+    ratios = RATIOS_V26 if v26 else RATIOS_V2 if (v2_slices or v25) else RATIOS
     rng = random.Random(f"slices/{seed}/{split}/{episode_id}")
-    ratios = RATIOS_V2 if (v2_slices or v25) else RATIOS
-    pool = [k for k in _eligible(actions, ep=ep, include_v2=(v2_slices or v25), v25=v25)
-            if ratios.get(k, 0) > 0]
     chosen = []
+    if v26:
+        counterfactuals = [k for k in V26_SLICES if k in eligible]
+        if counterfactuals:
+            if count == 1:
+                return [counterfactuals[0]]
+            chosen = rng.choices(counterfactuals, weights=[ratios[k] for k in counterfactuals])
+    classic = [k for k in eligible if k not in V26_SLICES and ratios.get(k, 0) > 0]
+    pool = classic.copy()
     while pool and len(chosen) < count:
         weights = [ratios[k] for k in pool]
         pick = rng.choices(pool, weights=weights, k=1)[0]
         chosen.append(pick)
         pool.remove(pick)
+        if v26 and not pool and len(chosen) < count:
+            # A short trajectory may only support one or two kinds. Use new variants.
+            pool = classic.copy()
     return chosen
 
 
@@ -386,24 +430,311 @@ def audit_v25_dataset(train_path, val_path):
     return metrics
 
 
+def _jitter_episode(ep, *, split, augmentation, seed=0, variant=0):
+    """One reproducible rigid calibration error per track, across all observations."""
+    if split != "train" or augmentation in ("verified_path", "observed_recovery"):
+        return ep
+    snapshots = []
+    for snap in ep["snapshots"]:
+        scene = []
+        for obj in scene_objects(snap):
+            rng = random.Random(f"jitter/{seed}/{ep['episode_id']}/{augmentation}/{variant}/{obj.short_id}")
+            delta = [min(2*s, max(-2*s, rng.gauss(0, s))) for s in (.003, .003, .002)]
+            pos = tuple(x+d for x, d in zip(obj.pos_xyz, delta))
+            scale = rng.uniform(.96, 1.04)
+            shifted = _translate(obj, pos, obj.status == "held")
+            confidence = min(1., max(0., obj.id_conf+rng.uniform(-.025, .025)))
+            # Jitter must not flip a preselected track between pixel and probe eligibility.
+            if (confidence < MIN_PIXEL_CONF) != (obj.id_conf < MIN_PIXEL_CONF):
+                confidence = obj.id_conf
+            scene.append(replace(shifted, status=obj.status, relations=[],
+                                 bbox_xyz=tuple(w*scale for w in obj.bbox_xyz),
+                                 id_conf=confidence,
+                                 age_ms=max(0, obj.age_ms+rng.randint(-5, 5))))
+        snapshots.append(dict(snap, objects=[asdict(o) for o in annotate_relations(scene)]))
+    return dict(ep, snapshots=snapshots)
+
+
+def _terminal_counts(row):
+    if not row.get("complete", row.get("augmentation") != "observed_recovery"):
+        return 0, 0
+    for i in range(len(row["messages"])-1, -1, -1):
+        msg = row["messages"][i]
+        if msg["role"] == "assistant" and row["loss_mask"][i]:
+            last = parse_action_line(_text(msg).splitlines()[-1])
+            return 1, int(last.name == "done" and last.args.get("status") == "ok")
+    raise ValueError("no supervised turn")
+
+
+def _check_split(row, split, owners):
+    if row["split"] != split:
+        raise ValueError(f"unexpected {row['split']} pack in {split}")
+    for key in (*_keys(row), "episode:"+row["episode_id"]):
+        if owners.setdefault(key, split) != split:
+            raise ValueError(f"cross-split overlap: {key}")
+
+
+def _normalize_terminal_v26(ep):
+    """Keep the observed launch and the inferred post-release state separate."""
+    snaps, indices, lines = ep["snapshots"], ep["snapshot_indices"], ep["lines"]
+    if not (ep.get("success") is True and snaps and indices and lines and indices[-1] < len(snaps)-1):
+        return
+    last = parse_action_line(lines[-1])
+    final = snaps[-1]
+    opened = last.name == "release" or (last.name == "place" and last.args.get("release", 1))
+    if opened and final.get("holding") is None:
+        post = dict(final, holding=False, gripper_width=max(float(final.get("gripper_width") or .08), .075))
+        snaps[-1] = post
+    elif last.name in ("move", "carry") and final.get("holding") in (True, 1):
+        lines.append("release(w=80)")
+        indices.append(len(snaps)-1)
+        if ep.get("rpc_indices"):
+            ep["rpc_indices"].append(ep["rpc_indices"][-1]+1)
+        post = dict(final, holding=False, gripper_width=.08, _synthetic_release=True)
+        snaps.append(post)
+    else:
+        return
+    post["objects"] = deepcopy(final.get("objects", []))
+    for obj in post["objects"]:
+        if isinstance(obj, dict):
+            if obj.get("status") == "held":
+                obj["status"] = "tracked"
+        elif obj.status == "held":
+            obj.status = "tracked"
+
+
+def _balance_v26_slices(plan, available, seed):
+    """Correct shortfalls by exchanging eligible slots within the same stratum."""
+    counts = Counter(k for kinds in plan.values() for k in kinds)
+    n_counter = sum(counts[k] for k in V26_SLICES)
+    targets = {k: round(n_counter*RATIOS_V26[k]) for k in V26_SLICES}
+    targets[V26_SLICES[-1]] += n_counter - sum(targets.values())
+    if len(available) + sum(counts.values()) >= 1000:
+        for kind, floor in V26_SLICE_TARGETS.items():
+            targets[kind] = max(targets.get(kind, 0), floor)
+
+    # Try the most restricted slices first. Never displace another slice below its floor.
+    order = sorted(available)
+    random.Random(f"quotas/{seed}").shuffle(order)
+    supply = Counter(k for kinds in available.values() for k in kinds)
+    for kind in sorted(targets, key=lambda k: supply[k]):
+        for eid in order:
+            if counts[kind] >= targets[kind]:
+                break
+            kinds = plan[eid]
+            if kind not in available[eid] or kind in kinds:
+                continue
+            donors = [k for k in kinds if (k in V26_SLICES) == (kind in V26_SLICES)
+                      and counts[k] > targets.get(k, 0)]
+            if donors:
+                old = max(donors, key=lambda k: counts[k]-targets.get(k, 0))
+                kinds[kinds.index(old)] = kind
+                counts[old] -= 1
+                counts[kind] += 1
+
+
+def _slice_slots(kinds):
+    """Give repeated variants independent terminal decisions on short trajectories."""
+    seen = Counter()
+    for kind in kinds:
+        seen[kind] += 1
+        yield kind, kind if seen[kind] == 1 else f"{kind}/{seen[kind]}"
+
+
+def _plan_v26(views, assignments, count, extras, seed):
+    """Reserve a deterministic done quota across complete packs, including fixed external labels."""
+    plan, available = {}, {}
+    for eid, ep in views.items():
+        plan[eid] = []
+        if assignments[eid] == "train" and count:
+            actions = [parse_action_line(line) for line in ep["lines"]]
+            available[eid] = _eligible(actions, ep=ep, v26=True)
+            plan[eid] = _select_async_slices(actions, count, seed=seed, episode_id=eid, ep=ep,
+                                             v26=True, eligible=available[eid])
+    if count >= 2:
+        _balance_v26_slices(plan, available, seed)
+
+    candidates = defaultdict(list)
+    totals = Counter()
+    external_done = 0
+    for eid, ep in views.items():
+        split = assignments[eid]
+        for kind, slot in _slice_slots(("verified_path", *plan[eid])):
+            if kind not in V26_SLICES:
+                totals[split] += 1
+                if terminal_eligible(ep):
+                    candidates[split].append((eid, slot))
+    for path in extras:
+        for row in read_jsonl(path):
+            if row.get("split") != "train":
+                raise ValueError("extra packs must be train")
+            complete, ok = _terminal_counts(row)
+            totals["train"] += complete
+            external_done += ok
+    # External additions must never change even one validation label.
+    for split, pool in candidates.items():
+        pool.sort()
+        random.Random(f"terminal/{split}/{seed}").shuffle(pool)
+    selected = set(candidates["validation"][:round(.58*totals["validation"])])
+    remaining = round(.58*sum(totals.values()))-external_done-len(selected)
+    selected.update(candidates["train"][:max(0, remaining)])
+    return plan, selected
+
+
+def _s2_image_keys(text, images):
+    if text.startswith("S2 "):
+        for block in images:
+            yield hashlib.sha256(block["image_url"]["url"].encode()).digest()
+
+
+def audit_v26_dataset(train_jsonl, val_jsonl, manifest):
+    """Check the exact staged bytes before publication. Prefix identity spans all parents."""
+    if not isinstance(manifest, dict):
+        manifest = json.loads(Path(manifest).read_text())
+    counts, guards, slices = Counter(), Counter(), Counter()
+    prefixes, conflicts, owners, families = {}, set(), {}, set()
+    done_images, guard_images = set(), set()
+    for split, path in (("train", train_jsonl), ("validation", val_jsonl)):
+        for row in read_jsonl(path):
+            _check_split(row, split, owners)
+            if split == "validation":
+                families.add(_family(row))
+            else:
+                counts["train_packs"] += 1
+                slices[row["augmentation"]] += 1
+            complete, done = _terminal_counts(row)
+            counts.update(complete=complete, done=done)
+            digest = hashlib.sha256()
+            previous = None
+            last_user = ""
+            last_images = ()
+            held_ids = set()
+            guard = row.get("augmentation") == "premature_done_guard"
+            mask_started = False
+            masked_prefix = False
+            for message, learn in zip(row["messages"], row["loss_mask"], strict=True):
+                text = _text(message)
+                if message["role"] == "user":
+                    last_user = text
+                    content = message["content"]
+                    last_images = content[1:] if isinstance(content, list) else ()
+                    for oid, status in re.findall(r"^(o\d+) .+? \([^\n]*?\) (\w+)\b", text, re.M):
+                        if status == "held":
+                            held_ids.add(oid)
+                        else:
+                            held_ids.discard(oid)
+                    if held_ids and re.search(r"\bholding=0\b", text):
+                        counts["held_status_with_holding0"] += 1
+                if message["role"] == "assistant":
+                    if learn:
+                        key = digest.digest()
+                        if prefixes.setdefault(key, text) != text:
+                            conflicts.add(key)
+                        if guard:
+                            subtype = row.get("subtype")
+                            tier = "S0" if subtype in ("A2", "A3") else "S2"
+                            if (not masked_prefix or not text or not last_user.startswith(tier+" ")
+                                    or (tier == "S0" and last_images)):
+                                counts["invalid_guard_review"] += 1
+                            if not mask_started and split == "train":
+                                guards[subtype] += 1
+                            guard_images.update(_s2_image_keys(last_user, last_images))
+                        mask_started = True
+                    elif guard and mask_started:
+                        raise AssertionError("premature_done_guard has a masked corrective turn")
+                    else:
+                        masked_prefix = True
+                    for line in text.splitlines():
+                        action = parse_action_line(line)
+                        ref = action.ref
+                        counts["xyz"] += bool(ref and ref.kind == "absolute")
+                        if not learn:
+                            continue
+                        counts[action.name + "_count"] += 1
+                        if action.name == "move":
+                            counts["move_here"] += ref.kind == "here"
+                        if action.name == "place":
+                            counts["place_rim"] += (ref.anchor or "").startswith("rim")
+                            if split == "train":
+                                counts["train_place"] += 1
+                                counts["place_dz10"] += action.args.get("dz", 10) == 10
+                        if action.name == "done" and action.args.get("status") == "ok":
+                            done_images.update(_s2_image_keys(last_user, last_images))
+                            held = re.search(r"\bholding=([01])\b", last_user)
+                            permitted = previous == "insert" and _allow_holding_done(row)
+                            if not held or (held[1] == "1" and not permitted):
+                                counts["holding_done"] += 1
+                            if guard:
+                                counts["guard_done"] += 1
+                        previous = action.name
+                digest.update(json.dumps(message, sort_keys=True, ensure_ascii=False,
+                                         separators=(",", ":")).encode()+b"\n")
+    if "verified_episodes" in manifest and "v25_episodes" in manifest:
+        retention = manifest["v25_episodes"]/max(1, manifest["verified_episodes"])
+    else:
+        retention = manifest["ladder_retention_rate"]
+    metrics = dict(ladder_retention_rate=retention, move_here_ratio=counts["move_here"]/max(1, counts["move_count"]),
+                   surface_place_rim_ratio=counts["place_rim"]/max(1, counts["place_count"]),
+                   xyz_count=counts["xyz"], prompt_label_conflicts=len(conflicts),
+                   pick_place_holding_done_count=counts["holding_done"], val_families=sorted(families),
+                   train_packs=counts["train_packs"], held_status_with_holding0=counts["held_status_with_holding0"],
+                   s2_done_guard_image_conflicts=len(done_images & guard_images),
+                   train_place_count=counts["train_place"], place_dz10_count=counts["place_dz10"],
+                   place_dz10_ratio=counts["place_dz10"]/max(1, counts["train_place"]),
+                   invalid_guard_review=counts["invalid_guard_review"],
+                   premature_done_guard=sum(guards.values()), guard_subtypes=dict(guards),
+                   guard_done_count=counts["guard_done"], complete_packs=counts["complete"],
+                   done_pack_ratio=counts["done"]/max(1, counts["complete"]),
+                   push_pull_count=counts["push_pull_count"], arc_count=counts["arc_count"],
+                   push_pull_arc_count=counts["push_pull_count"]+counts["arc_count"],
+                   insert_count=counts["insert_count"],
+                   **{k: slices[k] for k in RATIOS_V26 if k not in V26_SLICES})
+    checks = dict(ladder_retention_rate=.90 <= retention <= 1, move_here_ratio=metrics["move_here_ratio"] <= .20,
+                  surface_place_rim_ratio=metrics["surface_place_rim_ratio"] == 0,
+                  xyz_count=metrics["xyz_count"] == 0, prompt_label_conflicts=not conflicts,
+                  pick_place_holding_done_count=not counts["holding_done"],
+                  val_families=families == FIXED_VAL_FAMILIES_V1,
+                  held_status_with_holding0=not counts["held_status_with_holding0"],
+                  s2_done_guard_image_conflicts=metrics["s2_done_guard_image_conflicts"] == 0,
+                  place_dz10_ratio=metrics["place_dz10_ratio"] <= .20,
+                  invalid_guard_review=not counts["invalid_guard_review"],
+                  premature_done_guard=metrics["premature_done_guard"] >= 150,
+                  guard_done_count=not counts["guard_done"], done_pack_ratio=.50 <= metrics["done_pack_ratio"] <= .65)
+    if counts["train_packs"] >= 1000:
+        checks.update({k: slices[k] >= minimum for k, minimum in V26_CLASSIC_MINIMUMS.items()})
+    failed = [f"{k}={metrics[k]}" for k, ok in checks.items() if not ok]
+    if failed:
+        raise AssertionError("v26 dataset gate failed: " + ", ".join(failed))
+    return dict(metrics, checks=checks, passed=True)
+
+
 def export(run, source, index, output, model, fraction=.1, limit=QLoRAConfigV3.max_seq_len,
-           *, compact_floats=False, async_aug_per_episode=0, sam3_noise=False, seed=0,
+           *, compact_floats=False, async_aug_per_episode=None, sam3_noise=False, seed=0,
            dataset_name=None, sam3_v2_cache: Path | None = None, no_xyz: bool = False,
-           v2_slices: bool = False, profile=None, physics_workers=0):
+           v2_slices: bool = False, profile=None, physics_workers=0,
+           frozen_val_families=None, extra_train_packs=()):
     if output.exists():
         raise FileExistsError(output)
+    v26 = profile == "v26"
+    if async_aug_per_episode is None:
+        async_aug_per_episode = 3 if v26 else 0
+    if frozen_val_families is True or (v26 and frozen_val_families is None):
+        frozen_val_families = FIXED_VAL_FAMILIES_V1
+    if isinstance(frozen_val_families, str):
+        frozen_val_families = frozen_val_families.split(",")
+    extra_train_packs = tuple(map(Path, extra_train_packs or ()))
     if async_aug_per_episode < 0:
         raise ValueError("async_aug_per_episode must be non-negative")
-    if profile not in (None, "v1", "v2", "v25") or physics_workers < 0:
+    if profile not in (None, "v1", "v2", "v25", "v26") or physics_workers < 0:
         raise ValueError("invalid profile or physics worker count")
-    v25 = profile == "v25"
+    v25 = profile in ("v25", "v26")
     if physics_workers and not v25:
-        raise ValueError("physics_workers requires profile=v25")
-    reground = no_xyz or sam3_v2_cache is not None or profile in ("v2", "v25")
+        raise ValueError("physics_workers requires profile=v25 or v26")
+    reground = no_xyz or sam3_v2_cache is not None or profile == "v2" or v25
     v2_slices = v2_slices or profile == "v2"
     profile_dataset = V2_SFT_DATASET if reground or v2_slices else ASYNC_SFT_DATASET
     if v25:
-        profile_dataset = V25_SFT_DATASET
+        profile_dataset = V26_SFT_DATASET if v26 else V25_SFT_DATASET
     derived = async_aug_per_episode or reground or v2_slices
     dataset = dataset_name or (profile_dataset if derived else SFT_DATASET)
     if derived and dataset != profile_dataset:
@@ -416,6 +747,9 @@ def export(run, source, index, output, model, fraction=.1, limit=QLoRAConfigV3.m
                 raise ValueError(f"duplicate SAM3 cache entry {eid}")
             cache[eid] = entry
     episodes, reports = _load(run, source, index)
+    assignments = None
+    if frozen_val_families is not None:
+        assignments = partition(list(episodes.values()), fraction, frozen_val_families=frozen_val_families)
     if v25:
         resolved, ladder_histogram = run_parallel_ladder_v25(episodes, cache, workers=physics_workers, seed=seed)
         ladder_views = {view["episode_id"]: view for view in resolved}
@@ -426,7 +760,17 @@ def export(run, source, index, output, model, fraction=.1, limit=QLoRAConfigV3.m
     )
     corrections = {eid: [item[0] for item in items] for eid, items in corrections_with_src.items()}
     eligible = ladder_views if v25 else episodes
-    assignments = partition(list(eligible.values()), fraction, corrections=corrections)
+    if v26:
+        for ep in eligible.values():
+            _normalize_terminal_v26(ep)
+    if assignments is None:
+        assignments = partition(list(eligible.values()), fraction, corrections=corrections)
+    owners = {}
+    for eid, ep in episodes.items():
+        if eid in assignments:
+            _check_split(dict(ep, split=assignments[eid]), assignments[eid], owners)
+    if v26:
+        plan, terminals = _plan_v26(eligible, assignments, async_aug_per_episode, extra_train_packs, seed)
     audit = _token_auditor(model)
     output.parent.mkdir(parents=True, exist_ok=True)
     summary = dict(dataset=dataset, source=SOURCE, revision=sorted({e["revision"] for e in episodes.values()}),
@@ -440,7 +784,13 @@ def export(run, source, index, output, model, fraction=.1, limit=QLoRAConfigV3.m
     if reground or v2_slices:
         summary.update(no_xyz=no_xyz, v2_slices=v2_slices,
                        sam3_v2_cache_sha256=_sha256(sam3_v2_cache) if sam3_v2_cache else None)
-    if profile == "v25":
+    if frozen_val_families is not None:
+        summary.update(frozen_val_families=sorted(frozen_val_families), stratify_by=["fixed task family"])
+    if extra_train_packs:
+        summary["extra_train_packs"] = [dict(path=str(p), sha256=_sha256(p)) for p in extra_train_packs]
+    if v26:
+        summary.update(ladder_retention_rate=len(eligible)/len(episodes), train_perception_jitter=True)
+    if v25:
         summary.update(profile=profile, no_xyz=True, physics_workers=physics_workers,
                        ladder_histogram=ladder_histogram, v25_episodes=len(ladder_views),
                        v25_physics_verified=sum(v["v25_physics_verified"] for v in ladder_views.values()))
@@ -462,7 +812,21 @@ def export(run, source, index, output, model, fraction=.1, limit=QLoRAConfigV3.m
             refs = Counter(dict.fromkeys(("obj_anchor", "obj_offset", "px", "here", "xyz", "probe_calls", "other"), 0))
             tasks = set()
             with path.open("w") as stream:
-                for eid, ep in episodes.items():
+                def publish(row):
+                    validate_pack(row, train=split == "train", official_sft=v26 or row["source"] == SOURCE)
+                    stats["packs"] += 1
+                    stats[row["augmentation"]] += 1
+                    stats["turns"] += len(row["turns"])
+                    stats["supervised_turns"] += sum(row["loss_mask"])
+                    for turn in row["turns"]:
+                        stats[f"tier_{turn['vision_tier']}"] += 1
+                    stats["tokens"] += row["total_tokens"]
+                    stats["supervised_tokens"] += row["supervised_tokens"]
+                    stats["longest_pack"] = max(stats["longest_pack"], row["total_tokens"])
+                    _count_refs(row, refs)
+                    write_row(stream, row)
+
+                for eid, ep in eligible.items():
                     if assignments.get(eid) != split:
                         continue
                     tasks.add(ep["task_id"])
@@ -474,6 +838,8 @@ def export(run, source, index, output, model, fraction=.1, limit=QLoRAConfigV3.m
                     else:
                         ep_view = _prepare_episode(ep, compact_floats=compact_floats,
                                                    sam3_noise=sam3_noise, seed=seed)
+                    if v26:
+                        ep_view = dict(ep_view, _include_done=(eid, "verified_path") in terminals)
                     rows = list(clean_packs(ep_view, audit, limit, profile=profile, seed=seed))
                     packed_lines = [line for r in rows for m in r["messages"] if m["role"] == "assistant"
                                     for line in m["content"].splitlines()]
@@ -504,12 +870,16 @@ def export(run, source, index, output, model, fraction=.1, limit=QLoRAConfigV3.m
                         rows.append(row)
                     if async_aug_per_episode > 0:
                         actions = [parse_action_line(l) for l in ep_view["lines"]]
-                        for kind in _select_async_slices(actions, async_aug_per_episode,
-                                                         seed=seed, split=split, episode_id=eid,
-                                                         ep=ep_view, v2_slices=v2_slices,
-                                                         v25=v25):
-                            aug_row = augment_episode(ep_view, kind, seed=seed, variant=aug_counts[kind],
-                                                      profile=profile)
+                        kinds = plan[eid] if v26 else _select_async_slices(
+                            actions, async_aug_per_episode, seed=seed, split=split, episode_id=eid,
+                            ep=ep_view, v2_slices=v2_slices, v25=v25)
+                        for kind, slot in _slice_slots(kinds):
+                            variant = aug_counts[kind]
+                            aug_view = ep_view
+                            if v26:
+                                aug_view = _jitter_episode(dict(ep_view, _include_done=(eid, slot) in terminals),
+                                                           split=split, augmentation=kind, seed=seed, variant=variant)
+                            aug_row = augment_episode(aug_view, kind, seed=seed, variant=variant, profile=profile)
                             aug_row["async_augmented"] = True
                             if _measure(aug_row, audit) > limit:
                                 raise ValueError(f"augmented {kind} exceeds context limit in {eid}")
@@ -518,21 +888,28 @@ def export(run, source, index, output, model, fraction=.1, limit=QLoRAConfigV3.m
                     for row in rows:
                         row.update(dataset=dataset, source_split="train", p2_split=ep["split"],
                                    source_success=ep["source_success"], split=split)
-                        validate_pack(row, train=split == "train", official_sft=True)
-                        stats["packs"] += 1
-                        stats[row["augmentation"]] += 1
-                        stats["turns"] += len(row["turns"])
-                        stats["supervised_turns"] += sum(row["loss_mask"])
-                        for turn in row["turns"]:
-                            stats[f"tier_{turn['vision_tier']}"] += 1
-                        stats["tokens"] += row["total_tokens"]
-                        stats["supervised_tokens"] += row["supervised_tokens"]
-                        stats["longest_pack"] = max(stats["longest_pack"], row["total_tokens"])
-                        _count_refs(row, refs)
-                        write_row(stream, row)
+                        publish(row)
+                if split == "train":
+                    external_ids = set()
+                    for extra in extra_train_packs:
+                        for row in read_jsonl(extra):
+                            _check_split(row, "train", owners)
+                            if row["source"] == "mujoco_3w_press" and row.get("seal_success") is not True:
+                                raise ValueError("unverified 3W press pack")
+                            if v26:
+                                row["dataset"] = dataset
+                            if _measure(row, audit) > limit:
+                                raise ValueError(f"extra pack exceeds context limit in {row['episode_id']}")
+                            publish(row)
+                            tasks.add(row["task_id"])
+                            external_ids.add(row["episode_id"])
+                            stats["extra_train_packs"] += 1
+                    stats["episodes"] += len(external_ids - episodes.keys())
             summary["splits"][split] = dict(stats, tasks=len(tasks), sha256=_sha256(path), ref_breakdown=dict(refs))
             if no_xyz and refs["xyz"]:
                 raise AssertionError(f"{split} contains {refs['xyz']} absolute references")
+        if v26:
+            summary["v26_audit"] = audit_v26_dataset(stage/"train.jsonl", stage/"validation.jsonl", summary)
         if profile == "v25":
             summary["v25_audit"] = audit_v25_dataset(stage/"train.jsonl", stage/"validation.jsonl")
         (stage/"manifest.json").write_text(json.dumps(summary, indent=2)+"\n")
@@ -550,14 +927,17 @@ if __name__ == "__main__":
     parser.add_argument("--validation-fraction", type=float, default=.1)
     parser.add_argument("--compact-floats", action="store_true",
                         help="Round long float literals to 0.1 mm coords and 4-dp unit quaternions")
-    parser.add_argument("--async-aug-per-episode", type=int, default=0,
+    parser.add_argument("--async-aug-per-episode", type=int, default=None,
                         help="Add N deterministic async counterfactual slices per episode")
     parser.add_argument("--sam3-noise", action="store_true",
                         help="Replace placeholder id_conf=1.00 with realistic SAM3 confidence/age")
     parser.add_argument("--sam3-v2-cache", type=Path)
     parser.add_argument("--no-xyz", action="store_true")
     parser.add_argument("--v2-slices", action="store_true")
-    parser.add_argument("--profile", choices=("v1", "v2", "v25"), default=None)
+    parser.add_argument("--profile", choices=("v1", "v2", "v25", "v26"), default=None)
+    parser.add_argument("--frozen-val-families", nargs="*", metavar="FAMILY",
+                        help="Freeze linked validation families before the ladder (default v26 fixed five)")
+    parser.add_argument("--extra-train-packs", nargs="+", type=Path, default=[], metavar="JSONL")
     parser.add_argument("--physics-workers", type=int, default=0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--dataset-name", default=None)
@@ -568,5 +948,7 @@ if __name__ == "__main__":
         async_aug_per_episode=args.async_aug_per_episode,
         sam3_v2_cache=args.sam3_v2_cache, no_xyz=args.no_xyz, v2_slices=args.v2_slices,
         sam3_noise=args.sam3_noise, seed=args.seed, dataset_name=args.dataset_name,
-        profile=args.profile, physics_workers=args.physics_workers,
+        profile=args.profile, physics_workers=args.physics_workers, extra_train_packs=args.extra_train_packs,
+        frozen_val_families=(None if args.frozen_val_families is None else
+                             {f for item in args.frozen_val_families for f in item.split(",")} or FIXED_VAL_FAMILIES_V1),
     )))
