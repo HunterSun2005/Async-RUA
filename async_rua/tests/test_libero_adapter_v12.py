@@ -1095,3 +1095,10 @@ def test_full_pick_and_place_sequence_check_goal_and_thread_safe_reset() -> None
         assert not adapter.check_goal()[0]
         assert sim.facts["seed"] == 7
         assert sim.cross_thread_violations == [], f"cross-thread sim access: {sim.cross_thread_violations}"
+
+
+def test_explicit_xyzw_rotation_takes_precedence_over_yaw():
+    rot = LiberoRuaHarnessAdapter._resolve_cmd_target_rot(
+        {"quat_xyzw": [0, 0, 2, 2], "yaw_rad": 0.0}, np.eye(3)
+    )
+    np.testing.assert_allclose(rot, [[0, -1, 0], [1, 0, 0], [0, 0, 1]], atol=1e-12)

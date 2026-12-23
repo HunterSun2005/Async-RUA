@@ -92,7 +92,7 @@ class _Scenario:
 
         return (
             [],
-            [motion("approach", self.teleport, 0.09)],
+            [motion("grasp", self.teleport, 0.09, state="proposed")],
             [motion("approach", self.pulse), motion("approach", self.spike, 0.09)],
             [motion("approach", self.occlude)],
             [motion("carry", self.drop, 0.08)],
@@ -106,7 +106,7 @@ class _Scenario:
 
     def teleport(self, payload):
         active = self.episode.engine.queue.active
-        if not active or active.seg_id != payload["seg_id"]:
+        if not active or active.name != "approach":
             return False
         epoch = active.epoch_id
         self.queued_at_jump = {seg.seg_id for seg in self.episode.engine.queue.items if seg is not active}
@@ -127,7 +127,11 @@ class _Scenario:
 
         self.perception.register_target_moved_callback(moved)
         delta = (0.075, 0.0, 0.0)
-        after = self.hal.inject_object_teleport(label, delta)
+        after = (
+            self.hal.inject_object_teleport(label, delta)
+            if sim
+            else self.hal.inject_object_teleport(label, delta, near_xyz_m=obj.pos_xyz)
+        )
         if not after:
             return False
         if sim:

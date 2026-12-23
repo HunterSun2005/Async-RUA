@@ -382,8 +382,15 @@ def run_g0_eval(
         else:
             if warmup_s1:
                 if warm is None:
+                    warm_msgs = (
+                        [prompt[0], {"role": "user", "content": "ok"}]
+                        if prompt and prompt[0].get("role") == "system"
+                        else prompt[:1]
+                    )
                     warm = asyncio.create_task(
-                        _request(client, budget, model, prompt[:1], _tokens(prompt[0], tok), 1)
+                        _request(
+                            client, budget, model, warm_msgs, sum(_tokens(m, tok) for m in warm_msgs), 1
+                        )
                     )
                 await warm
             reply, latency = await _request(client, budget, model, prompt, estimate, max_tokens)

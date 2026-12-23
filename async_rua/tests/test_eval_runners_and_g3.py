@@ -77,8 +77,8 @@ def test_g0_concurrency_parity_and_resume(tmp_path):
         assert request.url.path == "/v1/chat/completions"
         assert body["temperature"] == 0
         msgs = body["messages"]
-        if len(msgs) == 1:
-            assert body["max_tokens"] == 1 and not requests
+        if body["max_tokens"] == 1:
+            assert msgs == [{"role": "system", "content": "protocol"}, {"role": "user", "content": "ok"}] and not requests
             return httpx.Response(200, json={"choices": [{"message": {"content": ""}}]})
         episode = msgs[1]["content"].splitlines()[0]
         assert episode not in active

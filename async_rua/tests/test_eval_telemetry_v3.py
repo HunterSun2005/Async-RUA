@@ -318,6 +318,29 @@ def test_libero_injections_use_sim_thread_and_free_joint():
     assert not np.any(data.qvel)
 
 
+def test_libero_teleport_disambiguates_duplicate_labels_with_near_xyz():
+    mujoco = pytest.importorskip("mujoco")
+    model = mujoco.MjModel.from_xml_string("""
+        <mujoco><worldbody>
+          <body name="akita_black_bowl_1_main" pos=".60 .20 .02">
+            <freejoint/><geom type="sphere" size=".02"/>
+          </body>
+          <body name="akita_black_bowl_2_main" pos=".47 .32 .02">
+            <freejoint/><geom type="sphere" size=".02"/>
+          </body>
+        </worldbody></mujoco>""")
+    data = mujoco.MjData(model)
+    sim = SimpleNamespace(model=model, data=data, rs=SimpleNamespace(sim=SimpleNamespace(forward=lambda: mujoco.mj_forward(model, data))),
+                          finger_width=lambda: .08)
+    robot = SimpleNamespace(set_grip=Mock())
+    with LiberoRuaHarnessAdapter(sim, robot, enable_rendering=False, clock_mode="eval_pause_idle") as hal:
+        assert not hal.inject_object_teleport("akita black bowl", (.075, 0, 0))
+        assert not hal.inject_object_teleport("akita black bowl", (.075, 0, 0), near_xyz_m=(.0, .0, .0))
+        assert hal.inject_object_teleport("akita black bowl", (.075, 0, 0), near_xyz_m=(.59, .21, .02))
+    assert data.qpos[:3] == pytest.approx((.675, .20, .02))
+    assert data.qpos[7:10] == pytest.approx((.47, .32, .02))
+
+
 def test_runner_defaults_and_metrics_teardown(monkeypatch):
     factory = Mock(return_value=MockRobotHAL())
     monkeypatch.setattr(LiberoRuaHarnessAdapter, "from_libero_task", factory)

@@ -46,6 +46,7 @@ from typing import Any, Callable, Literal, Optional, Sequence
 
 import cv2
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from async_rua.contracts import (
     ActionCommand,
@@ -795,7 +796,7 @@ class LiberoRuaHarnessAdapter:
         self._pending_tare_requested: bool = False
         self._pending_tare_done: Optional[threading.Event] = None
         self._pending_tare_error: Optional[BaseException] = None
-        self._pending_injections: deque[tuple[Optional[str], np.ndarray, Future[bool]]] = deque()
+        self._pending_injections: deque[tuple[Optional[str], np.ndarray, Optional[np.ndarray], Future[bool]]] = deque()
 
         # Control & safety state
         self._sim_step_count: int = 0
@@ -1954,10 +1955,10 @@ class LiberoRuaHarnessAdapter:
                     finally:
                         tare_done.set()
                 if injection is not None:
-                    label, delta, future = injection
+                    label, delta, near_xyz, future = injection
                     if future.set_running_or_notify_cancel():
                         try:
-                            future.set_result(self._inject_object_on_sim_thread(label, delta))
+                            future.set_result(self._inject_object_on_sim_thread(label, delta, near_xyz))
                         except Exception as exc:
                             future.set_exception(exc)
                 if tare_done is not None or injection is not None:
@@ -2007,7 +2008,7 @@ class LiberoRuaHarnessAdapter:
             with self._reset_req_lock:
                 self._running = False
                 while self._pending_injections:
-                    self._pending_injections.popleft()[2].cancel()
+                    self._pending_injections.popleft()[-1].cancel()
             if (
                 self._owns_sim
                 and self._sim is not None
@@ -4001,27 +4002,48 @@ class LiberoRuaHarnessAdapter:
             ]
             self._latest_state = self._build_robot_state_locked(ts)
 
-    def inject_object_teleport(self, label_or_body: str, dxyz_m: Sequence[float]) -> bool:
-        """Displace a uniquely identified free body by an arm-frame offset in metres."""
+    def inject_object_teleport(
+        self,
+        label_or_body: str,
+        dxyz_m: Sequence[float],
+        *,
+        near_xyz_m: Optional[Sequence[float]] = None,
+    ) -> bool:
+        """Displace a free body by an arm-frame offset in metres.
+
+        When multiple free bodies match ``label_or_body`` (e.g. duplicate bowls),
+        pass ``near_xyz_m`` (arm-frame metres) to disambiguate the intended body.
+        """
         if not label_or_body.strip():
             return False
-        return self._request_object_injection(label_or_body, dxyz_m)
+        near = None
+        if near_xyz_m is not None:
+            near = np.array(near_xyz_m, dtype=np.float64)
+            if near.shape != (3,) or not np.isfinite(near).all():
+                raise ValueError("near_xyz_m must contain three finite coordinates")
+        return self._request_object_injection(label_or_body, dxyz_m, near_xyz=near)
 
     def inject_object_drop(self, dxyz_m: Sequence[float] = (0.0, 0.0, -0.04)) -> bool:
         """Release the grasped free body and displace it, without stepping physics."""
         return self._request_object_injection(None, dxyz_m)
 
-    def _request_object_injection(self, label: Optional[str], dxyz_m: Sequence[float]) -> bool:
+    def _request_object_injection(
+        self,
+        label: Optional[str],
+        dxyz_m: Sequence[float],
+        *,
+        near_xyz: Optional[np.ndarray] = None,
+    ) -> bool:
         delta = np.array(dxyz_m, dtype=np.float64)
         if delta.shape != (3,) or not np.isfinite(delta).all():
             raise ValueError("dxyz_m must contain three finite displacements")
         if threading.current_thread() is self._thread:
-            return self._inject_object_on_sim_thread(label, delta)
+            return self._inject_object_on_sim_thread(label, delta, near_xyz)
         future: Future[bool] = Future()
         with self._reset_req_lock:
             if not self.is_running or self._stop_event.is_set():
                 return False
-            self._pending_injections.append((label, delta, future))
+            self._pending_injections.append((label, delta, near_xyz, future))
         self._wake_event.set()
         try:
             return future.result(timeout=5.0)
@@ -4031,7 +4053,12 @@ class LiberoRuaHarnessAdapter:
             future.cancel()  # A queued fault must not fire later in the episode.
             raise
 
-    def _inject_object_on_sim_thread(self, label: Optional[str], delta: np.ndarray) -> bool:
+    def _inject_object_on_sim_thread(
+        self,
+        label: Optional[str],
+        delta: np.ndarray,
+        near_xyz: Optional[np.ndarray] = None,
+    ) -> bool:
         sim = self._sim
         if sim is None or (label is None and not self._is_holding):
             return False
@@ -4063,9 +4090,19 @@ class LiberoRuaHarnessAdapter:
             matches = [bid for bid, name in names.items() if name == key]
             if not matches:
                 matches = [bid for bid, name in names.items() if f"_{key}_" in f"_{name}_"]
-            if len(matches) != 1:
+            if len(matches) == 1:
+                bid = matches[0]
+            elif len(matches) > 1 and near_xyz is not None:
+                def _near_dist(body: int) -> float:
+                    q = int(model.jnt_qposadr[free[body]])
+                    xyz = to_arm[:3, :3] @ data.qpos[q:q + 3] + to_arm[:3, 3]
+                    return math.dist(xyz, near_xyz)
+
+                bid = min(matches, key=_near_dist)
+                if _near_dist(bid) > 0.15:
+                    return False
+            else:
                 return False
-            bid = matches[0]
         else:
             # LIBERO grasps are contact-based. Prefer finger contacts over a nearby
             # support object whose centre happens to be closer to the TCP.
