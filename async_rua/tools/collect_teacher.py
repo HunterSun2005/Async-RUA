@@ -4,10 +4,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import patch
+
+os.environ.setdefault("MUJOCO_GL", "egl")
 
 import numpy as np
 from PIL import Image

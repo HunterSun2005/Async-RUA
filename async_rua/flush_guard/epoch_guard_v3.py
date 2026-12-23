@@ -91,6 +91,23 @@ class EpochFlushGuardV3(EpochFlushGuard):
     def dispatch_lock(self):
         return self._hal_flush_lock
 
+    @property
+    def l2_count(self) -> int:
+        return sum(event.level == "L2_COMPLIANT_ABORT" for event in self.get_flush_history())
+
+    @property
+    def l3_count(self) -> int:
+        return sum(event.level == "L3_HARD_ESTOP" for event in self.get_flush_history())
+
+    def telemetry(self) -> dict[str, Any]:
+        """Summarize committed flushes, excluding debounced and latched requests."""
+        history = self.get_flush_history()
+        levels = Counter(event.level for event in history)
+        reasons = Counter(event.reason for event in history)
+        return dict(flushes_by_level=dict(levels), flushes_by_reason=dict(reasons),
+                    l2_count=levels["L2_COMPLIANT_ABORT"], l3_count=levels["L3_HARD_ESTOP"],
+                    retry_budget_exceeded=reasons["retry_budget_exceeded"])
+
     def validate_command(self, cmd: ActionCommand, state: RobotState) -> tuple[bool, str]:
         flight = state.in_flight_cmd
         if flight and flight.tier == "T2_BARRIER" and cmd.tier != "T0_READONLY":

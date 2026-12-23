@@ -11,12 +11,13 @@ import math
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Optional
 
+import cv2
 import numpy as np
-from PIL import Image
 from scipy.spatial.transform import Rotation
 
 from async_rua.contracts.types import (
@@ -411,16 +412,48 @@ class Fr3WorkcellWallClockHAL(_MultiArmControl[_ArmChannel]):
         """Write buffered frames to `record_frames_dir` after the episode finishes."""
         if self._record_frames_dir is None or not self._recorded_frames:
             return 0
-        self._record_frames_dir.mkdir(parents=True, exist_ok=True)
-        n = 0
-        while self._recorded_frames:
-            step, ag_rgb, wr_rgb, rw_rgb = self._recorded_frames.pop(0)
-            Image.fromarray(ag_rgb).save(self._record_frames_dir / f"step_{step:04d}_agentview.jpg", quality=88)
-            Image.fromarray(wr_rgb).save(self._record_frames_dir / f"step_{step:04d}_wrist.jpg", quality=88)
-            if rw_rgb is not None:
-                Image.fromarray(rw_rgb).save(self._record_frames_dir / f"step_{step:04d}_right_wrist.jpg", quality=88)
-            n += 1
-        return n
+        directory = self._record_frames_dir
+        directory.mkdir(parents=True, exist_ok=True)
+        frames = self._recorded_frames.copy()
+
+        def save(item: tuple[int, str, np.ndarray]) -> None:
+            step, view, rgb = item
+            path = directory / f"step_{step:04d}_{view}.jpg"
+            ok, buf = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
+                                   [cv2.IMWRITE_JPEG_QUALITY, 88])
+            if not ok:
+                raise OSError(f"JPEG encoding failed for {path}")
+            path.write_bytes(buf)
+
+        images = ((step, name, rgb) for step, ag, wr, rw in frames
+                  for name, rgb in (("agentview", ag), ("wrist", wr), ("right_wrist", rw))
+                  if rgb is not None)
+        with ThreadPoolExecutor(max_workers=8, thread_name_prefix="fr3-jpeg") as pool:
+            # Consume all results so a failed encode leaves the RAM recording intact.
+            for _ in pool.map(save, images):
+                pass
+        del self._recorded_frames[:len(frames)]
+        return len(frames)
+
+    def export_recorded_frames_video(
+        self,
+        out_mp4: Path,
+        *,
+        fps: int = 20,
+        stage_steps: dict[str, int] | None = None,
+        codec: str = "auto",
+        clear_after: bool = False,
+    ) -> dict:
+        """Export a snapshot of the RAM recording directly, before stop() flushes JPEGs."""
+        from async_rua.eval.video import export_triplet_frames_to_mp4
+
+        frames = self._recorded_frames.copy()
+        result = export_triplet_frames_to_mp4(
+            frames, out_mp4, fps=fps, stage_steps=stage_steps, codec=codec
+        )
+        if clear_after:
+            del self._recorded_frames[:len(frames)]
+        return result
 
     def _measured_tip(
         self,

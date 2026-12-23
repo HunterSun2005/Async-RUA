@@ -40,6 +40,31 @@ export MAX_MODEL_LEN="${MAX_MODEL_LEN:-32768}"
 export MAX_IMAGES="${MAX_IMAGES:-6}"
 DRY_RUN="${DRY_RUN:-0}"
 
+# Optional profiles set defaults only. The delegated none/mtp launcher reads
+# the exported limits and uses NUM_SPECULATIVE_TOKENS for MTP.
+case "${PROFILE:-}" in
+  realtime)
+    export MAX_NUM_SEQS="${MAX_NUM_SEQS:-2}"
+    export MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
+    SPEC_TOKENS="${SPEC_TOKENS:-${NUM_SPECULATIVE_TOKENS:-7}}"
+    KV_CACHE_BYTES="${KV_CACHE_BYTES:-5368709120}"
+    ;;
+  throughput)
+    export MAX_NUM_SEQS="${MAX_NUM_SEQS:-16}"
+    export MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
+    SPEC_TOKENS="${SPEC_TOKENS:-${NUM_SPECULATIVE_TOKENS:-3}}"
+    KV_CACHE_BYTES="${KV_CACHE_BYTES:-6442450944}"
+    ;;
+  "") ;;
+  *)
+    echo "Error: unknown PROFILE='$PROFILE' (expected realtime or throughput)" >&2
+    exit 1
+    ;;
+esac
+if [[ -n "${PROFILE:-}" ]]; then
+  export NUM_SPECULATIVE_TOKENS="$SPEC_TOKENS"
+fi
+
 # Resolve the interpreter and put its bin/ directory first on PATH (FlashInfer JIT needs `ninja`).
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 if [[ "$PYTHON_BIN" != */* ]]; then

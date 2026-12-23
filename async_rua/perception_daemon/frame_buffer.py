@@ -103,6 +103,7 @@ class DropOldestFrameBuffer:
                 rgb_jpeg=jpeg,
                 calibration=frame.calibration,
                 frame_seq=frame.frame_seq,
+                robot_mask=frame.robot_mask,
             )
         return frame
 

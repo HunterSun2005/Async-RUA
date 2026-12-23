@@ -421,7 +421,9 @@ def extract_query_labels_from_instruction(instruction: str) -> list[str]:
         if "divider" in tokens and tokens[-1] in ("divider", "wall", "barrier", "panel"):
             phrase = "divider"
         else:
-            if "_" not in " ".join(tokens):
+            # Keep umbrella plurals distinguishable until the filtering pass below.
+            umbrella = len(tokens) == 1 and tokens[0] in _GENERIC_UMBRELLA_PLURALS
+            if "_" not in " ".join(tokens) and not umbrella:
                 tokens[-1] = _singularize_head_token(tokens[-1])
             phrase = " ".join(tokens)
 
@@ -437,7 +439,7 @@ def extract_query_labels_from_instruction(instruction: str) -> list[str]:
 
     # Suppress generic umbrella plural intros (e.g. "Sort both blocks: ...") when specific labels exist
     specific = [c for c in raw_candidates if c not in _GENERIC_UMBRELLA_PLURALS]
-    filtered = specific if specific else raw_candidates
+    filtered = specific or [_singularize_head_token(c) for c in raw_candidates]
 
     # Deduplicate preserving order
     seen: set[str] = set()
@@ -1133,6 +1135,7 @@ class Sam3Segmenter:
     Protocol (`http://127.0.0.1:18300`):
     - ``GET /health`` -> ``{"ok": true, ...}``
     - ``POST /image`` -> ``{"rgb_b64": ..., "shape": [H, W]}`` -> ``{"image_id": sha256}``
+    - ``POST /segment_batch`` for frame-wide text sweeps when advertised by /health
     - ``POST /segment`` -> ``{"image_id": sha256, "text": ..., "max_masks": ..., "min_score": ...}``
       -> ``{"masks": [{"png_b64": ..., "score": float, "box": [x0, y0, x1, y1], "area": int}]}``
     """
@@ -1155,6 +1158,8 @@ class Sam3Segmenter:
         robot_score_threshold: float = ROBOT_SCORE,
         remember_images: int = 256,
         prompt_fallback: bool = False,
+        use_batch: bool = True,
+        mask_format: str = "packbits",
         cancel_event: Optional[threading.Event] = None,
         http_client: Optional[httpx.Client] = None,
         transport: Optional[httpx.BaseTransport] = None,
@@ -1181,6 +1186,13 @@ class Sam3Segmenter:
         self.robot_score_threshold = float(robot_score_threshold)
         self._remember = int(remember_images)
         self.prompt_fallback = bool(prompt_fallback)
+        if mask_format not in ("packbits", "png"):
+            raise ValueError("mask_format must be packbits or png")
+        self.mask_format = mask_format
+        self.use_batch = use_batch
+        self._supports_batch: Optional[bool] = None if use_batch else False
+        self._supports_packbits = False
+        self._capability_lock = threading.Lock()
         self.cancel_event: threading.Event = (
             cancel_event if cancel_event is not None else threading.Event()
         )
@@ -1203,7 +1215,24 @@ class Sam3Segmenter:
         status, data = self._request("GET", "/health", None)
         if status != 200:
             raise RuntimeError(f"SAM3 /health failed ({status}): {data.get('error', data)}")
+        if self._supports_batch is None:
+            caps = data.get("capabilities") or []
+            self._supports_packbits = "packbits" in caps
+            self._supports_batch = "segment_batch" in caps
         return data
+
+    def _can_batch(self) -> bool:
+        if self._supports_batch is None:
+            with self._capability_lock:
+                if self._supports_batch is None:
+                    try:
+                        self.health()
+                    except _Sam3Cancelled:
+                        raise
+                    except (RuntimeError, httpx.HTTPError, OSError):
+                        # Legacy proxies may expose only /image and /segment.
+                        self._supports_batch = False
+        return bool(self._supports_batch)
 
     def available(self) -> bool:
         try:
@@ -1292,17 +1321,19 @@ class Sam3Segmenter:
             raise _Sam3Cancelled()
         if not self._has(key):
             self._upload(rgb, key)
-        status, data = self._post("/segment", body)
+        path = "/segment_batch" if "texts" in body else "/segment"
+        status, data = self._post(path, body)
         if status == 404 and data.get("error") == "unknown image":
             if self.cancel_event.is_set():
                 raise _Sam3Cancelled()
             self._forget(key)
             self._upload(rgb, key)
-            status, data = self._post("/segment", body)
+            status, data = self._post(path, body)
+        if path == "/segment_batch" and status in (404, 405) and data.get("error") != "unknown image":
+            self._supports_batch = False
+            return {}
         if status != 200:
-            raise RuntimeError(
-                f"SAM3 /segment failed ({status}): {data.get('error', data)}"
-            )
+            raise RuntimeError(f"SAM3 {path} failed ({status}): {data.get('error', data)}")
         return data
 
     def _decode_and_filter_masks(
@@ -1327,7 +1358,14 @@ class Sam3Segmenter:
             score = float(entry.get("score", 0.0))
             if score < min_score:
                 continue
-            raw_mask = self._decode_mask(entry["png_b64"], h, w)
+            if entry.get("mask_format") == "packbits":
+                from .sam3_fast_server import decode_mask_packbits
+
+                if tuple(entry["shape"]) != (h, w):
+                    raise ValueError(f"SAM3 mask shape {entry['shape']} != expected {(h, w)}")
+                raw_mask = decode_mask_packbits(entry["mask_b64"], (h, w))
+            else:
+                raw_mask = self._decode_mask(entry.get("mask_b64") or entry["png_b64"], h, w)
             raw_area = int(np.count_nonzero(raw_mask))
             if raw_area < self.min_pixels or raw_area > max_pixels:
                 continue
@@ -1348,7 +1386,7 @@ class Sam3Segmenter:
             if any(_mask_iou(mask, prev) > SAME_OUTLINE_IOU for prev in kept_masks):
                 continue
             kept_masks.append(mask)
-            raw_box = entry.get("box")
+            raw_box = entry.get("bbox", entry.get("box"))
             if rm is not None and area != raw_area:
                 bbox_2d = _mask_bbox(mask)
             elif raw_box is not None and len(raw_box) == 4:
@@ -1539,10 +1577,7 @@ class Sam3Segmenter:
         try:
             if self.cancel_event.is_set():
                 return []
-            if not self._has(key):
-                self._upload(rgb, key)
-
-            prompt_results: list[tuple[bool, list[Detection2D]]] = []
+            queries: list[tuple[str, list[str], list[str]]] = []
             for label, text_prompt in prompts:
                 if self.cancel_event.is_set():
                     return []
@@ -1561,36 +1596,50 @@ class Sam3Segmenter:
                         if cue not in direct_candidates and cue not in visual_candidates:
                             visual_candidates.append(cue)
 
-                masks: list[dict[str, Any]] = []
-                used_visual_fallback = False
-                for cand in direct_candidates:
+                queries.append((label, direct_candidates, visual_candidates))
+
+            options = {"image_id": key, "max_masks": self.max_masks_per_prompt, "min_score": self.min_score}
+            results: dict[str, list[dict[str, Any]]] = {}
+
+            def fetch_batch(candidates: Sequence[str]) -> None:
+                texts = list(dict.fromkeys(t for t in candidates if t not in results))
+                if not texts or not self._can_batch():
+                    return
+                fmt = self.mask_format if self._supports_packbits else "png"
+                data = self._post_segment_with_reupload(
+                    rgb, key, {**options, "texts": texts, "mask_format": fmt}
+                )
+                if "results" in data:
+                    if data.get("image_id", key) != key:
+                        raise RuntimeError("SAM3 batch returned a different image_id")
+                    results.update((text, data["results"].get(text, [])) for text in texts)
+
+            def first_hit(candidates: list[str]) -> list[dict[str, Any]]:
+                for text in candidates:
                     if self.cancel_event.is_set():
-                        return []
-                    body = {
-                        "image_id": key,
-                        "text": cand,
-                        "max_masks": self.max_masks_per_prompt,
-                        "min_score": self.min_score,
-                    }
-                    data = self._post_segment_with_reupload(rgb, key, body)
-                    masks = data.get("masks", [])
-                    if masks:
-                        break
-                if not masks and visual_candidates:
-                    for cand in visual_candidates:
-                        if self.cancel_event.is_set():
-                            return []
-                        body = {
-                            "image_id": key,
-                            "text": cand,
-                            "max_masks": self.max_masks_per_prompt,
-                            "min_score": self.min_score,
-                        }
-                        data = self._post_segment_with_reupload(rgb, key, body)
+                        raise _Sam3Cancelled()
+                    if text in results:
+                        masks = results[text]
+                    else:
+                        data = self._post_segment_with_reupload(rgb, key, {**options, "text": text})
                         masks = data.get("masks", [])
-                        if masks:
-                            used_visual_fallback = True
-                            break
+                    if masks:
+                        return masks
+                return []
+
+            # Preserve candidate priority and legacy early exits. Only request
+            # visual cues for labels with no direct hit, reusing shared texts.
+            fetch_batch([t for _, direct, _ in queries for t in direct])
+            if self._supports_batch:
+                fetch_batch([t for _, direct, visual in queries
+                             if not any(results.get(d) for d in direct) for t in visual])
+
+            prompt_results: list[tuple[bool, list[Detection2D]]] = []
+            for label, direct, visual in queries:
+                masks = first_hit(direct)
+                used_visual_fallback = not masks and bool(visual)
+                if used_visual_fallback:
+                    masks = first_hit(visual)
                 dets = self._decode_and_filter_masks(
                     masks,
                     rgb=rgb,

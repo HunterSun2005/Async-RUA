@@ -110,6 +110,7 @@ class RunnerConfig:
     mode_a_history_token_limit: int | None = None
     libero_sim_force_time: bool = False
     libero_move_bounds: bool = False
+    vllm_scrape_metrics: Optional[bool] = None
 
 
 class AsyncRUARunner:
@@ -133,6 +134,7 @@ class AsyncRUARunner:
                 seed=self.config.seed,
                 clock_mode=self.config.libero_clock_mode,
                 use_libero_move_bounds=self.config.libero_move_bounds,
+                lazy_jpeg=self.config.engine_version == "v3",
             )
         else:
             self.hal = MuJoCoWallClockHAL()
@@ -286,12 +288,16 @@ class AsyncRUARunner:
         if self._external_inference is not None:
             return self._external_inference, False
         if self.config.llm_backend == "vllm":
+            scrape_metrics = self.config.vllm_scrape_metrics
+            if scrape_metrics is None:
+                scrape_metrics = self.config.engine_version != "v3"
             return (
                 PreemptableVLLMClient(
                     base_url=self.config.vllm_url,
                     model=self.config.vllm_model,
                     api_key=self.config.vllm_api_key,
                     max_tokens=self.config.vllm_max_tokens,
+                    scrape_metrics_prefix_cache=scrape_metrics,
                     protocol_mode=("action_line_v3" if self.config.engine_version == "v3"
                                    else self.config.llm_protocol_mode),
                 ),

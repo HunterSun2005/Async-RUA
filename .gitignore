@@ -12,6 +12,7 @@ artifacts/
 results/
 logs/
 datasets/
+!async_rua/eval/datasets/
 *.safetensors
 *.pt
 *.pth

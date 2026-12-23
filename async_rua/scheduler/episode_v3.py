@@ -18,7 +18,6 @@ from async_rua.contracts.types_v3 import PlanSegment
 from async_rua.flush_guard.epoch_guard_v3 import EpochFlushGuardV3
 from async_rua.perception_daemon import PerceptionDaemon
 from async_rua.perception_daemon.affordance import enrich_scene
-from async_rua.perception_daemon.frame_buffer import encode_rgb_jpeg
 from async_rua.perception_daemon.spatial_graph import LIBERO_FRAME, annotate_relations, frame_from_calibration
 from async_rua.perception_daemon.wrist_refiner import WristRefiner
 from async_rua.recorder import TimelineRecorder
@@ -157,6 +156,8 @@ class StreamingEpisode:
             if len(rcr.split()) == 3
         )
         if state.is_holding_object and not (press_hold_task and insert_settled):
+            self.recorder.record("scheduler", "done_guard_rejected", seg.epoch_id,
+                                 dict(seg_id=seg.seg_id, plan_id=seg.plan_id, reason="done_while_holding"))
             self.guard.trigger_flush("L0_REPLAN", "done_while_holding", state)
             return CommandResult(cmd.cmd_id, cmd.epoch_id, "noop")
         if self._done_requested_ns is None:
@@ -205,12 +206,28 @@ class StreamingEpisode:
         elif self.hal.retarget(seg.seg_id, goal):
             seg.binding = replace(seg.binding, xyz_m=xyz)
 
+    def _record_abort(self, turn: StreamingTurn, reason: str) -> None:
+        self.aborts += 1
+        self.recorder.record("inference", "aborted", turn.epoch_id,
+                             dict(request_id=turn.plan_id, epoch_id=turn.epoch_id, reason=reason))
+
+    async def _cancel_inference(self, job: asyncio.Task, turn: StreamingTurn, reason: str) -> None:
+        job.cancel()
+        await asyncio.gather(job, return_exceptions=True)
+        # abort_request may have already delivered an aborted reply to _infer.
+        if job.cancelled():
+            self._record_abort(turn, reason)
+
     async def _infer(self, turn: StreamingTurn, snapshot: WorldSnapshot) -> None:
         def feed(text: str):
             self.engine.feed(turn, text)
 
         kwargs = dict(request_id=turn.plan_id, epoch_id=turn.epoch_id)
-        self.recorder.record("inference", "started", turn.epoch_id, kwargs)
+        self.recorder.record("inference", "started", turn.epoch_id, dict(
+            **kwargs, turn_idx=self.steps, category=turn.category, vision_tier=turn.vision_tier,
+            speculative=turn.speculative, n_images=len(turn.images), frame_seqs=turn.frame_seqs,
+            delta_text=turn.delta_text[:1500],
+        ))
         try:
             stream = getattr(self.client, "stream_action_lines", None)
             if stream:
@@ -224,16 +241,36 @@ class StreamingEpisode:
                 if not simulated and not reply.aborted:
                     feed(reply.raw_text)
             if reply.aborted:
-                self.aborts += 1
+                self._record_abort(turn, getattr(reply, "abort_reason", None) or "aborted")
                 self.engine.abort_turn(turn)
                 return
             self.engine.feed(turn, "", complete=True)
             self.replies.append(reply)
-            self.recorder.record("inference", "finished", turn.epoch_id,
-                                 {**kwargs, "latency_ms": reply.latency_ms, "ttft_ms": reply.ttft_ms})
-        except (ActionLineParseError, OverflowError):
+            self.recorder.record("inference", "finished", kwargs["epoch_id"], dict(
+                **kwargs, latency_ms=reply.latency_ms, ttft_ms=reply.ttft_ms, raw_text=reply.raw_text[:1024],
+                prompt_tokens=reply.prompt_tokens, cached_tokens=reply.cached_tokens,
+                completion_tokens=reply.completion_tokens, finish_reason=getattr(reply, "finish_reason", None),
+            ))
+        except (ActionLineParseError, OverflowError) as exc:
             # feed already invalidated the stream and recorded a recovery flush.
-            return
+            self.recorder.record("scheduler", "parse_error", turn.epoch_id,
+                                 dict(request_id=turn.plan_id, error=str(exc)[:1024]))
+
+    def _record_bootstrap(self, context: AppendOnlyContextManagerV3, seeded: bool, seed_s: float) -> None:
+        # S2 can be plain text or a multimodal message. Never serialize its image parts.
+        content = context.build_messages()[1]["content"]
+        s2_text = content if isinstance(content, str) else content[0]["text"]
+        scene = [dict(id=o.short_id, label=o.label, pos_mm=[round(x * 1000) for x in o.pos_xyz],
+                      status=o.status, conf=round(float(o.id_conf), 3)) for o in self.scene]
+        default_clock = self.cfg.libero_clock_mode if self.cfg.hal_backend == "libero" else "wallclock_realtime"
+        self.recorder.record("scheduler", "episode_start", self.guard.epoch_id, dict(
+            task_id=self.task.task_id, instruction=self.task.instruction, seed=self.task.seed,
+            clock_mode=getattr(self.hal, "clock_mode", default_clock),
+            s2_scene=scene, s2_text=s2_text[:4096], timeline_schema="v3.1",
+        ))
+        self.recorder.record("perception", "seeded", self.guard.epoch_id, dict(
+            seeded=seeded, seed_s=seed_s, n_objects=len(scene), labels=[o.label for o in self.scene],
+        ))
 
     async def run(self, mode: RunMode) -> TaskEvalResult:
         start = now_ns()
@@ -242,9 +279,13 @@ class StreamingEpisode:
         self.perception.start()
         seed_timeout = min(4.0 if self.cfg.perception_backend == "sam3" else .8, timeout)
         seeded = await self.perception.wait_until_seeded(seed_timeout)
+        perception_seed_s = (now_ns() - start) / 1e9
         self._refresh()
         images, initial_seqs = self._images("S2", initial=True)
         context = AppendOnlyContextManagerV3(self.task.instruction, self.scene, images)
+        prefix_hash = context.get_static_prefix_hash()
+        prefix_intact = True
+        self._record_bootstrap(context, seeded, perception_seed_s)
         handlers = {"look": self._observe, "probe": self._observe, "done": self._finish,
                     "approach": self._approach}
         send_local = getattr(self.hal, "send_local_motion", None)
@@ -260,18 +301,20 @@ class StreamingEpisode:
         blend_enabled = mode == "async_m2" and self.cfg.hal_backend in ("libero", "mujoco")
         self.engine = engine = StreamingEngineV3(
             self.hal, guard=self.guard, context=context, binder=self.binder, recorder=self.recorder,
-            handlers=handlers,
+            handlers=handlers, clock_ns=now_ns,
             default_min_id_conf=0.30 if sam3_mode else 0.45,
             default_max_geometry_age_ms=5000.0 if sam3_mode else 500.0,
             enable_blending=blend_enabled,
             queue_max_depth=4,
         )
-        bootstrap_s = (now_ns() - start)/1e9
         self.guard.on_flush(lambda event: self.perception.request_keyframe())
         last_epoch = self.guard.epoch_id
         episode_over = getattr(self.hal, "is_episode_over", lambda: False)
         job = None
         try:
+            t_loop_ready = now_ns()
+            bootstrap_s = (t_loop_ready - start) / 1e9
+            engine.mark_loop_ready(t_loop_ready)
             while now_ns() < deadline and not self.guard.estop_latched:
                 state = self._refresh()
                 if (self._done_requested_ns is not None
@@ -279,7 +322,14 @@ class StreamingEpisode:
                         and state.in_flight_cmd is None
                         and now_ns() - self._done_requested_ns >= self._done_settle_ns):
                     self.done = True
-                if self.hal.check_goal()[0] or episode_over() or self.done:
+                if self.hal.check_goal()[0]:
+                    exit_reason = "goal_reached"
+                    break
+                if episode_over():
+                    exit_reason = "episode_over"
+                    break
+                if self.done:
+                    exit_reason = "done_settled"
                     break
                 self._servo(state)
                 engine.tick()
@@ -289,11 +339,13 @@ class StreamingEpisode:
                         job = None
                     elif turn is not engine.inflight:
                         await self.client.abort_request(turn.plan_id)
-                        job.cancel()
-                        await asyncio.gather(job, return_exceptions=True)
-                        self.aborts += 1
+                        await self._cancel_inference(job, turn, "epoch_changed")
                         job = None
+                if self.guard.estop_latched:
+                    exit_reason = "estop_latched"
+                    break
                 if self.steps >= self.cfg.max_steps and not engine.queue and job is None:
+                    exit_reason = "max_steps"
                     break
                 recovery = last_epoch != self.guard.epoch_id
                 # Upgrade idle turns after a T2_BARRIER settles so the policy sees fresh grasp/place images,
@@ -343,6 +395,7 @@ class StreamingEpisode:
                             if o.status != "stale" and o.id_conf >= min_conf
                         )
                         delta += f" valid_ids=[{valid}]"
+                    prefix_intact = prefix_intact and context.get_static_prefix_hash() == prefix_hash
                     turn = engine.begin_turn(category, objects=self.scene, delta_text=delta,
                                              images=images, frame_seqs=seqs)
                     self.vision = "S0"
@@ -350,18 +403,35 @@ class StreamingEpisode:
                     self.steps += 1
                     job = asyncio.create_task(self._infer(turn, snap))
                 await asyncio.sleep(.005)
+            else:
+                exit_reason = "estop_latched" if self.guard.estop_latched else "timeout"
         finally:
             engine.finish_episode()
             if job is not None:
                 if job.done():
                     await job
                 else:
-                    job.cancel()
-                    self.aborts += 1
-                    await asyncio.gather(job, return_exceptions=True)
+                    await self._cancel_inference(job, turn, "episode_end")
         success, goal = self.hal.check_goal()
+        final_state = self.hal.get_state()
+        self.recorder.record("scheduler", "episode_end", self.guard.epoch_id, dict(
+            success=success, exit_reason=exit_reason, goal_details=goal,
+            final_eef_mm=[round(float(x) * 1000, 1) for x in final_state.eef_pose[:3]],
+            final_holding=bool(final_state.is_holding_object),
+            final_width_mm=round(final_state.gripper_width * 1000, 1), steps=self.steps, aborts=self.aborts,
+        ))
         m = engine.metrics
         gaps = m.idle_gaps_ms
+        policy_ttfa_s = m.ttfa_s
+        e2e_ttfa_s = bootstrap_s + policy_ttfa_s if policy_ttfa_s is not None else None
+        warm = self.replies[1:]
+        warm_cached = sum(r.cached_tokens for r in warm)
+        warm_hit_rate = warm_cached / max(1, sum(r.prompt_tokens for r in warm)) if warm else None
+        # Mamba/GDN reuse is aligned to complete blocks, excluding the final block.
+        block_size = 896
+        c_max = sum(max(0, (r.prompt_tokens // block_size - 1) * block_size) for r in self.replies[:-1])
+        l3_count = self.guard.l3_count
+        overlap_v2 = m.overlap_v2
         return TaskEvalResult(
             task_id=self.task.task_id, mode=mode, success=success, wall_time_s=(now_ns()-start)/1e9,
             mean_idle_gap_ms=sum(gaps)/max(1, len(gaps)), max_idle_gap_ms=max(gaps, default=0.),
@@ -369,11 +439,20 @@ class StreamingEpisode:
             flush_count=self.guard.flush_count, aborted_inferences=self.aborts,
             prefix_cache_hit_rate=sum(r.cached_tokens for r in self.replies) /
                                   max(1, sum(r.prompt_tokens for r in self.replies)),
-            record_path=str(self.recorder.output_path) if self.recorder.output_path else None,
+            record_path=str(self.recorder.output_path) if getattr(self.recorder, "output_path", None) else None,
             details=dict(engine_version="v3", steps=self.steps, goal_details=goal, seeded=seeded,
-                         overlap=m.overlap, spec_hit_rate=m.spec_hit_rate, spec_hits=m.spec_hits,
+                         exit_reason=exit_reason, n_warm_turns=len(warm), warm_prefix_cache_hit_rate=warm_hit_rate,
+                         aligned_cache_efficiency=warm_cached / c_max if c_max > 0 else None,
+                         prefix_intact=prefix_intact and context.get_static_prefix_hash() == prefix_hash,
+                         overlap=overlap_v2, overlap_v2=overlap_v2, overlap_legacy=m.overlap_legacy,
+                         total_infer_overlap=m.total_infer_overlap, overlapped_infer_s=m.overlapped_infer_s,
+                         consumed_infer_span_s=m.consumed_infer_span_s, total_infer_span_s=m.total_infer_span_s,
+                         spec_hit_rate=m.spec_hit_rate, spec_hits=m.spec_hits,
                          spec_discarded=m.spec_discarded, wasted_infer_ms=m.wasted_infer_ms,
-                         stale_commands=m.stale_commands,
-                         ttfa_s=bootstrap_s + m.ttfa_s if m.ttfa_s is not None else None,
+                         l2_attempts=m.l2_attempts, l2_recovered=m.l2_recovered, stale_commands=m.stale_commands,
+                         ghosts=m.ghosts, l3_triggers=l3_count, l3_false_triggers=l3_count,
+                         late_chunks_ignored=m.late_chunks_ignored, ttfa_s=policy_ttfa_s,
+                         policy_ttfa_s=policy_ttfa_s, perception_seed_s=perception_seed_s,
+                         bootstrap_s=bootstrap_s, e2e_ttfa_s=e2e_ttfa_s,
                          idle_gap_s=m.idle_gap_s, consumed_infer_wall_s=m.consumed_infer_wall_s),
         )

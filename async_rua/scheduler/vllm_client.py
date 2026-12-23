@@ -827,8 +827,12 @@ class PreemptableVLLMClient:
         """Abort all active streams and close the underlying AsyncClient."""
         await self.abort_all(reason="client_closed")
         if self._metrics_task and not self._metrics_task.done():
-            self._metrics_task.cancel()
-            await asyncio.gather(self._metrics_task, return_exceptions=True)
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(self._metrics_task, return_exceptions=True), timeout=0.05
+                )
+            except asyncio.TimeoutError:
+                pass  # wait_for cancels the outstanding scrape on timeout.
         if self._http is not None and not self._http.is_closed:
             await self._http.aclose()
 

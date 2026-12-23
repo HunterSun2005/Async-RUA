@@ -58,6 +58,24 @@ _PRIMITIVE_SOLIDS: frozenset[str] = frozenset(
 )
 
 
+def _fast_quantile_bounds(arr: np.ndarray, lo_q: float, hi_q: float) -> tuple[float, float]:
+    """Linear percentiles (0..100) of a nonempty finite vector, without sorting it."""
+    lo = (len(arr) - 1) * (lo_q / 100.0)
+    hi = (len(arr) - 1) * (hi_q / 100.0)
+    i, j = int(lo), int(hi)
+    ii, jj = math.ceil(lo), math.ceil(hi)
+    part = np.partition(arr, (i, ii, j, jj))
+    a, b = float(part[i]), float(part[j])
+    return a + (float(part[ii]) - a) * (lo - i), b + (float(part[jj]) - b) * (hi - j)
+
+
+def _partition_median(arr: np.ndarray):
+    """Median along the point axis for finite vectors and N x D clouds."""
+    left, right = (len(arr) - 1) // 2, len(arr) // 2
+    part = np.partition(arr.T, (left, right), axis=-1)
+    return (part[..., left] + part[..., right]) * 0.5
+
+
 @dataclass(slots=True)
 class ViewDetection3D:
     """Single-camera 2D detection lifted into world-frame 3D points."""
@@ -66,24 +84,29 @@ class ViewDetection3D:
     label: str
     score: float
     color_rgb: tuple[float, float, float]
-    points_world: np.ndarray  # (N, 3) float64
+    points_world: np.ndarray  # (N, 3), immutable for the lifetime of this detection
     camera_origin: np.ndarray  # (3,) float64
     ring_z: Optional[float] = None
     area_px: int = 0
 
+    _median: Optional[np.ndarray] = field(default=None, init=False, repr=False, compare=False)
+    _span: Optional[float] = field(default=None, init=False, repr=False, compare=False)
+
     @property
     def median_xyz(self) -> Optional[np.ndarray]:
-        if len(self.points_world) == 0:
-            return None
-        return np.median(self.points_world, axis=0)
+        if self._median is None and len(self.points_world):
+            self._median = _partition_median(self.points_world)
+        return self._median
 
     @property
     def span_m(self) -> float:
-        if len(self.points_world) < 2:
-            return 0.0
-        lo = np.percentile(self.points_world, LOW_Q, axis=0)
-        hi = np.percentile(self.points_world, HIGH_Q, axis=0)
-        return float(np.max(hi - lo))
+        if self._span is None:
+            self._span = 0.0
+            if len(self.points_world) >= 2:
+                for axis in self.points_world.T:
+                    lo, hi = _fast_quantile_bounds(axis, LOW_Q, HIGH_Q)
+                    self._span = max(self._span, hi - lo)
+        return self._span
 
 
 @dataclass(slots=True)
@@ -222,18 +245,11 @@ def _mask_roi(
     pad: int = 2,
 ) -> Optional[tuple[int, int, int, int]]:
     """Fast tight bounding box ``(y0, y1, x0, x1)`` (exclusive end) padded within image bounds."""
-    rows = np.any(mask, axis=1)
-    if not np.any(rows):
+    x, y, width, height = cv2.boundingRect(mask.view(np.uint8))
+    if not width:
         return None
-    cols = np.any(mask, axis=0)
-    y_idx = np.flatnonzero(rows)
-    x_idx = np.flatnonzero(cols)
     h, w = mask.shape
-    y0 = max(0, int(y_idx[0]) - pad)
-    y1 = min(h, int(y_idx[-1]) + 1 + pad)
-    x0 = max(0, int(x_idx[0]) - pad)
-    x1 = min(w, int(x_idx[-1]) + 1 + pad)
-    return y0, y1, x0, x1
+    return max(0, y - pad), min(h, y + height + pad), max(0, x - pad), min(w, x + width + pad)
 
 
 def back_project_mask(
@@ -246,16 +262,18 @@ def back_project_mask(
     min_pixels: int = MIN_PIXELS,
     outlier_m: float = OUTLIER_M,
     outlier_mads: float = OUTLIER_MADS,
+    max_points: int | None = 2048,
 ) -> np.ndarray:
     """Back-project a 2D boolean mask into world points with erosion & MAD outlier rejection.
 
     Matches `DepthView.points` in `harness/src/rua_harness/vision/rgbd.py`.
-    Operates inside the tight padded ROI of ``mask`` for high-FPS performance.
+    Samples valid eroded pixels uniformly before MAD filtering. Use
+    ``max_points=None`` to retain the full point cloud.
     """
     mask_bool = np.asarray(mask, dtype=bool)
     roi = _mask_roi(mask_bool, pad=2)
     if roi is None:
-        return np.zeros((0, 3), dtype=np.float64)
+        return np.empty((0, 3), dtype=np.float32)
     y0, y1, x0, x1 = roi
 
     d_crop = np.asarray(depth[y0:y1, x0:x1])
@@ -267,25 +285,32 @@ def back_project_mask(
         m &= ~rm[y0:y1, x0:x1]
     count = int(np.count_nonzero(m))
     if count == 0:
-        return np.zeros((0, 3), dtype=np.float64)
+        return np.empty((0, 3), dtype=np.float32)
 
     if erode:
         inner = cv2.erode(m.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
         if int(np.count_nonzero(inner)) >= max(min_pixels, int(0.3 * count)):
             m = inner
 
-    vs, us = np.nonzero(m)
-    if len(us) == 0:
-        return np.zeros((0, 3), dtype=np.float64)
-
-    d = d_crop[vs, us].astype(np.float64)
-    mid = float(np.median(d))
-    mad = 1.4826 * float(np.median(np.abs(d - mid)))
-    threshold = max(float(outlier_m), float(outlier_mads) * mad)
-    keep = np.abs(d - mid) <= threshold
-    if not np.any(keep):
-        return np.zeros((0, 3), dtype=np.float64)
-    return back_project_pixels(us[keep] + x0, vs[keep] + y0, d[keep], calibration)
+    indices = np.flatnonzero(m)
+    if max_points is not None and len(indices) > max_points:
+        indices = indices[np.linspace(0, len(indices) - 1, max_points, dtype=np.intp)]
+    if not len(indices):
+        return np.empty((0, 3), dtype=np.float32)
+    vs, us = np.divmod(indices, m.shape[1])
+    d = d_crop[vs, us].astype(np.float32, copy=False)
+    deviations = np.abs(d - _partition_median(d))
+    mad = 1.4826 * float(_partition_median(deviations))
+    keep = deviations <= max(float(outlier_m), float(outlier_mads) * mad)
+    d = d[keep]
+    local = np.empty((len(d), 3), dtype=np.float32)
+    local[:, 0] = (us[keep].astype(np.float32) + (x0 - calibration.cx)) * d / calibration.fx
+    local[:, 1] = ((calibration.cy - y0) - vs[keep].astype(np.float32)) * d / calibration.fy
+    local[:, 2] = -d
+    rot, trans = _extrinsic_rt(calibration)
+    world = local @ rot.T.astype(np.float32)
+    world += trans.astype(np.float32)
+    return world
 
 
 def estimate_surrounding_ring_z(
@@ -296,6 +321,7 @@ def estimate_surrounding_ring_z(
     robot_mask: Optional[np.ndarray] = None,
     ring_gap: int = RING_GAP_PX,
     ring_width: int = RING_WIDTH_PX,
+    obj_z_bounds: tuple[float, float] | None = None,
 ) -> Optional[float]:
     """Estimate the median world z of the pixel band surrounding ``mask``."""
     mask_bool = np.asarray(mask, dtype=bool)
@@ -320,17 +346,22 @@ def estimate_surrounding_ring_z(
     vs, us = np.nonzero(band)
     if len(us) < MIN_PIXELS:
         return None
-    pts = back_project_pixels(us + x0, vs + y0, d_crop[vs, us].astype(np.float64), calibration)
-    ring_zs = pts[:, 2]
+    rot, trans = _extrinsic_rt(calibration)
+    ring_zs = trans[2] + d_crop[vs, us] * (
+        (us + (x0 - calibration.cx)) * (rot[2, 0] / calibration.fx)
+        + ((calibration.cy - y0) - vs) * (rot[2, 1] / calibration.fy) - rot[2, 2]
+    )
 
-    # Object's own vertical range (robust percentiles of its valid, non-robot mask pixels)
-    obj_m = (m_u8.astype(bool)) & valid_depth_mask(d_crop)
-    if robot_mask is not None:
-        obj_m &= ~rm[y0:y1, x0:x1]
-    ovs, ous = np.nonzero(obj_m)
-    if len(ous) >= 3:
-        obj_pts = back_project_pixels(ous + x0, ovs + y0, d_crop[ovs, ous].astype(np.float64), calibration)
-        obj_z_lo, obj_z_hi = np.percentile(obj_pts[:, 2], [LOW_Q, HIGH_Q])
+    if obj_z_bounds is None:
+        obj_m = m_u8.astype(bool) & valid_depth_mask(d_crop)
+        if robot_mask is not None:
+            obj_m &= ~rm[y0:y1, x0:x1]
+        ovs, ous = np.nonzero(obj_m)
+        if len(ous) >= 3:
+            obj_pts = back_project_pixels(ous + x0, ovs + y0, d_crop[ovs, ous], calibration)
+            obj_z_bounds = _fast_quantile_bounds(obj_pts[:, 2], LOW_Q, HIGH_Q)
+    if obj_z_bounds is not None:
+        obj_z_lo, obj_z_hi = obj_z_bounds
         in_range = (ring_zs >= float(obj_z_lo) - RING_BELOW_M) & (ring_zs <= float(obj_z_hi) + RING_ABOVE_M)
         ring_zs = ring_zs[in_range]
     return _consistent_ring_z(ring_zs)
@@ -545,36 +576,31 @@ def estimate_3d_box_and_centroid(
 
     # 1. XY footprint, PCA orientation, and bounding box
     xy = pts[:, :2]
-    med_xy = np.median(xy, axis=0)
+    med_xy = _partition_median(xy)
+    centered = xy - med_xy
     if len(xy) >= 4:
-        cov = np.cov((xy - med_xy).T)
-        vals, vecs = np.linalg.eigh(cov)
+        cov = np.cov(centered.T)
+        _, vecs = np.linalg.eigh(cov)
         axis_major = vecs[:, 1]
         axis_minor = vecs[:, 0]
         # Ensure right-handed basis in XY
         if axis_major[0] * axis_minor[1] - axis_major[1] * axis_minor[0] < 0.0:
             axis_minor = -axis_minor
 
-        proj_maj = (xy - med_xy) @ axis_major
-        proj_min = (xy - med_xy) @ axis_minor
-        maj_lo, maj_hi = np.percentile(proj_maj, [LOW_Q, HIGH_Q])
-        min_lo, min_hi = np.percentile(proj_min, [LOW_Q, HIGH_Q])
-        len_maj = float(max(0.004, maj_hi - maj_lo))
-        len_min = float(max(0.004, min_hi - min_lo))
     else:
         axis_major = np.array([1.0, 0.0])
         axis_minor = np.array([0.0, 1.0])
-        x_lo, x_hi = np.percentile(xy[:, 0], [LOW_Q, HIGH_Q])
-        y_lo, y_hi = np.percentile(xy[:, 1], [LOW_Q, HIGH_Q])
-        len_maj = float(max(0.004, x_hi - x_lo))
-        len_min = float(max(0.004, y_hi - y_lo))
 
+    maj_lo, maj_hi = _fast_quantile_bounds(centered @ axis_major, LOW_Q, HIGH_Q)
+    min_lo, min_hi = _fast_quantile_bounds(centered @ axis_minor, LOW_Q, HIGH_Q)
+    len_maj = max(0.004, maj_hi - maj_lo)
+    len_min = max(0.004, min_hi - min_lo)
     is_round = len_maj / max(len_min, 1e-6) < ROUND_RATIO
 
     if is_round:
         # Use world-aligned bounds for symmetric / near-square footprints to avoid yaw jitter
-        x_lo, x_hi = np.percentile(xy[:, 0], [LOW_Q, HIGH_Q])
-        y_lo, y_hi = np.percentile(xy[:, 1], [LOW_Q, HIGH_Q])
+        x_lo, x_hi = _fast_quantile_bounds(xy[:, 0], LOW_Q, HIGH_Q)
+        y_lo, y_hi = _fast_quantile_bounds(xy[:, 1], LOW_Q, HIGH_Q)
         cx = 0.5 * float(x_lo + x_hi)
         cy = 0.5 * float(y_lo + y_hi)
         bbox_x = float(max(0.004, x_hi - x_lo))
@@ -592,31 +618,22 @@ def estimate_3d_box_and_centroid(
 
         if abs(yaw_maj) <= 0.25 * math.pi:
             local_x_axis = axis_major if axis_major[0] >= 0 else -axis_major
-            local_y_axis = np.array([-local_x_axis[1], local_x_axis[0]])
+            bbox_x, bbox_y = len_maj, len_min
         else:
             local_x_axis = axis_minor if axis_minor[0] >= 0 else -axis_minor
-            local_y_axis = np.array([-local_x_axis[1], local_x_axis[0]])
+            bbox_x, bbox_y = len_min, len_maj
 
         yaw_local = math.atan2(float(local_x_axis[1]), float(local_x_axis[0]))
-        px = (xy - med_xy) @ local_x_axis
-        py = (xy - med_xy) @ local_y_axis
-        px_lo, px_hi = np.percentile(px, [LOW_Q, HIGH_Q])
-        py_lo, py_hi = np.percentile(py, [LOW_Q, HIGH_Q])
-        center_xy = (
-            med_xy
-            + local_x_axis * (0.5 * float(px_lo + px_hi))
-            + local_y_axis * (0.5 * float(py_lo + py_hi))
-        )
+        # Swapping or reversing PCA axes leaves the world-space midpoint unchanged.
+        center_xy = med_xy + axis_major * (0.5 * (maj_lo + maj_hi)) + axis_minor * (0.5 * (min_lo + min_hi))
         cx, cy = float(center_xy[0]), float(center_xy[1])
-        bbox_x = float(max(0.004, px_hi - px_lo))
-        bbox_y = float(max(0.004, py_hi - py_lo))
         if abs(yaw_local) < math.radians(3.0):
             quat_xyzw = (0.0, 0.0, 0.0, 1.0)
         else:
             quat_xyzw = _yaw_to_quat_xyzw(yaw_local)
 
     # 2. Z extent and visible-surface / top-down bias compensation
-    z_lo, z_hi = np.percentile(pts[:, 2], [LOW_Q, HIGH_Q])
+    z_lo, z_hi = _fast_quantile_bounds(pts[:, 2], LOW_Q, HIGH_Q)
     z_min_raw = float(z_lo)
     z_max = float(z_hi)
     vis_dz = max(0.0, z_max - z_min_raw)
@@ -694,7 +711,8 @@ def estimate_3d_box_and_centroid(
         if ray_norm > 1e-4:
             ray_dir = ray_xy / ray_norm
             along = (xy - np.array([cx, cy])) @ ray_dir
-            depth_thickness = float(np.percentile(along, HIGH_Q) - np.percentile(along, LOW_Q))
+            near, far = _fast_quantile_bounds(along, LOW_Q, HIGH_Q)
+            depth_thickness = far - near
             if depth_thickness < 0.010:
                 nudge = min(0.010, 0.25 * min(max(bbox_x, bbox_y), height))
                 cx += float(ray_dir[0] * nudge)
@@ -757,8 +775,9 @@ def fuse_multiview_detections(
                 continue
             if not any(_labels_compatible(det.label, o.label) for o in g):
                 continue
-            g_pts = np.concatenate([o.points_world for o in g], axis=0)
-            gm = np.median(g_pts, axis=0)
+            gm = g[0].median_xyz if len(g) == 1 else _partition_median(
+                np.concatenate([o.points_world for o in g], axis=0)
+            )
             max_span = max(det.span_m, max(o.span_m for o in g))
             gate = max(same_m, same_share * max_span)
             dist = float(np.linalg.norm(gm - m))
@@ -792,7 +811,7 @@ def fuse_multiview_detections(
     prepared: list[tuple[float, float, np.ndarray, list[ViewDetection3D], ViewDetection3D]] = []
     for g in groups:
         pts = np.concatenate([o.points_world for o in g], axis=0)
-        z_lo, z_hi = np.percentile(pts[:, 2], [LOW_Q, HIGH_Q])
+        z_lo, z_hi = _fast_quantile_bounds(pts[:, 2], LOW_Q, HIGH_Q)
         best_view = max(g, key=lambda o: (o.score, len(o.points_world)))
         prepared.append((float(z_hi), float(z_lo), pts, g, best_view))
     prepared.sort(key=lambda item: item[0])
@@ -805,7 +824,7 @@ def fuse_multiview_detections(
 
         stacked_support_z: Optional[float] = None
         if not is_flat_hint and z_lo > table_z + 0.035 and supports:
-            med_xy = np.median(pts[:, :2], axis=0)
+            med_xy = _partition_median(pts[:, :2])
             for sup_label, sx, sy, srad, sz_top in supports:
                 if sup_label == label:
                     continue

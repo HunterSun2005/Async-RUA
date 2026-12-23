@@ -9,7 +9,7 @@ import json
 import math
 import random
 from collections import Counter
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from PIL import Image
@@ -91,8 +91,10 @@ def _shift_scene(scene, oid, drift_mm):
 
 
 class _Pack:
-    def __init__(self, ep, objects, *, v25=False):
+    def __init__(self, ep, objects, *, v25=False, geom_sink: list[dict] | None = None):
         self.ep = ep
+        # The official path and recovery renderers forward a shallow episode copy.
+        self.geom_sink = geom_sink if geom_sink is not None else ep.get("_geom_sink")
         self.v25 = bool(v25)
         self.ctx = AppendOnlyContextManagerV3(ep["instruction"], objects,
                                              _images(ep["snapshots"][0], "S2", initial=True))
@@ -164,6 +166,22 @@ class _Pack:
         self.sections.extend(["S4", "S4"])
         self.turns.append(dict(assistant_index=len(self.sections)-1, vision_tier=tier,
                                prefix_sha256=hashlib.sha256(self.ctx.prefix_bytes()).hexdigest()))
+        if self.geom_sink is not None:
+            from async_rua.tools.reannotate_v2 import held_delta_xy
+
+            pose = list(map(float, snap["eef_pose"]))
+            holding = bool(snap.get("holding"))
+            offset = held_delta_xy(scene, pose) if holding else None
+            context = dict(self.turns[-1], eef_pose=pose, holding=holding,
+                           gripper_width=float(snap.get("gripper_width") or 0),
+                           place_frame="obj", held_delta_xy=list(map(float, offset)) if offset else None,
+                           objects=[asdict(o) for o in scene],
+                           frame_sizes={"agentview": [384, 384], "wrist": [384 if tier == "S2" else 256]*2})
+            hits = {f"agentview:{hit['u']}:{hit['v']}": hit["bp_xyz"]
+                    for hit in snap.get("rpc_pixel_hits", {}).values() if hit and hit.get("bp_xyz") is not None}
+            if hits:
+                context["pixel_hits"] = hits
+            self.geom_sink.append(context)
         if active:
             if not replace_active:
                 self.settle([active, *self.pending])
@@ -189,6 +207,8 @@ class _Pack:
     def result(self, kind, variant):
         row = {k: self.ep[k] for k in ("episode_id", "suite", "task_id", "seed", "source",
                                       "split", "init_state_sha256")}
+        if row["split"] == "validation_diagnostic":
+            row["selection_use"] = False
         if row["source"] == OFFICIAL_SOURCE:
             row.update(revision=self.ep["revision"], source_sha256=self.ep["source_sha256"],
                        parent_physics_verified=self.ep.get("physics_verified") is True,
@@ -212,6 +232,17 @@ class _Pack:
                     sections=self.sections, turns=self.turns, s1_sha256=self.ctx.get_static_prefix_hash(),
                     estimated_tokens=self.ctx.estimated_tokens, assistant_only=True,
                     loss_mask=loss_mask)
+
+
+def build_clean_pack(ep, *, profile="v26", seed=0, action_range=None, geom_sink: list[dict] | None = None):
+    """Render one verified path, optionally restricted to a frozen export window."""
+    from async_rua.tools.export_official import _path_pack, _turns
+
+    start, end = action_range if action_range is not None else (0, len(ep["lines"]))
+    turns = [(a, b) for a, b in _turns(ep, profile=profile) if start <= a and b <= end]
+    if not turns or turns[0][0] != start or turns[-1][1] != end:
+        raise ValueError("invalid clean pack action range")
+    return _path_pack(dict(ep, _geom_sink=geom_sink), turns, profile=profile, seed=seed)
 
 
 def _move_clearance(active, ref_text, dz_mm):
@@ -407,7 +438,7 @@ def _eligible_v25(actions, ep):
     return kinds
 
 
-def _missing_v25(ep, actions, turns, kind, seed, variant):
+def _missing_v25(ep, actions, turns, kind, seed, variant, *, geom_sink=None):
     px, probe, hits = _missing_classes(actions, ep)
     choices = px if kind == "px_missing_target" else probe
     if not choices:
@@ -421,13 +452,13 @@ def _missing_v25(ep, actions, turns, kind, seed, variant):
         status = "stale" if target.status == "occluded" else "occluded"
         scene = annotate_relations([replace(o, status=status if o.short_id == oid else o.status, relations=[])
                                     for o in scene])
-        pack = _Pack(ep, scene, v25=True)
+        pack = _Pack(ep, scene, v25=True, geom_sink=geom_sink)
         pack.turn([f"probe(q={json.dumps(target.label, ensure_ascii=False)})"], initial,
                   tier="S2", objects=scene)
         for a, b in turns:
             verified_turn_v25(pack, ep, a, b, seed=seed, refresh=[oid] if a == 0 else ())
     else:
-        pack = _Pack(ep, _without(scene, oid), v25=True)
+        pack = _Pack(ep, _without(scene, oid), v25=True, geom_sink=geom_sink)
         for a, b in turns:
             snap = ep["snapshots"][ep["snapshot_indices"][a]]
             seq = 1 + _hash_number("px", seed, ep["episode_id"], oid, variant, a) % 180
@@ -582,13 +613,13 @@ def _dropped_scene(snap, oid, goal, rng):
     return scene, delta
 
 
-def _augment_v26(ep, actions, kind, seed, variant, subtype):
+def _augment_v26(ep, actions, kind, seed, variant, subtype, *, geom_sink=None):
     events = _events_v26(actions).get(kind)
     if not events:
         raise ValueError(f"no eligible action for {kind}")
     snaps, indices = ep["snapshots"], ep["snapshot_indices"]
     turns = canonical_turns(ep["lines"], indices, ep.get("rpcs", ()))
-    pack = _Pack(ep, scene_objects(snaps[0]), v25=True)
+    pack = _Pack(ep, scene_objects(snaps[0]), v25=True, geom_sink=geom_sink)
     details = {}
 
     def prefix(i, *, interrupt=False):
@@ -700,15 +731,15 @@ def _augment_v26(ep, actions, kind, seed, variant, subtype):
     return row
 
 
-def _augment_v25(ep, actions, kind, seed, variant, *, v26=False):
+def _augment_v25(ep, actions, kind, seed, variant, *, v26=False, geom_sink=None):
     lines, snaps = ep["lines"], ep["snapshots"]
     turns = canonical_turns(lines, ep["snapshot_indices"], ep.get("rpcs", ()))
     rng = random.Random(f"{seed}/{ep['episode_id']}/{kind}/{variant}")
     target = None
     if kind in _MISSING_SLICES:
-        pack, target = _missing_v25(ep, actions, turns, kind, seed, variant)
+        pack, target = _missing_v25(ep, actions, turns, kind, seed, variant, geom_sink=geom_sink)
     else:
-        pack = _Pack(ep, scene_objects(snaps[0]), v25=True)
+        pack = _Pack(ep, scene_objects(snaps[0]), v25=True, geom_sink=geom_sink)
         candidates = _event_indices(actions, kind)
         if kind == "lookahead_resample":
             # Prefer an active segment with an empty queue so planning can continue.
@@ -777,22 +808,32 @@ def _augment_v25(ep, actions, kind, seed, variant, *, v26=False):
     return row
 
 
-def augment_episode(ep, kind, *, seed=0, variant=0, profile=None, v25=False, subtype=None):
+def augment_episode(ep, kind, *, seed=0, variant=0, profile=None, v25=False, subtype=None,
+                    geom_sink: list[dict] | None = None, allow_heldout_eval: bool = False):
     """One coherent counterfactual per pack. Variant alternates positive/negative examples."""
     if hasattr(ep, "to_dict"):
         ep = ep.to_dict()
+    diagnostic = allow_heldout_eval and ep.get("split") in ("validation", "eval", "validation_diagnostic")
+    if diagnostic:
+        # Verify the original replay under its upstream eval contract.
+        ep = dict(ep, split="eval")
+    elif ep.get("split") in ("validation", "validation_diagnostic"):
+        raise ValueError("validation augmentation requires allow_heldout_eval=True")
     check_metadata(ep)
     if not _verified(ep):
         raise ValueError("only successful replay-verified episodes are eligible")
+    if diagnostic:
+        ep["split"] = "validation_diagnostic"
     rng = random.Random(f"{seed}/{ep['episode_id']}/{kind}/{variant}")
     lines, snaps = list(ep["lines"]), ep["snapshots"]
     actions = [parse_action_line(s) for s in lines]
     if kind in V26_SLICES:
-        return _augment_v26(ep, actions, kind, seed, variant, subtype)
+        return _augment_v26(ep, actions, kind, seed, variant, subtype, geom_sink=geom_sink)
     if profile == "v26":
-        return dict(_augment_v25(ep, actions, kind, seed, variant, v26=True), dataset=V26_SFT_DATASET)
+        return dict(_augment_v25(ep, actions, kind, seed, variant, v26=True, geom_sink=geom_sink),
+                    dataset=V26_SFT_DATASET)
     if v25 or profile == "v25":
-        return _augment_v25(ep, actions, kind, seed, variant)
+        return _augment_v25(ep, actions, kind, seed, variant, geom_sink=geom_sink)
     if not actions or kind not in _eligible(actions, ep=ep, include_v2=kind in _MISSING_SLICES):
         raise ValueError(f"no eligible action for {kind}")
 
@@ -817,7 +858,7 @@ def augment_episode(ep, kind, *, seed=0, variant=0, profile=None, v25=False, sub
                    for o in objects if not (masked and o.short_id == target)]
         # A remaining object's relations must not disclose a removed track.
         objects = annotate_relations([replace(o, relations=[]) for o in objects])
-    pack = _Pack(ep, objects)
+    pack = _Pack(ep, objects, geom_sink=geom_sink)
 
     def chunks(start, end):
         for j in range(start, end, 3):

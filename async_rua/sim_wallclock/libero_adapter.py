@@ -39,6 +39,8 @@ from __future__ import annotations
 import math
 import threading
 import time
+from collections import deque
+from concurrent.futures import CancelledError, Future
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Literal, Optional, Sequence
 
@@ -592,6 +594,7 @@ def depth_view_to_rgbd_frame(
     *,
     monotonic_ns: Optional[int] = None,
     jpeg_quality: int = 85,
+    lazy_jpeg: bool = False,
     frame_seq: int = 0,
     frame_cls: type = RGBDFrame,
 ) -> RGBDFrame:
@@ -618,7 +621,7 @@ def depth_view_to_rgbd_frame(
         monotonic_ns=ts,
         rgb=rgb.copy(),
         depth=depth.copy(),
-        rgb_jpeg=_encode_jpeg(rgb, jpeg_quality),
+        rgb_jpeg=b"" if lazy_jpeg else _encode_jpeg(rgb, jpeg_quality),
         calibration=cal,
         frame_seq=int(frame_seq),
         robot_mask=robot_mask,
@@ -679,6 +682,7 @@ class LiberoRuaHarnessAdapter:
         view_provider: Optional[Callable[[], dict[str, Any]]] = None,
         camera_names: tuple[str, ...] = ("agentview", "wrist"),
         jpeg_quality: int = 85,
+        lazy_jpeg: bool = False,
         control_hz: float = LIBERO_CONTROL_HZ,
         render_every_n_steps: int = 1,
         enable_rendering: bool = True,
@@ -714,6 +718,7 @@ class LiberoRuaHarnessAdapter:
         self._view_provider = view_provider
         self._camera_names = tuple(camera_names)
         self._jpeg_quality = int(np.clip(jpeg_quality, 30, 98))
+        self._lazy_jpeg = bool(lazy_jpeg)
         self._control_hz = max(1.0, float(control_hz))
         self._control_dt = 1.0 / self._control_hz
         self._step_ns = int(round(self._control_dt * 1_000_000_000))
@@ -780,7 +785,7 @@ class LiberoRuaHarnessAdapter:
         self._startup_error: Optional[BaseException] = None
         self._thread_error: Optional[BaseException] = None
 
-        # Thread-affine reset & FT tare handoff (so sim calls stay strictly on the sim thread)
+        # Thread-affine reset, FT tare and fault injection requests.
         self._reset_req_lock = threading.Lock()
         self._pending_init_reset_seed: Optional[int] = None
         self._pending_reset_requested: bool = False
@@ -790,6 +795,7 @@ class LiberoRuaHarnessAdapter:
         self._pending_tare_requested: bool = False
         self._pending_tare_done: Optional[threading.Event] = None
         self._pending_tare_error: Optional[BaseException] = None
+        self._pending_injections: deque[tuple[Optional[str], np.ndarray, Future[bool]]] = deque()
 
         # Control & safety state
         self._sim_step_count: int = 0
@@ -859,6 +865,7 @@ class LiberoRuaHarnessAdapter:
         camera_seed: Optional[int] = None,
         camera_names: tuple[str, ...] = ("agentview", "wrist"),
         jpeg_quality: int = 85,
+        lazy_jpeg: bool = False,
         render_every_n_steps: int = 1,
         control_hz: float = LIBERO_CONTROL_HZ,
         clock_mode: ClockMode = "eval_pause_idle",
@@ -1015,6 +1022,7 @@ class LiberoRuaHarnessAdapter:
             robot_factory=Robot,
             camera_names=camera_names,
             jpeg_quality=jpeg_quality,
+            lazy_jpeg=lazy_jpeg,
             control_hz=control_hz,
             render_every_n_steps=render_every_n_steps,
             owns_sim=True,
@@ -1834,10 +1842,10 @@ class LiberoRuaHarnessAdapter:
                 self._pending_tare_done = None
 
     def _wait_until_tick_or_req(self, next_tick_ns: int) -> bool:
-        """Sleep until ``next_tick_ns`` or early wakeup for stop/reset/tare. Returns True if woke for ctrl req."""
+        """Sleep until the next tick or a thread-affine control request."""
         while not self._stop_event.is_set():
             with self._reset_req_lock:
-                if self._pending_reset_requested or self._pending_tare_requested:
+                if self._pending_reset_requested or self._pending_tare_requested or self._pending_injections:
                     return True
             remaining_ns = next_tick_ns - now_ns()
             if remaining_ns <= 500_000:
@@ -1909,10 +1917,11 @@ class LiberoRuaHarnessAdapter:
 
         try:
             while not self._stop_event.is_set():
-                # 1. Service any pending thread-affine reset or FT tare request before stepping.
+                # 1. Service thread-affine control requests before stepping, even when paused.
                 reset_done: Optional[threading.Event] = None
                 reset_seed = 0
                 tare_done: Optional[threading.Event] = None
+                injection = None
                 with self._reset_req_lock:
                     if self._pending_reset_requested:
                         reset_seed = self._pending_reset_seed
@@ -1923,6 +1932,8 @@ class LiberoRuaHarnessAdapter:
                         tare_done = self._pending_tare_done
                         self._pending_tare_requested = False
                         self._pending_tare_done = None
+                    elif self._pending_injections:
+                        injection = self._pending_injections.popleft()
                 if reset_done is not None:
                     try:
                         self._perform_reset_on_sim_thread(reset_seed)
@@ -1942,6 +1953,14 @@ class LiberoRuaHarnessAdapter:
                             self._pending_tare_error = exc
                     finally:
                         tare_done.set()
+                if injection is not None:
+                    label, delta, future = injection
+                    if future.set_running_or_notify_cancel():
+                        try:
+                            future.set_result(self._inject_object_on_sim_thread(label, delta))
+                        except Exception as exc:
+                            future.set_exception(exc)
+                if tare_done is not None or injection is not None:
                     if now_ns() < next_tick_ns - 500_000:
                         self._wait_until_tick_or_req(next_tick_ns)
                         continue
@@ -1982,10 +2001,13 @@ class LiberoRuaHarnessAdapter:
                     self._handle_sim_thread_error(exc)
                     break
 
-                # 4. Sleep until next 50 ms wall-clock tick (wakes immediately on stop/reset/tare).
+                # 4. Sleep until next 50 ms wall-clock tick or control request.
                 self._wait_until_tick_or_req(next_tick_ns)
         finally:
-            self._running = False
+            with self._reset_req_lock:
+                self._running = False
+                while self._pending_injections:
+                    self._pending_injections.popleft()[2].cancel()
             if (
                 self._owns_sim
                 and self._sim is not None
@@ -2885,6 +2907,7 @@ class LiberoRuaHarnessAdapter:
                     view,
                     monotonic_ns=ts,
                     jpeg_quality=self._jpeg_quality,
+                    lazy_jpeg=self._lazy_jpeg,
                     frame_seq=seq,
                 )
                 new_frames[cam_name] = frame
@@ -2924,7 +2947,7 @@ class LiberoRuaHarnessAdapter:
                         monotonic_ns=ts,
                         rgb=rgb.copy(),
                         depth=depth.copy(),
-                        rgb_jpeg=_encode_jpeg(rgb, self._jpeg_quality),
+                        rgb_jpeg=b"" if self._lazy_jpeg else _encode_jpeg(rgb, self._jpeg_quality),
                         calibration=cal,
                         frame_seq=seq,
                         robot_mask=rmask,
@@ -3977,6 +4000,113 @@ class LiberoRuaHarnessAdapter:
                 float(self._wrench_6d[i] + self._injected_wrench_6d[i]) for i in range(6)
             ]
             self._latest_state = self._build_robot_state_locked(ts)
+
+    def inject_object_teleport(self, label_or_body: str, dxyz_m: Sequence[float]) -> bool:
+        """Displace a uniquely identified free body by an arm-frame offset in metres."""
+        if not label_or_body.strip():
+            return False
+        return self._request_object_injection(label_or_body, dxyz_m)
+
+    def inject_object_drop(self, dxyz_m: Sequence[float] = (0.0, 0.0, -0.04)) -> bool:
+        """Release the grasped free body and displace it, without stepping physics."""
+        return self._request_object_injection(None, dxyz_m)
+
+    def _request_object_injection(self, label: Optional[str], dxyz_m: Sequence[float]) -> bool:
+        delta = np.array(dxyz_m, dtype=np.float64)
+        if delta.shape != (3,) or not np.isfinite(delta).all():
+            raise ValueError("dxyz_m must contain three finite displacements")
+        if threading.current_thread() is self._thread:
+            return self._inject_object_on_sim_thread(label, delta)
+        future: Future[bool] = Future()
+        with self._reset_req_lock:
+            if not self.is_running or self._stop_event.is_set():
+                return False
+            self._pending_injections.append((label, delta, future))
+        self._wake_event.set()
+        try:
+            return future.result(timeout=5.0)
+        except CancelledError:
+            return False
+        except TimeoutError:
+            future.cancel()  # A queued fault must not fire later in the episode.
+            raise
+
+    def _inject_object_on_sim_thread(self, label: Optional[str], delta: np.ndarray) -> bool:
+        sim = self._sim
+        if sim is None or (label is None and not self._is_holding):
+            return False
+        # LiberoSim exposes raw MuJoCo arrays, while forward() belongs to robosuite.
+        backend = getattr(getattr(sim, "rs", None), "sim", None)
+        if backend is None:
+            backend = getattr(getattr(sim, "env", None), "sim", sim)
+        model = getattr(sim, "model", None) or getattr(backend, "model", None)
+        data = getattr(sim, "data", None) or getattr(backend, "data", None)
+        forward = getattr(backend, "forward", None)
+        if model is None or data is None or not callable(forward):
+            return False
+
+        def body_name(bid: int) -> str:
+            if hasattr(model, "body"):
+                return model.body(bid).name or ""
+            return model.body_id2name(bid) or ""
+
+        # mjJNT_FREE is 0. Never write a robot, articulated fixture or fixed body's pose.
+        free = {int(model.jnt_bodyid[j]): j for j, kind in enumerate(model.jnt_type)
+                if int(kind) == 0 and not body_name(int(model.jnt_bodyid[j])).startswith(
+                    ("robot0_", "gripper0_", "mount0_"))}
+        if not free:
+            return False
+        to_arm = np.asarray(getattr(sim, "to_start", np.eye(4)))
+        if label is not None:
+            key = "_".join(label.lower().split())
+            names = {bid: body_name(bid).lower() for bid in free}
+            matches = [bid for bid, name in names.items() if name == key]
+            if not matches:
+                matches = [bid for bid, name in names.items() if f"_{key}_" in f"_{name}_"]
+            if len(matches) != 1:
+                return False
+            bid = matches[0]
+        else:
+            # LIBERO grasps are contact-based. Prefer finger contacts over a nearby
+            # support object whose centre happens to be closer to the TCP.
+            touched = set()
+            for contact in getattr(data, "contact", ()):
+                a, b = (int(model.geom_bodyid[g]) for g in (contact.geom1, contact.geom2))
+                for hand, obj in ((a, b), (b, a)):
+                    if body_name(hand).startswith("gripper0_"):
+                        touched.add(int(model.body_rootid[obj]))
+            candidates = touched.intersection(free) or free
+
+            def distance(body: int) -> float:
+                q = int(model.jnt_qposadr[free[body]])
+                xyz = to_arm[:3, :3] @ data.qpos[q:q + 3] + to_arm[:3, 3]
+                return math.dist(xyz, self._eef_pose[:3])
+
+            bid = min(candidates, key=distance)
+            if bid not in touched and distance(bid) > 0.15:
+                return False
+            if hasattr(self._robot, "set_grip"):
+                self._robot.set_grip(1.0)
+            # Paused evaluation won't advance the gripper until the next motion.
+            if hasattr(sim, "finger_qpos") and getattr(sim, "embodiment", None) != "droid":
+                data.qpos[sim.finger_qpos] = (0.04, -0.04)
+                data.qvel[sim.finger_dof] = 0.0
+
+        joint = free[bid]
+        q = int(model.jnt_qposadr[joint])
+        v = int(model.jnt_dofadr[joint])
+        data.qpos[q:q + 3] += to_arm[:3, :3].T @ delta
+        data.qvel[v:v + 6] = 0.0
+        forward()
+        if label is None:
+            with self._lock:
+                self._is_holding = False
+                self._target_grip_opening = 1.0
+                self._gripper_width = MAX_PANDA_GRIPPER_WIDTH
+                self._latest_state = self._build_robot_state_locked(now_ns())
+        if self._enable_rendering:
+            self._capture_observations_on_sim_thread()
+        return True
 
     # ------------------------------------------------------------------
     # Goal Evaluation (Runner / Verifier ONLY)

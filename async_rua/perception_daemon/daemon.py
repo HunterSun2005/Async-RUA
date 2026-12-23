@@ -38,6 +38,9 @@ from .frame_buffer import (
     inspect_frame_blackout,
 )
 from .geometry_3d import (
+    HIGH_Q,
+    LOW_Q,
+    _fast_quantile_bounds,
     FusedObservation3D,
     ViewDetection3D,
     back_project_mask,
@@ -1466,7 +1469,8 @@ class PerceptionDaemon:
             if len(pts) == 0:
                 continue
             ring_z = estimate_surrounding_ring_z(
-                det.mask, frame.depth, frame.calibration, robot_mask=eff_mask
+                det.mask, frame.depth, frame.calibration, robot_mask=eff_mask,
+                obj_z_bounds=_fast_quantile_bounds(pts[:, 2], LOW_Q, HIGH_Q),
             )
             cam_dets.append(
                 ViewDetection3D(

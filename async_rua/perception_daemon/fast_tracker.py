@@ -29,7 +29,13 @@ import numpy as np
 
 from async_rua.contracts.types import RGBDFrame, SceneObject
 
-from .geometry_3d import back_project_pixels, project_world_points, valid_depth_mask
+from .geometry_3d import (
+    _fast_quantile_bounds,
+    _partition_median,
+    back_project_pixels,
+    project_world_points,
+    valid_depth_mask,
+)
 from .segmenters import Detection2D
 
 # HSV quantization for ratio-histogram back-projection (H: 0..179, S/V: 0..255)
@@ -60,12 +66,17 @@ def _norm_label(label: str) -> str:
 
 
 def _hsv_bin_index(rgb_u8: np.ndarray) -> np.ndarray:
-    """Quantized joint HSV bin index (same shape as ``rgb_u8[..., 0]``, int32)."""
+    """Joint HSV bin index in [0, 1024), using 16-bit intermediates."""
     hsv = cv2.cvtColor(np.ascontiguousarray(rgb_u8, dtype=np.uint8), cv2.COLOR_RGB2HSV)
-    h = hsv[..., 0].astype(np.int32) * H_BINS // 180
-    s = hsv[..., 1].astype(np.int32) * S_BINS // 256
-    v = hsv[..., 2].astype(np.int32) * V_BINS // 256
-    return (np.minimum(h, H_BINS - 1) * S_BINS + s) * V_BINS + v
+    hue, sat, val = cv2.split(hsv)
+    bins = hue.astype(np.uint16)
+    bins *= H_BINS
+    bins //= 180
+    bins *= S_BINS
+    bins += sat >> 5
+    bins *= V_BINS
+    bins += val >> 5
+    return bins
 
 
 def _robust_centroid(
@@ -74,15 +85,18 @@ def _robust_centroid(
     """Median 3D centroid (MAD-filtered depth) plus robust depth range of mask pixels."""
     if len(d) < 1:
         return None
-    mid = float(np.median(d))
-    mad = 1.4826 * float(np.median(np.abs(d - mid)))
-    keep = np.abs(d - mid) <= max(0.04, 4.0 * mad)
+    if len(d) > 2048:
+        idx = np.linspace(0, len(d) - 1, 2048, dtype=np.intp)
+        us, vs, d = us[idx], vs[idx], d[idx]
+    deviations = np.abs(d - _partition_median(d))
+    mad = 1.4826 * float(_partition_median(deviations))
+    keep = deviations <= max(0.04, 4.0 * mad)
     if not np.any(keep):
         return None
     us_k, vs_k, d_k = us[keep], vs[keep], d[keep]
     pts = back_project_pixels(us_k, vs_k, d_k, frame.calibration)
-    centroid = np.median(pts, axis=0)
-    d_lo, d_hi = np.percentile(d_k, [2.0, 98.0])
+    centroid = _partition_median(pts)
+    d_lo, d_hi = _fast_quantile_bounds(d_k, 2.0, 98.0)
     return centroid, float(d_lo), float(d_hi)
 
 
@@ -271,7 +285,7 @@ class FastMaskTracker3D:
         if len(us) < MIN_TRACK_PIXELS:
             return None
         cen = _robust_centroid(
-            (us + rx0).astype(np.float64), (vs + ry0).astype(np.float64), d_roi[vs, us].astype(np.float64), frame
+            us + rx0, vs + ry0, d_roi[vs, us], frame
         )
         if cen is None:
             return None
@@ -317,9 +331,13 @@ class FastMaskTracker3D:
         out: list[Detection2D] = []
         with self._lock:
             tracks = self._tracks.get(cam_name, [])
+            if not tracks:
+                self.last_track_ms = (time.perf_counter() - t0) * 1000.0
+                return []
+            frame_bins = _hsv_bin_index(rgb)
             survivors: list[_FastTrack] = []
             for tr in tracks:
-                det = self._track_one(tr, rgb, depth, robot, frame, ts_ns, h, w)
+                det = self._track_one(tr, frame_bins, depth, robot, frame, ts_ns, h, w)
                 if det is not None:
                     out.append(det)
                     survivors.append(tr)
@@ -334,7 +352,7 @@ class FastMaskTracker3D:
     def _track_one(
         self,
         tr: _FastTrack,
-        rgb: np.ndarray,
+        frame_bins: np.ndarray,
         depth: np.ndarray,
         robot: Optional[np.ndarray],
         frame: RGBDFrame,
@@ -362,14 +380,15 @@ class FastMaskTracker3D:
             return None
 
         # 1. Color back-projection & depth window & ~robot inside the predicted ROI
-        bins = _hsv_bin_index(rgb[ry0:ry1, rx0:rx1])
+        bins = frame_bins[ry0:ry1, rx0:rx1]
         prob = tr.ratio_lut[bins]
         d_roi = depth[ry0:ry1, rx0:rx1]
         lo = tr.depth_lo + dd - self.depth_slack_m
         hi = tr.depth_hi + dd + self.depth_slack_m
-        cand = (prob >= self.backproj_threshold) & valid_depth_mask(d_roi) & (d_roi >= lo) & (d_roi <= hi)
+        window = valid_depth_mask(d_roi) & (d_roi >= lo) & (d_roi <= hi)
         if robot is not None:
-            cand &= ~robot[ry0:ry1, rx0:rx1]
+            window &= ~robot[ry0:ry1, rx0:rx1]
+        cand = (prob >= self.backproj_threshold) & window
         if not np.any(cand):
             return None
 
@@ -380,11 +399,25 @@ class FastMaskTracker3D:
         cx1, cy1 = min(prior.shape[1], sx0 + bw), min(prior.shape[0], sy0 + bh)
         if cx1 > cx0 and cy1 > cy0:
             prior[cy0:cy1, cx0:cx1] = tr.mask_crop[cy0 - sy0 : cy1 - sy0, cx0 - sx0 : cx1 - sx0]
-        k = 2 * max(2, int(0.15 * max(bw, bh))) + 1
+        rh, rw = cand.shape
+        large = max(rw, rh) > 160
+        components = cand.view(np.uint8)
+        if large:
+            size = ((rw + 1) // 2, (rh + 1) // 2)
+            # Retain thin foreground features if any of the source pixels match.
+            components = cv2.resize(components * 255, size, interpolation=cv2.INTER_AREA)
+            prior = cv2.resize(prior * 255, size, interpolation=cv2.INTER_AREA)
+        radius = int(0.15 * max(bw, bh)) // (2 if large else 1)
+        k = min(15, 2 * max(2, radius) + 1)
         prior_d = cv2.dilate(prior, np.ones((k, k), np.uint8)).astype(bool)
 
         # 3. Connected components overlapping the prior
-        n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(cand.astype(np.uint8), connectivity=8)
+        # With 8-connectivity at most one distinct component can start per
+        # 2x2 tile. Use OpenCV's serial 16-bit path whenever that bound fits.
+        rows, cols = components.shape
+        max_labels = ((rows + 1) // 2) * ((cols + 1) // 2) + 1
+        ltype = cv2.CV_16U if max_labels < 65535 else cv2.CV_32S
+        n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(components, connectivity=8, ltype=ltype)
         if n_cc <= 1:
             return None
         overlap = np.bincount(labels[prior_d], minlength=n_cc)
@@ -394,24 +427,24 @@ class FastMaskTracker3D:
         if not np.any(keep):
             return None
         new_roi = keep[labels]
+        if large:
+            restored = cv2.resize(new_roi.view(np.uint8), (rw, rh), interpolation=cv2.INTER_NEAREST)
+            new_roi = restored.view(bool) & cand
         area = int(np.count_nonzero(new_roi))
         if area < max(MIN_TRACK_PIXELS, int(self.min_area_share * tr.keyframe_area)):
             return None
         # Light hole closing (shading / specular gaps) restricted to the depth-valid window
         if area >= 40:
             closed = cv2.morphologyEx(new_roi.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)).astype(bool)
-            closed &= valid_depth_mask(d_roi) & (d_roi >= lo) & (d_roi <= hi)
-            if robot is not None:
-                closed &= ~robot[ry0:ry1, rx0:rx1]
-            new_roi = closed
+            new_roi = closed & window
             area = int(np.count_nonzero(new_roi))
 
         # 4. Re-measure 3D centroid, depth range, and update the constant-velocity model
         vs, us = np.nonzero(new_roi)
         cen = _robust_centroid(
-            (us + rx0).astype(np.float64),
-            (vs + ry0).astype(np.float64),
-            d_roi[vs, us].astype(np.float64),
+            us + rx0,
+            vs + ry0,
+            d_roi[vs, us],
             frame,
         )
         if cen is None:

@@ -121,6 +121,7 @@ _EXEC_START_TYPES: frozenset[str] = frozenset(
         "cmd_started",
         "command_started",
         "dispatched",
+        "dispatch",
         "cmd_dispatched",
         "command_dispatched",
         "motion_started",
@@ -138,6 +139,7 @@ _EXEC_END_TYPES: frozenset[str] = frozenset(
         "cmd_settled",
         "command_settled",
         "settled",
+        "seg_settled",
         "motion_completed",
         "cmd_finished",
         "finished",
@@ -798,6 +800,8 @@ class TimelineReplayer:
 
             if (
                 status in _EXEC_IGNORED_STATUSES
+                or status.startswith("rejected")
+                or payload.get("tier") == "T0_READONLY"
                 or etype in _EXEC_IGNORED_TYPES
                 or cmd_name in ("keep_going", "wait", "done")
                 or "rejected" in etype
@@ -805,7 +809,7 @@ class TimelineReplayer:
             ):
                 continue
 
-            raw_cmd_id = payload.get("cmd_id")
+            raw_cmd_id = payload.get("cmd_id") or payload.get("seg_id")
             cmd_key = str(raw_cmd_id) if raw_cmd_id else f"__anon_{idx}"
             if cmd_key not in spans_by_cmd:
                 spans_by_cmd[cmd_key] = [None, None, False, False]
@@ -816,9 +820,9 @@ class TimelineReplayer:
             dur_ms = float(payload.get("duration_ms", 0.0) or 0.0)
             dur_ns = int(round(dur_ms * 1_000_000.0)) if dur_ms > 0.0 else 0
 
-            is_blended = "blend" in etype or status == "blended"
+            is_blended = "blend" in etype or status == "blended" or payload.get("blended") is True
             is_start = etype in _EXEC_START_TYPES or status in ("accepted", "started")
-            is_end = etype in _EXEC_END_TYPES or status in ("completed", "aborted")
+            is_end = etype in _EXEC_END_TYPES or (not is_start and status in ("completed", "aborted"))
 
             if is_blended:
                 if rec[0] is None:

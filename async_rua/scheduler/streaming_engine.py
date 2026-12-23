@@ -14,7 +14,7 @@ from scipy.spatial.transform import Rotation
 from async_rua.context_manager.kv_prompt_v3 import AppendOnlyContextManagerV3
 from async_rua.contracts.interfaces import EventRecorder, RobotHAL
 from async_rua.contracts.types import (
-    ActionCommand, CommandResult, FlushEvent, RGBDFrame, RobotState, SceneObject, make_id, now_ns,
+    ActionCommand, CommandResult, FlushEvent, RecordStream, RGBDFrame, RobotState, SceneObject, make_id, now_ns,
 )
 from async_rua.contracts.types_v3 import (
     BoundTarget, CommitConditions, PlanSegment, Predicate, RefSpec, SceneObjectV3, SegState, VisionTier, XYZ,
@@ -316,6 +316,34 @@ class LateBinder:
         return target
 
 
+def _merge_intervals(spans: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Union of nonempty half-open intervals, in timestamp order."""
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if end <= start:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _interval_intersection_ns(a: Iterable[tuple[int, int]], b: Iterable[tuple[int, int]]) -> int:
+    """Measure shared wall time once, even for overlapping predictions or blends."""
+    left, right = _merge_intervals(a), _merge_intervals(b)
+    i = j = total = 0
+    while i < len(left) and j < len(right):
+        x, y = left[i]
+        u, v = right[j]
+        total += max(0, min(y, v) - max(x, u))
+        if y <= v:
+            i += 1
+        else:
+            j += 1
+    return total
+
+
 @dataclass(slots=True)
 class OverlapMetrics:
     consumed_infer_wall_s: float = 0
@@ -327,10 +355,46 @@ class OverlapMetrics:
     idle_gaps_ms: list[float] = field(default_factory=list)
     stale_commands: int = 0
     blended_commands: int = 0
+    exec_spans: list[tuple[int, int]] = field(default_factory=list)
+    infer_spans: list[tuple[int, int, bool]] = field(default_factory=list)
+    l2_attempts: int = 0
+    l2_recovered: int = 0
+    late_chunks_ignored: int = 0
+    ghosts: int = 0
+
+    def _infer_intervals(self, *, all_turns: bool = False) -> Iterable[tuple[int, int]]:
+        return ((a, b) for a, b, consumed in self.infer_spans if all_turns or consumed)
+
+    @property
+    def overlap_legacy(self) -> float:
+        return 1 - self.idle_gap_s / self.consumed_infer_wall_s if self.consumed_infer_wall_s else 0.0
+
+    @property
+    def overlapped_infer_s(self) -> float:
+        return _interval_intersection_ns(self._infer_intervals(), self.exec_spans) / 1e9
+
+    @property
+    def consumed_infer_span_s(self) -> float:
+        return sum(b - a for a, b in _merge_intervals(self._infer_intervals())) / 1e9
+
+    @property
+    def total_infer_span_s(self) -> float:
+        return sum(b - a for a, b in _merge_intervals(self._infer_intervals(all_turns=True))) / 1e9
+
+    @property
+    def overlap_v2(self) -> float:
+        duration = self.consumed_infer_span_s
+        return self.overlapped_infer_s / duration if duration > 0 else 0.0
+
+    @property
+    def total_infer_overlap(self) -> float:
+        duration = self.total_infer_span_s
+        shared = _interval_intersection_ns(self._infer_intervals(all_turns=True), self.exec_spans)
+        return (shared / 1e9) / duration if duration > 0 else 0.0
 
     @property
     def overlap(self) -> float:
-        return 1 - self.idle_gap_s / self.consumed_infer_wall_s if self.consumed_infer_wall_s else 0
+        return self.overlap_v2 if self.infer_spans else max(0.0, min(1.0, self.overlap_legacy))
 
     @property
     def spec_hit_rate(self) -> float:
@@ -355,6 +419,7 @@ class StreamingTurn:
     elapsed_s: float | None = None
     consumed: bool = False
     accounted: bool = False
+    span_index: int | None = None
 
 
 class StreamingEngineV3:
@@ -383,7 +448,7 @@ class StreamingEngineV3:
         self._blend_window_ms = float(blend_window_ms)
         self._blend_radius_m = float(blend_radius_m)
         self._approach_goal_tolerance_m = float(approach_goal_tolerance_m)
-        self._queued_blend_seg_id: str | None = None
+        self._queued_blend: tuple[ActionCommand, CommandResult] | None = None
         self.guard = guard or EpochFlushGuardV3(hal, recorder, clock_ns=clock_ns)
         self.guard.attach_hal(hal)
         self._lock = self.guard.dispatch_lock
@@ -394,6 +459,8 @@ class StreamingEngineV3:
         self.gate = PredicateBarrierGate(self.guard)
         self.deadline = DeadlineTrigger()
         self.metrics = OverlapMetrics()
+        self._pending_l2_recovery = False
+        self._l2_epoch = 0
         self.inflight: StreamingTurn | None = None
         self._pending: dict[str, StreamingTurn] = {}
         self._outcomes: dict[str, str] = {}
@@ -403,12 +470,19 @@ class StreamingEngineV3:
         self._event = ""
         self.guard.on_flush(self._on_flush)
 
+    def mark_loop_ready(self, ts_ns: int | None = None) -> None:
+        """Start the policy TTFA clock after perception and prompt bootstrap."""
+        self._start = self.clock() if ts_ns is None else ts_ns
+
     def _record(self, kind: str, epoch: int, **payload) -> None:
+        self._record_stream("scheduler", kind, epoch, **payload)
+
+    def _record_stream(self, stream: RecordStream, kind: str, epoch: int, **payload) -> None:
         if self.recorder:
             try:
-                self.recorder.record("scheduler", kind, epoch, payload, monotonic_ns=self.clock())
+                self.recorder.record(stream, kind, epoch, payload, monotonic_ns=self.clock())
             except Exception:
-                logger.exception("scheduler recorder failed")
+                logger.exception("%s recorder failed", stream)
 
     def _lifecycle(self, seg: PlanSegment) -> None:
         self._record("seg_lifecycle", seg.epoch_id, seg_id=seg.seg_id, plan_id=seg.plan_id,
@@ -457,11 +531,14 @@ class StreamingEngineV3:
 
     def _on_flush(self, event: FlushEvent) -> None:
         with self._lock:
-            self._queued_blend_seg_id = None
+            self._queued_blend = None
             active = self.queue.active
             retry = None
-            if active and event.level == "L2_COMPLIANT_ABORT":
-                key = self._key(active)
+            if event.level == "L2_COMPLIANT_ABORT":
+                self.metrics.l2_attempts += 1
+                self._pending_l2_recovery = True
+                self._l2_epoch = event.new_epoch
+                key = self._key(active) if active else None
                 if key is not None:
                     retry = self.guard.retries.record(*key)
                     self._retry[key] = retry
@@ -469,7 +546,13 @@ class StreamingEngineV3:
                 self.recovery_tier = "S2"
             else:
                 self.recovery_tier = retry.vision_tier if retry else "S1"
-            dropped = self.queue.purge(event.new_epoch, keep_active=event.level == "L0_REPLAN")
+            keep_active = event.level == "L0_REPLAN"
+            dropped = self.queue.purge(event.new_epoch, keep_active=keep_active)
+            # L0 deliberately allows the already dispatched trajectory to finish.
+            self.metrics.ghosts += sum(
+                seg.epoch_id < event.new_epoch and not (keep_active and seg is active)
+                for seg in self.queue.items
+            )
             if active and not self.queue.active:
                 self._idle_since = self.clock()
             for turn in list(self._pending.values()):
@@ -531,11 +614,18 @@ class StreamingEngineV3:
         if turn.accounted:
             return
         if turn.elapsed_s is None:
-            turn.elapsed_s = (self.clock() - turn.started_ns) / 1e9
+            ended_ns = self.clock()
+            turn.elapsed_s = (ended_ns - turn.started_ns) / 1e9
+            turn.span_index = len(self.metrics.infer_spans)
+            self.metrics.infer_spans.append((turn.started_ns, ended_ns, turn.consumed))
             if turn is self.inflight:
                 self.inflight = None
             if not discard:
                 self.deadline.latencies[turn.category].append(turn.elapsed_s * 1000)
+        elif turn.consumed and turn.span_index is not None:
+            # A speculative stream can finish decoding well before its command is accepted.
+            start, end, _ = self.metrics.infer_spans[turn.span_index]
+            self.metrics.infer_spans[turn.span_index] = (start, end, True)
         if not turn.consumed and not discard:
             return
         turn.accounted = True
@@ -596,6 +686,7 @@ class StreamingEngineV3:
         """Ignore late SSE chunks by request identity as well as epoch."""
         with self._lock:
             if turn is not self.inflight or turn.epoch_id != self.guard.epoch_id:
+                self.metrics.late_chunks_ignored += 1
                 return []
             proposed = []
             try:
@@ -625,6 +716,13 @@ class StreamingEngineV3:
     def finish_episode(self) -> None:
         """Account for unfinished and unused predictions without a terminal safety flush."""
         with self._lock:
+            # The goal may become true between ticks. Collect HAL completions without
+            # dispatching the next queued action or inferring success from the goal.
+            active = self.queue.active
+            if active is not None:
+                state = self.hal.get_state()
+                if state.in_flight_cmd is None:
+                    self._settle_finished(active, state, terminal=True)
             for turn in list(self._pending.values()):
                 self._finish_turn(turn, discard=True)
 
@@ -633,7 +731,8 @@ class StreamingEngineV3:
             if turn is self.inflight:
                 self.guard.trigger_flush("L0_REPLAN", "stream_aborted", self.hal.get_state())
 
-    def _settle(self, seg: PlanSegment, success: bool, state: RobotState) -> None:
+    def _settle(self, seg: PlanSegment, success: bool, state: RobotState, reason: str = "",
+                *, terminal: bool = False) -> None:
         for pred in seg.post:
             if pred.kind == "at_goal":
                 goal = list(seg.binding.xyz_m)
@@ -646,6 +745,18 @@ class StreamingEngineV3:
             elif pred.kind == "width_in":
                 success &= pred.params["min"] <= state.gripper_width <= pred.params["max"]
         self.queue.transition(seg, "done" if success else "failed")
+        if seg.tier != "T0_READONLY":
+            self.metrics.exec_spans.append((seg.started_ns, seg.settled_ns))
+            if success and self._pending_l2_recovery and seg.epoch_id >= self._l2_epoch:
+                self.metrics.l2_recovered += 1
+                self._pending_l2_recovery = False
+        self._record_stream(
+            "execution", "settled", seg.epoch_id, seg_id=seg.seg_id, plan_id=seg.plan_id,
+            name=seg.name, tier=seg.tier, outcome=seg.state,
+            reason=reason or ("" if success else f"{seg.name}_failed"),
+            eef_mm=[round(float(x) * 1000, 1) for x in state.eef_pose[:3]],
+            holding=bool(state.is_holding_object), gripper_width_mm=round(state.gripper_width * 1000, 1),
+        )
         self._outcomes[seg.seg_id] = seg.state
         self._idle_since = seg.settled_ns
         if self.context:
@@ -667,13 +778,14 @@ class StreamingEngineV3:
                     self.binder.held_delta_xy = None
             elif not state.is_holding_object or seg.name == "release":
                 self.binder.held_delta_xy = None
-        else:
+        elif not terminal:
             self.guard.trigger_flush("L0_REPLAN", f"{seg.name}_failed", state)
 
     def _bind(self, seg: PlanSegment, state: RobotState) -> bool:
         try:
             seg.binding = self.binder.bind(seg, state)
         except BindingError as exc:
+            self._record("bind_failed", seg.epoch_id, seg_id=seg.seg_id, name=seg.name, reason=str(exc))
             level = "L1_SOFT_HOLD" if str(exc) == "target_moving" else "L0_REPLAN"
             self.guard.trigger_flush(level, str(exc), state)
             return False
@@ -686,11 +798,28 @@ class StreamingEngineV3:
                          registry_version=seg.binding.registry_version, id_conf=seg.binding.id_conf)
         return True
 
-    def _promote_blended(self, active: PlanSegment, nxt: PlanSegment, state: RobotState) -> PlanSegment:
-        self._queued_blend_seg_id = None
-        self._settle(active, True, state)
+    def _record_dispatch(self, seg: PlanSegment, cmd: ActionCommand, result: CommandResult,
+                         *, blended: bool) -> None:
+        epoch = self.guard.epoch_id
+        if (result.status in ("accepted", "blended", "completed")
+                and (seg.epoch_id != epoch or cmd.epoch_id != epoch or result.epoch_id != epoch)):
+            self.metrics.ghosts += 1
+        target = cmd.args.get("target_xyz")
+        self._record_stream(
+            "execution", "dispatched", seg.epoch_id, seg_id=seg.seg_id, plan_id=seg.plan_id,
+            name=seg.name, tier=seg.tier, status=result.status, blended=blended,
+            cmd_epoch=cmd.epoch_id, guard_epoch=epoch,
+            target_xyz_mm=[round(float(x) * 1000, 1) for x in target] if target is not None else None,
+        )
+
+    def _promote_blended(self, active: PlanSegment | None, nxt: PlanSegment, state: RobotState,
+                         cmd: ActionCommand, result: CommandResult) -> PlanSegment:
+        self._queued_blend = None
+        if active is not None:
+            self._settle(active, True, state)
         self.queue.transition(nxt, "committed")
         self.queue.transition(nxt, "active")
+        self._record_dispatch(nxt, cmd, result, blended=True)
         self.metrics.idle_gaps_ms.append(0.0)
         self.metrics.blended_commands += 1
         if self.metrics.ttfa_s is None and nxt.tier != "T0_READONLY":
@@ -703,7 +832,7 @@ class StreamingEngineV3:
         return nxt
 
     def _try_blend_next(self, active: PlanSegment, flight, state: RobotState) -> PlanSegment | None:
-        if (not self._enable_blending or self._queued_blend_seg_id is not None
+        if (not self._enable_blending or self._queued_blend is not None
                 or active.tier != "T1_BLENDABLE" or active.post
                 or len(self.queue) < 2 or state.motion_mode in ("estop", "compliant_retract")):
             return None
@@ -731,22 +860,45 @@ class StreamingEngineV3:
             self.guard.trigger_flush("L1_SOFT_HOLD", "dispatch_error", state)
             raise
         if epoch != self.guard.epoch_id:
+            self._record_dispatch(nxt, cmd, result, blended=True)
             return None
         if result.status == "rejected_stale_epoch" or result.epoch_id != epoch:
+            self._record_dispatch(nxt, cmd, result, blended=True)
             self.metrics.stale_commands += 1
             self.guard.trigger_flush("L0_REPLAN", "dispatch_rejected", state)
             return None
-        if result.status == "blended":
-            if str(result.message).startswith("blended_from:"):
-                return self._promote_blended(active, nxt, state)
-            if result.message == "queued_for_corner_blend":
-                self._queued_blend_seg_id = nxt.seg_id
-                return None
-            return self._promote_blended(active, nxt, state)
-        if result.status == "accepted":
-            return self._promote_blended(active, nxt, state)
+        if result.status == "blended" and result.message == "queued_for_corner_blend":
+            # The HAL accepts now but the physical handoff can be several ticks later.
+            self._queued_blend = (cmd, result)
+            return None
+        if result.status in ("accepted", "blended"):
+            return self._promote_blended(active, nxt, state, cmd, result)
+        self._record_dispatch(nxt, cmd, result, blended=True)
         self.guard.trigger_flush("L0_REPLAN", self._dispatch_reject_reason(result), state)
         return None
+
+    def _settle_finished(self, active: PlanSegment, state: RobotState, *, terminal: bool = False) -> bool:
+        """Poll the active command and any blend that finished between ticks."""
+        queued = self._queued_blend
+        self._queued_blend = None
+        result = self.hal.wait_for_cmd(active.seg_id, timeout_s=0)
+        if result.cmd_id != active.seg_id or result.epoch_id not in (0, active.epoch_id):
+            return False
+        if result.status == "aborted" and result.message == "local_L2":
+            if not terminal:
+                self.guard.trigger_flush("L2_COMPLIANT_ABORT", result.message, state)
+            return False
+        self._settle(active, result.status == "completed", state, result.message, terminal=terminal)
+        if active.state == "failed":
+            return False
+        if queued and self.queue and self.queue.items[0].seg_id == queued[0].cmd_id:
+            nxt = self.queue.items[0]
+            result = self.hal.wait_for_cmd(nxt.seg_id, timeout_s=0)
+            if result.cmd_id == nxt.seg_id and result.epoch_id in (0, nxt.epoch_id):
+                self._promote_blended(None, nxt, state, *queued)
+                self._settle(nxt, result.status == "completed", state, result.message, terminal=terminal)
+                return nxt.state == "done"
+        return True
 
     def tick(self, state: RobotState | None = None) -> PlanSegment | None:
         """Poll completed commands without waiting. Release the next head on this same tick."""
@@ -758,41 +910,17 @@ class StreamingEngineV3:
             if self.guard.check_safety(state, active.to_action_command() if active else None):
                 return None
             flight = state.in_flight_cmd
-            if active and flight and self._queued_blend_seg_id and flight.cmd_id == self._queued_blend_seg_id:
+            queued = self._queued_blend
+            if active and flight and queued and flight.cmd_id == queued[0].cmd_id:
                 nxt = self.queue.items[1] if len(self.queue) >= 2 else None
-                if nxt is not None and nxt.seg_id == self._queued_blend_seg_id:
-                    active = self._promote_blended(active, nxt, state)
+                if nxt is not None and nxt.seg_id == flight.cmd_id:
+                    active = self._promote_blended(active, nxt, state, *queued)
                 else:
-                    self._queued_blend_seg_id = None
+                    self._queued_blend = None
             if active and not flight:
-                queued_id = self._queued_blend_seg_id
-                self._queued_blend_seg_id = None
-                result = self.hal.wait_for_cmd(active.seg_id, timeout_s=0)
-                if result.cmd_id != active.seg_id or result.epoch_id not in (0, active.epoch_id):
-                    return None
-                if result.status == "aborted" and result.message == "local_L2":
-                    self.guard.trigger_flush("L2_COMPLIANT_ABORT", result.message, state)
-                    return None
-                self._settle(active, result.status == "completed", state)
-                if active.state == "failed":
+                if not self._settle_finished(active, state):
                     return None
                 active = None
-                if queued_id and self.queue and self.queue.items[0].seg_id == queued_id:
-                    q_seg = self.queue.items[0]
-                    q_res = self.hal.wait_for_cmd(q_seg.seg_id, timeout_s=0)
-                    if q_res.cmd_id == q_seg.seg_id and q_res.epoch_id in (0, q_seg.epoch_id):
-                        self.queue.transition(q_seg, "committed")
-                        self.queue.transition(q_seg, "active")
-                        self.metrics.idle_gaps_ms.append(0.0)
-                        self.metrics.blended_commands += 1
-                        turn = self._pending.get(q_seg.plan_id)
-                        if turn:
-                            turn.consumed = True
-                            if turn.elapsed_s is not None:
-                                self._finish_turn(turn)
-                        self._settle(q_seg, q_res.status == "completed", state)
-                        if q_seg.state == "failed":
-                            return None
             if active and flight:
                 if active.seg_id != flight.cmd_id:
                     return None
@@ -854,6 +982,7 @@ class StreamingEngineV3:
             except Exception:
                 self.guard.trigger_flush("L1_SOFT_HOLD", "dispatch_error", state)
                 raise
+            self._record_dispatch(seg, cmd, result, blended=result.status == "blended")
             if epoch != self.guard.epoch_id:
                 return None
             if result.status == "rejected_stale_epoch" or result.epoch_id != epoch:
