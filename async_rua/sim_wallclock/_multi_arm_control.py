@@ -8,7 +8,7 @@ from abc import ABC, abstractmethod
 from concurrent.futures import Future, TimeoutError
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Generic, Literal, Mapping, Optional, Sequence, TypeVar
+from typing import Any, Generic, Literal, Mapping, Optional, Sequence, TypeVar
 
 import numpy as np
 
@@ -35,11 +35,14 @@ class _ActiveMotion:
     waypoints_tcp: list[np.ndarray]
     target_rot: np.ndarray
     planned_end_pose: list[float]
-    phase: Literal["traj", "grip", "settle", "wait"] = "traj"
+    phase: Literal["traj", "verify", "pre_grip_settle", "grip", "settle", "wait"] = "traj"
     phase_limit_steps: int = 4
     phase_steps: int = 0
     post_grip: Optional[float] = None
     pre_open: bool = False
+    pre_grip_settle_steps: int = 0
+    segment_speed_scales: list[float] = field(default_factory=list)
+    insert_state: Optional[dict[str, Any]] = None
     seg_idx: int = 0
     seg_progress_steps: int = 0
     segment_steps: list[int] = field(default_factory=list)
@@ -217,7 +220,9 @@ class _MultiArmControl(ABC, Generic[_C]):
                 p.waypoints_tcp = list(np.linspace(p.seg_start_pos, p.waypoints_tcp[-1], count + 1)[1:])
             prev = p.seg_start_pos
             for i, target in enumerate(p.waypoints_tcp):
-                durations[i] = max(durations[i], math.ceil(np.linalg.norm(target - prev) / self._step_distance))
+                scale = p.segment_speed_scales[i] if i < len(p.segment_speed_scales) else 1.0
+                step_dist = max(1e-6, self._step_distance * max(0.05, float(scale)))
+                durations[i] = max(durations[i], math.ceil(np.linalg.norm(target - prev) / step_dist))
                 prev = target
         travel = sum(durations)
         total = max(p.phase_limit_steps + (travel if p.phase == "traj" else 0) for p in plans)
@@ -465,6 +470,15 @@ class _MultiArmControl(ABC, Generic[_C]):
                     p.phase_steps += 1
             self._apply_control_locked(ch, goal)
 
+    def _on_traj_finished_locked(self, ch: _C, p: _ActiveMotion) -> bool:
+        """Optional hook when trajectory waypoints finish; return True if phase transition handled."""
+        return False
+
+    def _on_verify_finished_locked(self, ch: _C, p: _ActiveMotion) -> None:
+        """Optional hook when a 'verify' dwell completes."""
+        p.phase = "settle"
+        p.phase_steps = 0
+
     def _complete_tick_locked(self) -> None:
         """Check measured separation before publishing any successful completions."""
         for ch in self._channels.values():
@@ -500,17 +514,31 @@ class _MultiArmControl(ABC, Generic[_C]):
                 p.seg_progress_steps = 0
                 p.seg_start_pos = ch.prev_tcp_pos.copy()
                 if p.seg_idx == len(p.waypoints_tcp):
-                    p.phase = "settle" if p.post_grip is None else "grip"
-                    if p.post_grip is not None:
-                        ch.grip_goal = p.post_grip
-            elif p.phase != "traj" and p.phase_steps >= p.phase_limit_steps:
+                    if self._on_traj_finished_locked(ch, p):
+                        continue
+                    if p.post_grip is not None and p.pre_grip_settle_steps > 0:
+                        p.phase = "pre_grip_settle"
+                        p.phase_steps = 0
+                    else:
+                        p.phase = "settle" if p.post_grip is None else "grip"
+                        p.phase_steps = 0
+                        if p.post_grip is not None:
+                            ch.grip_goal = p.post_grip
+            elif p.phase == "pre_grip_settle" and p.phase_steps >= p.pre_grip_settle_steps:
+                p.phase = "grip"
+                p.phase_steps = 0
+                if p.post_grip is not None:
+                    ch.grip_goal = p.post_grip
+            elif p.phase == "verify" and p.phase_steps >= p.phase_limit_steps:
+                self._on_verify_finished_locked(ch, p)
+            elif p.phase not in ("traj", "verify", "pre_grip_settle") and p.phase_steps >= p.phase_limit_steps:
                 if not self._is_coupled(ch.arm_id):
                     self._finish_locked(ch, "completed", "motion complete")
                     self._launch_queued_locked(ch)
 
         if group and all(
             (p := self._channels[a].active) is not None
-            and p.phase != "traj"
+            and p.phase not in ("traj", "verify", "pre_grip_settle")
             and p.phase_steps >= p.phase_limit_steps
             for a in group.arm_ids
         ):

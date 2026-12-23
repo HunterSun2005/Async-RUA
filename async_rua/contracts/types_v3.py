@@ -153,7 +153,9 @@ class PlanSegment:
         elif self.name == "place":
             args.update(z_offset_m=wire.get("dz", 10) / 1000, release=bool(wire.get("release", 1)))
         elif self.name == "insert":
-            args["target_xyz"][2] -= wire["depth"] / 1000
+            depth_m = wire["depth"] / 1000
+            args["target_xyz"][2] -= depth_m
+            args["depth_m"] = depth_m
             args["force_limit_n"] = min(150.0, max(1.0, float(wire.get("f", 6))))
         elif self.name == "wait":
             args["duration_s"] = wire["ms"] / 1000

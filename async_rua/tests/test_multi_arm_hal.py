@@ -540,3 +540,89 @@ def test_fr3_arm_base_view_consistent_state_bounds_and_motion(fr3):
     np.testing.assert_allclose(right_local.get_state().eef_pose[:3], [0.38, 0.04, 0.30], atol=1e-6)
     # And in shared world frame (origin=[1.1,-0.3,0.2], axes=diag(-1,-1,1)), [0.38,0.04,0.30] -> [0.72,-0.34,0.50]!
     np.testing.assert_allclose(fr3.get_arm_state("right").eef_pose[:3], [0.72, -0.34, 0.50], atol=1e-6)
+
+
+def test_fr3_compliant_insert_gentle_seat_verify_then_press(fr3):
+    ch = fr3._channels["left"]
+    ch.grip_goal = 0.0  # Holding cover
+    dest = [0.40, -0.30, 0.24]  # world frame; seat_xyz = [0.40, -0.30, 0.277] (depth 25 mm + 12 mm seat clearance)
+    cmd = ActionCommand(
+        "ins-ok", 1, "T2_BARRIER", "compliant_insert", {"target_xyz": dest, "depth_m": 0.025, "verify_steps": 3}
+    )
+    assert fr3.send_motion(cmd).status == "accepted"
+    stages_seen = []
+    verify_z = []
+    for _ in range(120):
+        plan = ch.active
+        if plan is None:
+            break
+        stage = plan.insert_state["stage"]
+        if not stages_seen or stages_seen[-1] != stage:
+            stages_seen.append(stage)
+        if plan.phase == "verify":
+            verify_z.append(fr3._measured_tip("left")[0][2])
+        fr3._step_control_locked(1)
+    assert fr3.wait_for_cmd("ins-ok", 0).status == "completed"
+    assert stages_seen == ["seating", "verifying", "pressing"]
+    assert len(verify_z) == 3 and np.allclose(verify_z, 0.277, atol=1e-4)
+    np.testing.assert_allclose(fr3._measured_tip("left")[0], dest, atol=1e-4)
+
+
+def test_fr3_compliant_insert_aborts_without_pressing_when_misaligned(fr3):
+    ch = fr3._channels["left"]
+    ch.grip_goal = 0.0
+    # Simulate an unrecoverable 8 mm lateral catch at seat height.
+    orig_step = fr3._env.physics_step
+
+    def jammed_step(data):
+        orig_step(data)
+        if ch.active is not None and ch.active.insert_state is not None:
+            data.qpos[ch.arm_qpos][0] += 0.008
+
+    fr3._env.physics_step = jammed_step
+    dest = [0.40, -0.30, 0.24]
+    cmd = ActionCommand(
+        "ins-jam",
+        1,
+        "T2_BARRIER",
+        "compliant_insert",
+        {"target_xyz": dest, "depth_m": 0.025, "verify_steps": 2, "max_seat_retries": 1},
+    )
+    assert fr3.send_motion(cmd).status == "accepted"
+    stages_seen = []
+    min_z = 999.0
+    for _ in range(180):
+        plan = ch.active
+        if plan is None:
+            break
+        stages_seen.append(plan.insert_state["stage"])
+        min_z = min(min_z, fr3._measured_tip("left")[0][2])
+        fr3._step_control_locked(1)
+    res = fr3.wait_for_cmd("ins-jam", 0)
+    assert res.status == "aborted" and "seat_alignment_failed" in res.message
+    assert "pressing" not in stages_seen
+    assert "abort_lift" in stages_seen
+    # Never crushed down to press depth 0.24; stayed at or above seat height 0.277.
+    assert min_z >= 0.276
+
+
+def test_fr3_place_on_settles_before_opening_gripper(fr3):
+    ch = fr3._channels["left"]
+    ch.grip_goal = 0.0
+    cmd = ActionCommand("plc-1", 1, "T2_BARRIER", "place_on", {"target_xyz": [0.40, -0.30, 0.24], "z_offset_m": 0.005})
+    assert fr3.send_motion(cmd).status == "accepted"
+    saw_pre_grip_closed = False
+    saw_grip_open = False
+    for _ in range(120):
+        plan = ch.active
+        if plan is None:
+            break
+        if plan.phase == "pre_grip_settle":
+            assert ch.grip_goal == 0.0
+            saw_pre_grip_closed = True
+        elif plan.phase == "grip":
+            assert ch.grip_goal == 1.0
+            saw_grip_open = True
+        fr3._step_control_locked(1)
+    assert fr3.wait_for_cmd("plc-1", 0).status == "completed"
+    assert saw_pre_grip_closed and saw_grip_open

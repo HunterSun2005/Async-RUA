@@ -762,8 +762,11 @@ class Fr3WorkcellWallClockHAL(_MultiArmControl[_ArmChannel]):
 
         target_rot = self._resolve_target_rot(args, cur_rot)
         waypoints: list[np.ndarray] = []
+        speed_scales: list[float] = []
         post_grip: Optional[float] = None
         pre_open = False
+        pre_grip_settle = 0
+        insert_state: Optional[dict[str, Any]] = None
 
         if name == "move_to":
             dest = clamp(np.asarray(args["target_xyz"], dtype=np.float64))
@@ -801,33 +804,154 @@ class Fr3WorkcellWallClockHAL(_MultiArmControl[_ArmChannel]):
             dest = clamp(np.array([tx, ty, tz + z_off]))
             if math.hypot(cur_tip[0] - dest[0], cur_tip[1] - dest[1]) > 0.025:
                 waypoints.append(clamp(np.array([dest[0], dest[1], max(cur_tip[2], dest[2] + 0.08)])))
+                speed_scales.append(1.0)
+            # Gentle final touchdown + short settle before opening to avoid bounce/slide.
+            touch_above = clamp(np.array([dest[0], dest[1], dest[2] + 0.025]))
+            prev_z = waypoints[-1][2] if waypoints else cur_tip[2]
+            if prev_z > touch_above[2] + 0.005:
+                waypoints.append(touch_above)
+                speed_scales.append(1.0)
             waypoints.append(dest)
-            post_grip = 1.0 if bool(args.get("release", True)) else None
+            speed_scales.append(0.5)
+            do_release = bool(args.get("release", True))
+            post_grip = 1.0 if do_release else None
+            pre_grip_settle = 2 if do_release else 0
         elif name == "compliant_insert":
             if "target_xyz" in args:
                 tx, ty, tz = [float(v) for v in args["target_xyz"]]
             else:
                 tx, ty, tz = float(cur_tip[0]), float(cur_tip[1]), float(cur_tip[2]) + float(args.get("delta_z", -0.02))
             dest = clamp(np.array([tx, ty, tz]))
-            if math.hypot(cur_tip[0] - dest[0], cur_tip[1] - dest[1]) > 0.015:
-                waypoints.append(clamp(np.array([dest[0], dest[1], max(cur_tip[2], dest[2] + 0.08)])))
-            waypoints.append(dest)
+            gentle_seat = bool(args.get("gentle_seat", True))
+            if gentle_seat:
+                # Stage 1 (gentle seat): descend softly to light boss-contact height (~6 mm above
+                # fixture top, where a centered cover seats cleanly while an off-center cover shows
+                # measurable lateral bevel deflection) and verify alignment before full press.
+                raw_offset = float(
+                    args.get("seat_offset_m", float(args.get("depth_m", 0.025)) + 0.012)
+                )
+                seat_offset = float(np.clip(raw_offset, 0.015, 0.060))
+                seat_xyz = clamp(np.array([dest[0], dest[1], dest[2] + seat_offset]))
+                if math.hypot(cur_tip[0] - seat_xyz[0], cur_tip[1] - seat_xyz[1]) > 0.015:
+                    waypoints.append(clamp(np.array([seat_xyz[0], seat_xyz[1], max(cur_tip[2], seat_xyz[2] + 0.06)])))
+                    speed_scales.append(1.0)
+                pre_seat = clamp(np.array([seat_xyz[0], seat_xyz[1], seat_xyz[2] + 0.025]))
+                prev_z = waypoints[-1][2] if waypoints else cur_tip[2]
+                if prev_z > pre_seat[2] + 0.005:
+                    waypoints.append(pre_seat)
+                    speed_scales.append(0.8)
+                waypoints.append(seat_xyz)
+                speed_scales.append(float(args.get("seat_speed_scale", 0.35)))
+                insert_state = {
+                    "stage": "seating",
+                    "dest_xyz": dest.copy(),
+                    "seat_xyz": seat_xyz.copy(),
+                    "press_speed_scale": float(args.get("press_speed_scale", 1.0)),
+                    "verify_steps": max(1, int(args.get("verify_steps", 4))),
+                    "xy_tol_m": float(args.get("seat_xy_tol_m", 0.003)),
+                    "z_tol_m": float(args.get("seat_z_tol_m", 0.010)),
+                    "retries": 0,
+                    "max_retries": max(0, int(args.get("max_seat_retries", 3))),
+                }
+            else:
+                if math.hypot(cur_tip[0] - dest[0], cur_tip[1] - dest[1]) > 0.015:
+                    waypoints.append(clamp(np.array([dest[0], dest[1], max(cur_tip[2], dest[2] + 0.08)])))
+                waypoints.append(dest)
             post_grip = None  # Keep holding/pressing after compliant insertion.
         else:
             raise ValueError(f"Unsupported Fr3Workcell command: {name!r}")
 
         settle = 10 if name == "compliant_insert" else (4 if post_grip is None else (22 if post_grip < 0.5 else 12))
+        end_pos = insert_state["dest_xyz"] if insert_state is not None else waypoints[-1]
         return _ActiveMotion(
             cmd,
             ts,
             cur_tip,
             waypoints,
             target_rot,
-            self._pose7_from(waypoints[-1], target_rot),
+            self._pose7_from(end_pos, target_rot),
             post_grip=post_grip,
             pre_open=pre_open,
+            pre_grip_settle_steps=pre_grip_settle,
+            segment_speed_scales=speed_scales,
+            insert_state=insert_state,
             phase_limit_steps=settle,
         )
+
+    def _on_traj_finished_locked(self, ch: _ArmChannel, p: _ActiveMotion) -> bool:
+        state = p.insert_state
+        if state is None:
+            return False
+        if state["stage"] == "seating":
+            # Stage 2: hold gently at seat height to verify alignment before pressing.
+            state["stage"] = "verifying"
+            p.phase = "verify"
+            p.phase_steps = 0
+            p.phase_limit_steps = int(state["verify_steps"])
+            return True
+        if state["stage"] == "abort_lift":
+            self._finish_locked(ch, "aborted", state.get("abort_reason", "seat_alignment_failed"))
+            return True
+        return False
+
+    def _on_verify_finished_locked(self, ch: _ArmChannel, p: _ActiveMotion) -> None:
+        state = p.insert_state
+        if state is None or state["stage"] != "verifying":
+            return super()._on_verify_finished_locked(ch, p)
+        tip, _ = self._measured_tip(ch.arm_id)
+        seat_xyz = np.asarray(state["seat_xyz"], dtype=np.float64)
+        dest_xyz = np.asarray(state["dest_xyz"], dtype=np.float64)
+        err_xy = tip[:2] - seat_xyz[:2]
+        lat_err = float(math.hypot(err_xy[0], err_xy[1]))
+        z_err = float(tip[2] - seat_xyz[2])
+        holding = self._is_holding(ch)
+        seated_ok = holding and lat_err <= float(state["xy_tol_m"]) and z_err <= float(state["z_tol_m"])
+
+        def _replan(new_waypoints: list[np.ndarray], scales: list[float], next_stage: str, final_settle: int) -> None:
+            state["stage"] = next_stage
+            p.phase = "traj"
+            p.phase_steps = 0
+            p.phase_limit_steps = final_settle
+            p.seg_start_pos = tip.copy()
+            p.waypoints_tcp = [self._clamp_tcp(ch.arm_id, w) for w in new_waypoints]
+            p.segment_speed_scales = scales
+            p.seg_idx = 0
+            p.seg_progress_steps = 0
+            if hasattr(p, "start_rotation"):
+                p.start_rotation(self._measured_tip(ch.arm_id)[1])
+            self._align_plans([p])
+            p.total_est_steps += p.elapsed_steps
+
+        if seated_ok:
+            # Stage 3: seating confirmed — ramp down slowly into controlled press.
+            press_dest = np.array([seat_xyz[0], seat_xyz[1], dest_xyz[2]], dtype=np.float64)
+            _replan([press_dest], [float(state["press_speed_scale"])], "pressing", 10)
+            return
+
+        if holding and int(state["retries"]) < int(state["max_retries"]):
+            retry_idx = int(state["retries"])
+            state["retries"] = retry_idx + 1
+            if lat_err > float(state["xy_tol_m"]):
+                # Relieve edge catch by shifting opposite to measured bevel slip.
+                nudge = np.clip(-0.6 * err_xy, -0.005, 0.005)
+            else:
+                # Caught high with low lateral slip: small alternating X micro-search.
+                nudge = np.array([0.003 if retry_idx % 2 == 0 else -0.003, 0.0], dtype=np.float64)
+            new_seat = self._clamp_tcp(
+                ch.arm_id,
+                np.array([seat_xyz[0] + nudge[0], seat_xyz[1] + nudge[1], seat_xyz[2]], dtype=np.float64),
+            )
+            state["seat_xyz"] = new_seat
+            lift_pt = np.array([tip[0], tip[1], max(tip[2], new_seat[2]) + 0.020], dtype=np.float64)
+            over_pt = np.array([new_seat[0], new_seat[1], new_seat[2] + 0.020], dtype=np.float64)
+            _replan([lift_pt, over_pt, new_seat], [0.8, 0.8, 0.35], "seating", int(state["verify_steps"]))
+            return
+
+        # Alignment never verified: retract gently instead of crushing blindly.
+        reason = "cover_dropped_before_press" if not holding else f"seat_alignment_failed(xy={lat_err*1000:.1f}mm,z={z_err*1000:.1f}mm)"
+        state["abort_reason"] = reason
+        retract_pt = np.array([tip[0], tip[1], tip[2] + 0.020], dtype=np.float64)
+        _replan([retract_pt], [0.8], "abort_lift", 2)
 
     @staticmethod
     def _pose7_from(pos: np.ndarray, rot: np.ndarray) -> list[float]:
