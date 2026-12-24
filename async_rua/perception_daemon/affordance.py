@@ -185,7 +185,7 @@ def compute_affordances(obj: SceneObject, short_id: str = "o1", *,
         if not legacy and contour is not None and len(contour) >= 3:
             polygon = np.asarray(contour)
             min_span = out.obb_size_xy[0] if out.obb_size_xy else float(np.ptp(polygon, axis=0).min())
-            inset = min(0.008, 0.10 * min_span)
+            inset = min(0.004, 0.06 * min_span)
         else:
             polygon = np.array([(x-w/2, y-d/2), (x+w/2, y-d/2), (x+w/2, y+d/2), (x-w/2, y+d/2)])
             inset = 0. if legacy else min(0.004, 0.06 * min(w, d))

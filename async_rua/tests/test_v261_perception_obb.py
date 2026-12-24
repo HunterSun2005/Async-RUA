@@ -87,10 +87,10 @@ def test_measured_contour_height_and_camera_rims():
     for relative, cardinal, u, v in (("front", "east", 1, 0), ("back", "west", -1, 0),
                                      ("right", "north", 0, 1), ("left", "south", 0, -1)):
         assert out.anchors["rim_" + relative] == out.anchors["rim_" + cardinal]
-        assert out.anchors["rim_" + cardinal] == pytest.approx((.4 + u*.052, v*.052, .058))
+        assert out.anchors["rim_" + cardinal] == pytest.approx((.4 + u*.056, v*.056, .058))
     a = 1/math.sqrt(2)
     tilted = compute_affordances(obj, camera_axes=SpatialFrame((a, a), (-a, a)))
-    r = .03 - .008*a
+    r = .03 - .004*a
     assert tilted.anchors["rim_right"] == pytest.approx((.4+r, r, .058))
     assert tilted.anchors["rim_front"] == pytest.approx((.4+r, -r, .058))
     assert tilted.anchors["rim"] == tilted.anchors["rim_nearest"]
@@ -104,7 +104,7 @@ def test_compact_hull_and_upper_lip_from_points_only():
     view = _view(pts, "mug")
     assert 3 <= len(view.contour_xy) <= 32
     out = compute_affordances(_obj("mug"), points=pts)
-    assert out.anchors["rim_east"] == pytest.approx((.442, 0., .064), abs=.001)
+    assert out.anchors["rim_east"] == pytest.approx((.446, 0., .064), abs=.001)
     assert out.grasp_yaw_conf == 0.
     legacy = compute_affordances(_obj("mug"))
     assert legacy.top_z == pytest.approx(.12)
