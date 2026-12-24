@@ -134,6 +134,9 @@ def compute_affordances(obj: SceneObject, short_id: str = "o1", *,
     if len(pts):
         out.points_xyz = compact_points(pts)
         upper_z, rim_top, top = map(float, np.percentile(pts[:, 2], [75, 90, 95]))
+        # Flat tabletop plates (e.g. z~2-4 mm) can have p95 just under SAFE_Z_RANGE[0]=5 mm.
+        if z >= 0.0 and top >= 0.0:
+            top = max(top, 0.0055)
         if out.obb_size_xy is None or out.obb_yaw_rad is None or out.contour_xy is None:
             size, angle, hull = planar_geometry(pts[:, :2])
             if out.obb_size_xy is None:

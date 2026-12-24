@@ -8,7 +8,7 @@ import re
 import subprocess
 from pathlib import Path
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 from .gpu_guard import GPU_FIELDS
 
@@ -133,7 +133,10 @@ def _http(url, body=None):
     request = (
         url if body is None else Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
     )
-    with urlopen(request, timeout=10) as response:
+    host = (urlparse(url).hostname or "").lower()
+    opener = build_opener(ProxyHandler({})) if host in ("127.0.0.1", "localhost", "::1") else None
+    cm = opener.open(request, timeout=10) if opener is not None else urlopen(request, timeout=10)
+    with cm as response:
         return response.read().decode()
 
 
