@@ -11,7 +11,7 @@ from typing import Any, Literal
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from async_rua.context_manager.kv_prompt_v3 import AppendOnlyContextManagerV3
+from async_rua.context_manager.kv_prompt_v3 import AppendOnlyContextManagerV3, RowState
 from async_rua.contracts.interfaces import EventRecorder, RobotHAL
 from async_rua.contracts.types import (
     ActionCommand, CommandResult, FlushEvent, RecordStream, RGBDFrame, RobotState, SceneObject, make_id, now_ns,
@@ -20,7 +20,7 @@ from async_rua.contracts.types_v3 import (
     BoundTarget, CommitConditions, PlanSegment, Predicate, RefSpec, SceneObjectV3, SegState, VisionTier, XYZ,
 )
 from async_rua.flush_guard.epoch_guard_v3 import (
-    EpochFlushGuardV3, PredicateBarrierGate, RetryDecision, commit_ready, parent_ready,
+    EpochFlushGuardV3, PredicateBarrierGate, commit_ready, parent_ready,
 )
 from async_rua.perception_daemon.geometry_3d import back_project_pixels
 from async_rua.perception_daemon.object_registry import ObjectRegistry
@@ -29,6 +29,9 @@ from .action_line_parser import ActionLineParseError, ParsedActionLine, Streamin
 logger = logging.getLogger(__name__)
 Category = Literal["S0", "S1", "S2", "recovery"]
 Registry = ObjectRegistry | Mapping[str, SceneObject] | Sequence[SceneObjectV3]
+GraspSnapshot = tuple[float, float, XYZ, tuple[float, float] | None]
+_CONTAINER_LABELS = ("basket", "caddy", "drawer", "bin", "box", "crate", "tray")
+_COLD_PRIORS_MS = {"S0": 950.0, "S1": 1250.0, "S2": 1450.0, "recovery": 1500.0}
 
 
 class RetryBudgetExceeded(ActionLineParseError):
@@ -44,14 +47,18 @@ class DeadlineTrigger:
     """Nearest-rank rolling quantiles. Remaining samples are per primitive."""
 
     def __init__(self, *, tick_ms: float = 50, jitter_ms: float = 50, commit_ms: float = 30,
-                 initial_ms: float = 770, window: int = 20):
+                 initial_ms: float = 770, window: int = 20,
+                 initial_by_category_ms: Mapping[str, float] | None = None):
         self.margin_ms = tick_ms + jitter_ms + commit_ms
         self.initial_ms = initial_ms
+        self.initial_by_category_ms = dict(initial_by_category_ms or {})
         self.latencies = {key: deque(maxlen=window) for key in ("S0", "S1", "S2", "recovery")}
         self.durations = defaultdict(lambda: deque(maxlen=window))
 
     def latency_p90(self, category: Category) -> float:
-        return _quantile(self.latencies[category], .90) if self.latencies[category] else self.initial_ms
+        if self.latencies[category]:
+            return _quantile(self.latencies[category], .90)
+        return self.initial_by_category_ms.get(category, self.initial_ms)
 
     def remaining_q10(self, seg: PlanSegment, state: RobotState, ts: int) -> float:
         elapsed = (ts - seg.started_ns) / 1e6
@@ -156,7 +163,8 @@ class LateBinder:
                  frames: Mapping[tuple[str, int], RGBDFrame] | None = None,
                  frame_sizes: Mapping[tuple[str, int], tuple[int, int]] | None = None,
                  clock_ns: Callable[[], int] = now_ns,
-                 place_frame: Literal["obj", "tcp"] = "obj"):
+                 place_frame: Literal["obj", "tcp"] = "obj",
+                 enable_container_clearance_guard: bool = True):
         self.registry = registry
         self.aliases = dict(aliases or {})
         self.geometry = geometry if geometry is not None else {}
@@ -164,7 +172,37 @@ class LateBinder:
         self.frame_sizes = frame_sizes if frame_sizes is not None else {}
         self.clock = clock_ns
         self.place_frame: Literal["obj", "tcp"] = place_frame
+        self.enable_container_clearance_guard = enable_container_clearance_guard
+        self._pre_grasp_obj_snapshot: dict[str, GraspSnapshot] = {}
         self.held_delta_xy: tuple[float, float] | None = None
+        self.held_track_id: str | None = None
+        self.held_height_m: float | None = None
+
+    @staticmethod
+    def _snapshot(obj: SceneObject) -> GraspSnapshot:
+        return (*obj.pos_xyz[:2], tuple(obj.bbox_xyz), getattr(obj, "obb_size_xy", None))
+
+    def clear_held(self) -> None:
+        if self.held_track_id:
+            self._pre_grasp_obj_snapshot.pop(self.held_track_id, None)
+        self.held_track_id = self.held_delta_xy = self.held_height_m = None
+
+    @staticmethod
+    def _grasp_yaw(obj: SceneObjectV3) -> float | None:
+        size, yaw = obj.obb_size_xy, obj.obb_yaw_rad
+        if size is None or yaw is None or not all(math.isfinite(v) for v in (*size, yaw)):
+            return None
+        minor, major = sorted(size)
+        # The measured footprint supplies the world Y span. Never infer an angle
+        # from its axis-aligned dimensions.
+        span_y = obj.bbox_xyz[1]
+        if obj.contour_xy:
+            ys = [p[1] for p in obj.contour_xy]
+            span_y = max(ys) - min(ys)
+        if (obj.bbox_xyz[2] <= .055 and major >= 1.35 * max(minor, 1e-4)
+                and 0 < minor <= .068 and (abs(math.sin(yaw)) > .35 or span_y > .074)):
+            return yaw
+        return None
 
     def _object(self, key: str) -> SceneObjectV3:
         track = self.aliases.get(key, key)
@@ -227,7 +265,8 @@ class LateBinder:
         return BoundTarget(bound_xyz, registry_version=frame.frame_seq, bound_ns=ts,
                            geometry_age_ms=max(0, (ts - frame.monotonic_ns) / 1e6))
 
-    def _resolve(self, ref: RefSpec, state: RobotState, ts: int) -> BoundTarget:
+    def _resolve(self, ref: RefSpec, state: RobotState, ts: int,
+                 obj: SceneObjectV3 | None = None) -> BoundTarget:
         if ref.kind == "here":
             return BoundTarget(tuple(state.eef_pose[:3]), bound_ns=ts)
         if ref.kind == "absolute" and ref.xyz_mm is not None:
@@ -249,7 +288,7 @@ class LateBinder:
             if value is not None:
                 return BoundTarget(tuple(value), target_id=ref.geom_id, bound_ns=ts)
         if ref.kind in ("anchor", "offset") and ref.obj_id:
-            obj = self._object(ref.obj_id)
+            obj = obj or self._object(ref.obj_id)
             if ref.anchor in ("rim", "rim_nearest"):
                 rim_pts = [obj.anchors[k] for k in ("rim_north", "rim_south", "rim_east", "rim_west") if k in obj.anchors]
                 xyz = min(rim_pts, key=lambda p: math.dist(p, state.eef_pose[:3])) if rim_pts else obj.anchors.get(ref.anchor)
@@ -257,7 +296,7 @@ class LateBinder:
                 xyz = obj.anchors.get(ref.anchor)
             if xyz is None:
                 z = {"center": obj.pos_xyz[2], "top": obj.top_z, "rim": obj.rim_z,
-                     "grip": max(obj.pos_xyz[2], obj.top_z - 0.025)}.get(ref.anchor)
+                     "grip": max(obj.pos_xyz[2], (obj.top_z or obj.pos_xyz[2]) - 0.025)}.get(ref.anchor)
                 if z is None:
                     raise BindingError("ref_ambiguous")
                 xyz = (*obj.pos_xyz[:2], z)
@@ -272,8 +311,7 @@ class LateBinder:
                     off = Rotation.from_euler("z", obj.grasp_yaw).apply(off)
                 xyz = tuple(xyz + off)
             age = max(obj.age_ms, (ts - obj.last_seen_ns) / 1e6 if obj.last_seen_ns else 0)
-            # Never inject noisy SAM3 PCA grasp_yaw into commands that did not specify yaw/q.
-            return BoundTarget(xyz, None, registry_version=obj.version, id_conf=obj.id_conf,
+            return BoundTarget(xyz, registry_version=obj.version, id_conf=obj.id_conf,
                                bound_ns=ts, target_id=obj.obj_id, geometry_age_ms=age)
         raise BindingError("ref_ambiguous")
 
@@ -281,7 +319,9 @@ class LateBinder:
         if not seg.ref or seg.name == "probe":
             return None
         try:
-            target = self._resolve(seg.ref, state, self.clock())
+            obj = (self._object(seg.ref.obj_id)
+                   if seg.ref.kind in ("anchor", "offset") and seg.ref.obj_id else None)
+            target = self._resolve(seg.ref, state, self.clock(), obj)
         except (ValueError, ZeroDivisionError) as exc:
             raise BindingError("ref_ambiguous") from exc
         c = seg.requirements
@@ -296,6 +336,13 @@ class LateBinder:
             target = replace(target, xyz_m=tuple(x+d/1000 for x, d in zip(target.xyz_m, seg.args["off"])))
         raw_xyz = target.xyz_m
         target = replace(target, raw_xyz_m=raw_xyz)
+        if (self.enable_container_clearance_guard and state.is_holding_object and seg.name == "move"
+                and obj and any(label in obj.label.lower() for label in _CONTAINER_LABELS)
+                and (seg.ref.anchor == "center" or raw_xyz[2] < (obj.top_z or obj.pos_xyz[2]))):
+            top = obj.top_z if obj.top_z is not None else obj.pos_xyz[2] + obj.bbox_xyz[2] / 2
+            z_safe = top + max(.015, .35 * (self.held_height_m or 0.0))
+            if raw_xyz[2] < z_safe:
+                target = replace(target, xyz_m=(*raw_xyz[:2], z_safe))
         if (self.place_frame == "obj" and seg.name in ("carry", "place", "insert")
                 and state.is_holding_object and self.held_delta_xy is not None):
             dx, dy = self.held_delta_xy
@@ -304,6 +351,10 @@ class LateBinder:
         if "yaw" in seg.args:
             yaw = seg.args["yaw"]
             target = replace(target, yaw_rad=math.radians(yaw / 10 if isinstance(yaw, int) else yaw))
+        elif seg.name not in ("approach", "grasp") or "q" in seg.args:
+            target = replace(target, yaw_rad=None)
+        elif obj and not seg.ref.anchor.startswith("rim"):
+            target = replace(target, yaw_rad=self._grasp_yaw(obj))
         if "q" in seg.args:
             target = replace(target, quat_xyzw=seg.args["q"])
         # Always compare true uncompensated object drift so switching into object-centric
@@ -313,6 +364,11 @@ class LateBinder:
             if math.dist(prev_raw, raw_xyz) > c.max_target_shift_m:
                 raise BindingError("target_moving")
         c.required_target_id = target.target_id
+        if obj and seg.name in ("approach", "grasp"):
+            x, y, z = state.eef_pose[:3]
+            if (math.hypot(x - obj.pos_xyz[0], y - obj.pos_xyz[1]) > .12
+                    or z > (obj.top_z or obj.pos_xyz[2]) + .08):
+                self._pre_grasp_obj_snapshot[obj.obj_id] = self._snapshot(obj)
         return target
 
 
@@ -413,7 +469,8 @@ class StreamingTurn:
     images: tuple[bytes | str, ...]
     frame_seqs: dict[str, int]
     messages: list[dict[str, Any]] = field(default_factory=list)
-    positions: dict[str, XYZ] = field(default_factory=dict)
+    positions: dict[str, RowState] = field(default_factory=dict)
+    inflight_grasp_id: str | None = None
     parser: StreamingActionLineAccumulator = field(default_factory=StreamingActionLineAccumulator)
     lines: list[str] = field(default_factory=list)
     elapsed_s: float | None = None
@@ -437,6 +494,7 @@ class StreamingEngineV3:
                  default_min_id_conf: float = 0.45,
                  default_max_geometry_age_ms: float = 500.0,
                  enable_blending: bool = False,
+                 enable_container_clearance_guard: bool = True,
                  blend_window_ms: float = 260.0,
                  blend_radius_m: float = 0.03,
                  approach_goal_tolerance_m: float = 0.022,
@@ -454,17 +512,24 @@ class StreamingEngineV3:
         self._lock = self.guard.dispatch_lock
         self.clock = clock_ns
         self.binder = binder or LateBinder(clock_ns=clock_ns)
+        if not enable_container_clearance_guard:
+            self.binder.enable_container_clearance_guard = False
+        self._pre_grasp_obj_snapshot = self.binder._pre_grasp_obj_snapshot
+        # The initial S2 view may be the last unobstructed observation before grasp.
+        for obj in self._registry_objects():
+            if obj.status != "stale":
+                self._pre_grasp_obj_snapshot.setdefault(obj.obj_id, self.binder._snapshot(obj))
         self.handlers = dict(handlers or {})
         self.queue = PlanQueue(max_depth=queue_max_depth, clock_ns=clock_ns, on_change=self._lifecycle)
         self.gate = PredicateBarrierGate(self.guard)
-        self.deadline = DeadlineTrigger()
+        self.deadline = DeadlineTrigger(initial_by_category_ms=_COLD_PRIORS_MS)
         self.metrics = OverlapMetrics()
         self._pending_l2_recovery = False
         self._l2_epoch = 0
         self.inflight: StreamingTurn | None = None
         self._pending: dict[str, StreamingTurn] = {}
         self._outcomes: dict[str, str] = {}
-        self._retry: dict[tuple[str, str], RetryDecision] = {}
+        self.guard.retries.reset()
         self.recovery_tier: VisionTier = "S1"
         self._start = self._idle_since = self._last_request = clock_ns()
         self._event = ""
@@ -485,14 +550,21 @@ class StreamingEngineV3:
                 logger.exception("%s recorder failed", stream)
 
     def _lifecycle(self, seg: PlanSegment) -> None:
+        if seg.state == "active":
+            key = self._key(seg)
+            if key:
+                self.guard.retries.activate(key)
         self._record("seg_lifecycle", seg.epoch_id, seg_id=seg.seg_id, plan_id=seg.plan_id,
                      name=seg.name, state=seg.state)
 
-    @staticmethod
-    def _key(seg: PlanSegment) -> tuple[str, str] | None:
+    def _key(self, seg: PlanSegment) -> tuple[str, str] | None:
         if seg.ref is None or seg.ref.kind == "here":
             return None
-        return (seg.ref.obj_id or seg.ref.geom_id or str(seg.ref), seg.name)
+        if seg.binding and seg.binding.target_id:
+            return seg.binding.target_id, seg.name
+        if seg.ref.obj_id:
+            return self.binder.aliases.get(seg.ref.obj_id, seg.ref.obj_id), seg.name
+        return (seg.ref.geom_id or str(seg.ref), seg.name)
 
     @staticmethod
     def _dispatch_reject_reason(result) -> str:
@@ -508,17 +580,15 @@ class StreamingEngineV3:
             token = head
         return f"dispatch_rejected:{token}" if token else "dispatch_rejected"
 
-    def _valid_object_summary(self) -> list[str]:
+    def _registry_objects(self) -> Iterable[SceneObject]:
         reg = self.binder.registry
-        objs: Iterable[Any]
         if isinstance(reg, ObjectRegistry):
-            objs = reg.get_objects(now_ts_ns=self.clock())
-        elif isinstance(reg, Mapping):
-            objs = reg.values()
-        else:
-            objs = reg
+            return reg.get_objects(now_ts_ns=self.clock())
+        return reg.values() if isinstance(reg, Mapping) else reg
+
+    def _valid_object_summary(self) -> list[str]:
         out: list[str] = []
-        for obj in objs:
+        for obj in self._registry_objects():
             if getattr(obj, "status", "tracked") == "stale":
                 continue
             sid = getattr(obj, "short_id", None) or getattr(obj, "obj_id", "")
@@ -541,8 +611,7 @@ class StreamingEngineV3:
                 key = self._key(active) if active else None
                 if key is not None:
                     retry = self.guard.retries.record(*key)
-                    self._retry[key] = retry
-            if event.reason == "ref_ambiguous":
+            if event.reason in ("ref_ambiguous", "speculative_done_after_barrier"):
                 self.recovery_tier = "S2"
             else:
                 self.recovery_tier = retry.vision_tier if retry else "S1"
@@ -587,6 +656,7 @@ class StreamingEngineV3:
 
     def begin_turn(self, category: Category = "S0", *, delta_text: str = "",
                    objects: Iterable[SceneObjectV3] = (), predict_next_on: str = "-",
+                   refresh: Sequence[str] = (),
                    images: Sequence[bytes | str] = (), frame_seqs: Mapping[str, int] | None = None,
                    speculative: bool | None = None) -> StreamingTurn:
         with self._lock:
@@ -598,13 +668,16 @@ class StreamingEngineV3:
             turn = StreamingTurn(make_id("p"), self.guard.epoch_id, self._last_request, category,
                                  bool(self.queue) if speculative is None else speculative,
                                  delta_text, tier, tuple(images), dict(frame_seqs or {}))
+            if turn.speculative and self.queue.active and self.queue.active.name == "grasp":
+                turn.inflight_grasp_id = self.queue.active.seg_id
             if self.context:
                 state = self.hal.get_state()
                 flight = state.in_flight_cmd
                 end = (flight.planned_end_pose if flight and self.queue.active
                        and flight.cmd_id == self.queue.active.seg_id else None)
                 delta, turn.positions = self.context.prepare_delta(
-                    objects, self.queue.items, self.horizon_ms(state), predict_next_on, predicted_tcp=end)
+                    objects, self.queue.items, self.horizon_ms(state), predict_next_on,
+                    predicted_tcp=end, refresh=refresh)
                 turn.delta_text = "\n".join(filter(None, (delta, delta_text)))
                 turn.messages = self.context.build_speculative_messages(turn.delta_text, tier, turn.images)
             self.inflight = self._pending[turn.plan_id] = turn
@@ -676,9 +749,8 @@ class StreamingEngineV3:
         elif line.name == "release" or (line.name == "place" and line.args.get("release", 1)):
             seg.post = [Predicate("not_holding")]
         key = self._key(seg)
-        retry = self._retry.get(key) if key is not None else None
-        if retry and not retry.allowed:
-            raise RetryBudgetExceeded(retry.reason)
+        if key and self.guard.retries.exhausted(key):
+            raise RetryBudgetExceeded("REJECT_RETRY_BUDGET")
         self.queue.propose(seg)
         return seg
 
@@ -731,6 +803,32 @@ class StreamingEngineV3:
             if turn is self.inflight:
                 self.guard.trigger_flush("L0_REPLAN", "stream_aborted", self.hal.get_state())
 
+    def _capture_held_geometry(self, seg: PlanSegment, state: RobotState) -> None:
+        self.guard.notify_grasp_settled()
+        target_id = seg.binding.target_id if seg.binding else None
+        snap = self._pre_grasp_obj_snapshot.get(target_id) if target_id else None
+        pre_contact = snap[:2] if snap else None
+        if snap is None and target_id:
+            try:
+                snap = self.binder._snapshot(self.binder._object(target_id))
+            except BindingError:
+                pass
+        self.binder.held_track_id = target_id
+        self.binder.held_delta_xy = None
+        self.binder.held_height_m = None
+        if snap:
+            x, y, bbox, _ = snap
+            dx, dy = x - state.eef_pose[0], y - state.eef_pose[1]
+            limit = min(.08, .5 * max(bbox[:2]) + .015)
+            distance = math.hypot(dx, dy)
+            if math.isfinite(distance):
+                scale = limit / distance if distance > limit else 1.
+                self.binder.held_delta_xy = (dx * scale, dy * scale)
+            self.binder.held_height_m = max(.02, float(bbox[2]))
+        self._record("held_geometry", seg.epoch_id, seg_id=seg.seg_id, target_id=target_id,
+                     pre_contact_center_xy=pre_contact, settled_tcp_xyz=state.eef_pose[:3],
+                     held_delta_xy=self.binder.held_delta_xy, held_height_m=self.binder.held_height_m)
+
     def _settle(self, seg: PlanSegment, success: bool, state: RobotState, reason: str = "",
                 *, terminal: bool = False) -> None:
         for pred in seg.post:
@@ -761,23 +859,15 @@ class StreamingEngineV3:
         self._idle_since = seg.settled_ns
         if self.context:
             self.context.record_settled(seg)
+        if not state.is_holding_object:
+            self.binder.clear_held()
         if success:
             self.deadline.durations[seg.name].append((seg.settled_ns - seg.started_ns) / 1e6)
-            self.guard.retries.reset()
-            self._retry.clear()
-            if seg.name == "grasp" and state.is_holding_object and seg.binding and seg.binding.target_id:
-                try:
-                    obj = self.binder._object(seg.binding.target_id)
-                    dx = float(obj.pos_xyz[0]) - float(state.eef_pose[0])
-                    dy = float(obj.pos_xyz[1]) - float(state.eef_pose[1])
-                    if math.hypot(dx, dy) <= 0.08:
-                        self.binder.held_delta_xy = (dx, dy)
-                    else:
-                        self.binder.held_delta_xy = None
-                except BindingError:
-                    self.binder.held_delta_xy = None
-            elif not state.is_holding_object or seg.name == "release":
-                self.binder.held_delta_xy = None
+            key = self._key(seg)
+            if key:
+                self.guard.retries.reset(key)
+            if seg.name == "grasp" and state.is_holding_object:
+                self._capture_held_geometry(seg, state)
         elif not terminal:
             self.guard.trigger_flush("L0_REPLAN", f"{seg.name}_failed", state)
 
@@ -789,6 +879,11 @@ class StreamingEngineV3:
             level = "L1_SOFT_HOLD" if str(exc) == "target_moving" else "L0_REPLAN"
             self.guard.trigger_flush(level, str(exc), state)
             return False
+        # Late binding may resolve a different short ID to the same physical track.
+        key = self._key(seg)
+        if key and self.guard.retries.exhausted(key):
+            self.guard.trigger_flush("L0_REPLAN", "retry_budget_exceeded", state)
+            return False
         if seg.state == "proposed":
             self.queue.transition(seg, "bound")
             if seg.tier == "T2_BARRIER" or seg.conditioned_on:
@@ -798,6 +893,15 @@ class StreamingEngineV3:
                          registry_version=seg.binding.registry_version, id_conf=seg.binding.id_conf)
         return True
 
+    @staticmethod
+    def _command(seg: PlanSegment) -> ActionCommand:
+        cmd = seg.to_action_command()
+        target = seg.binding
+        if (seg.name == "move" and target and target.raw_xyz_m is not None
+                and target.xyz_m[2] > target.raw_xyz_m[2]):
+            cmd.args.update(stop_on_contact=True, stop_on_force_n=10.0)
+        return cmd
+
     def _record_dispatch(self, seg: PlanSegment, cmd: ActionCommand, result: CommandResult,
                          *, blended: bool) -> None:
         epoch = self.guard.epoch_id
@@ -805,11 +909,16 @@ class StreamingEngineV3:
                 and (seg.epoch_id != epoch or cmd.epoch_id != epoch or result.epoch_id != epoch)):
             self.metrics.ghosts += 1
         target = cmd.args.get("target_xyz")
+        clearance = {}
+        if seg.name == "move" and cmd.args.get("stop_on_contact"):
+            clearance = dict(container_z_clamped=True, orig_z_mm=seg.binding.raw_xyz_m[2] * 1000,
+                             clamped_z_mm=target[2] * 1000)
         self._record_stream(
             "execution", "dispatched", seg.epoch_id, seg_id=seg.seg_id, plan_id=seg.plan_id,
             name=seg.name, tier=seg.tier, status=result.status, blended=blended,
             cmd_epoch=cmd.epoch_id, guard_epoch=epoch,
             target_xyz_mm=[round(float(x) * 1000, 1) for x in target] if target is not None else None,
+            **clearance,
         )
 
     def _promote_blended(self, active: PlanSegment | None, nxt: PlanSegment, state: RobotState,
@@ -845,11 +954,11 @@ class StreamingEngineV3:
                 if len(flight.planned_end_pose) >= 3 else float("inf"))
         if flight.remaining_time_ms > self._blend_window_ms and dist > self._blend_radius_m:
             return None
-        if nxt.binding and not nxt.binding.frozen and not self._bind(nxt, state):
-            return None
         if not commit_ready(nxt, state, epoch, self.clock()) or parent_ready(nxt, self._outcomes) is not True:
             return None
-        cmd = nxt.to_action_command()
+        if nxt.binding and not nxt.binding.frozen and not self._bind(nxt, state):
+            return None
+        cmd = self._command(nxt)
         ok, _reason = self.guard.validate_command(cmd, state)
         if not ok:
             return None
@@ -907,7 +1016,9 @@ class StreamingEngineV3:
                 return None
             state = state or self.hal.get_state()
             active = self.queue.active
-            if self.guard.check_safety(state, active.to_action_command() if active else None):
+            if not state.is_holding_object and not state.in_flight_cmd:
+                self.binder.clear_held()
+            if self.guard.check_safety(state, self._command(active) if active else None):
                 return None
             flight = state.in_flight_cmd
             queued = self._queued_blend
@@ -951,6 +1062,11 @@ class StreamingEngineV3:
             epoch = self.guard.epoch_id
             if seg.state != "bound" or seg.epoch_id != epoch:
                 return None
+            turn = self._pending.get(seg.plan_id)
+            if (seg.name == "release" and turn and not turn.consumed and turn.inflight_grasp_id
+                    and self._outcomes.get(turn.inflight_grasp_id) == "done" and state.is_holding_object):
+                self.guard.trigger_flush("L0_REPLAN", "speculative_release_after_grasp", state)
+                return None
             gated = seg.tier == "T2_BARRIER" or seg.conditioned_on
             if gated and not self.guard.can_release_barrier(state):
                 return None
@@ -967,7 +1083,7 @@ class StreamingEngineV3:
             if gated:
                 if self.gate.try_pop_ready(state, epoch, parent_outcomes=self._outcomes) is not seg:
                     return None
-            cmd = seg.to_action_command()
+            cmd = self._command(seg)
             ok, reason = self.guard.validate_command(cmd, state)
             if not ok:
                 self.guard.trigger_flush("L0_REPLAN", reason, state)

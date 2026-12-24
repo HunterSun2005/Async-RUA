@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import io
 import math
 from dataclasses import replace
@@ -14,7 +15,7 @@ from async_rua.contracts import (
     ActionCommand, CommandResult, InferenceClient, RobotHAL, RobotState,
     TaskEvalResult, TaskSpec, WorldSnapshot, now_ns,
 )
-from async_rua.contracts.types_v3 import PlanSegment
+from async_rua.contracts.types_v3 import PlanSegment, SceneObjectV3
 from async_rua.flush_guard.epoch_guard_v3 import EpochFlushGuardV3
 from async_rua.perception_daemon import PerceptionDaemon
 from async_rua.perception_daemon.affordance import enrich_scene
@@ -47,7 +48,9 @@ class StreamingEpisode:
         self.done = False
         self._done_requested_ns: int | None = None
         self._done_settle_ns: int = 500_000_000
-        self.vision = "S2"
+        self.vision = "S1"
+        self._prompt_held_id: str | None = None
+        self._verify_done_plan_id: str | None = None
         self.steps = self.aborts = 0
         self.replies = []
         self._seen_settled_barriers: set[str] = set()
@@ -60,11 +63,33 @@ class StreamingEpisode:
             primary = frames.get("agentview") or next(iter(frames.values()), None)
             s_frame = frame_from_calibration(primary.calibration) if primary is not None else LIBERO_FRAME
             self.scene = annotate_relations(
-                enrich_scene(objects, ids=self.ids, tcp_xyz=state.eef_pose[:3]),
+                enrich_scene(objects, ids=self.ids, tcp_xyz=state.eef_pose[:3], frame=primary),
                 frame=s_frame,
             )
             self.binder.registry = self.scene
         return state
+
+    def _prompt_scene(self, state: RobotState) -> tuple[list[SceneObjectV3], list[str]]:
+        """Overlay proprioception without changing the registry used for binding."""
+        held_id = self.engine.binder.held_track_id if state.is_holding_object else None
+        previous = self._prompt_held_id
+        self._prompt_held_id = held_id
+        refresh = [o.short_id for o in self.scene
+                   if previous != held_id and o.obj_id in (previous, held_id)]
+        return [replace(o, status="held") if o.obj_id == held_id else o for o in self.scene], refresh
+
+    async def _wait_for_recovery(self) -> None:
+        wait = getattr(self.perception, "wait_for_keyframe", None)
+        if callable(wait):
+            if inspect.iscoroutinefunction(wait):
+                await wait(timeout_s=1.2)
+            else:
+                await asyncio.to_thread(wait, timeout_s=1.2)
+            return
+        # Older perception sources can only signal an updated scene timestamp.
+        until = now_ns() + 350_000_000
+        while now_ns() < until and self.perception.latest_perception_ns == self.scene_ns:
+            await asyncio.sleep(.02)
 
     @staticmethod
     def _encode_resized_jpeg(frame, size: int) -> bytes:
@@ -151,14 +176,21 @@ class StreamingEpisode:
             getattr(s, "name", "") == "insert" and getattr(s, "state", "") == "done"
             for s in getattr(self.engine, "_settled_history", ())
         ) or any(
-            rcr.split()[1] == "insert"
+            rcr.split()[1:] == ["insert", "done"]
             for rcr in (self.engine.context.get_rcr_lines() if getattr(self, "engine", None) and self.engine.context else ())
-            if len(rcr.split()) == 3
         )
-        if state.is_holding_object and not (press_hold_task and insert_settled):
+        reason = None
+        if state.is_holding_object:
+            if not (press_hold_task and insert_settled):
+                reason = "done_while_holding"
+        elif seg.plan_id == self._verify_done_plan_id:
+            # Only the prediction made before this barrier settled needs verification.
+            self._verify_done_plan_id = None
+            reason = "speculative_done_after_barrier"
+        if reason:
             self.recorder.record("scheduler", "done_guard_rejected", seg.epoch_id,
-                                 dict(seg_id=seg.seg_id, plan_id=seg.plan_id, reason="done_while_holding"))
-            self.guard.trigger_flush("L0_REPLAN", "done_while_holding", state)
+                                 dict(seg_id=seg.seg_id, plan_id=seg.plan_id, reason=reason))
+            self.guard.trigger_flush("L0_REPLAN", reason, state)
             return CommandResult(cmd.cmd_id, cmd.epoch_id, "noop")
         if self._done_requested_ns is None:
             self._done_requested_ns = now_ns()
@@ -282,7 +314,10 @@ class StreamingEpisode:
         perception_seed_s = (now_ns() - start) / 1e9
         self._refresh()
         images, initial_seqs = self._images("S2", initial=True)
-        context = AppendOnlyContextManagerV3(self.task.instruction, self.scene, images)
+        sam3_mode = self.cfg.perception_backend == "sam3"
+        min_id_conf = 0.30 if sam3_mode else 0.45
+        context = AppendOnlyContextManagerV3(self.task.instruction, self.scene, images,
+                                             min_id_conf=min_id_conf)
         prefix_hash = context.get_static_prefix_hash()
         prefix_intact = True
         self._record_bootstrap(context, seeded, perception_seed_s)
@@ -297,12 +332,11 @@ class StreamingEpisode:
             # grasp/place on the calibrated HAL send_motion controller so LIBERO descents
             # do not stall at 0.03 m/s or false-abort on normal rim contact.
             handlers.update(dict.fromkeys(("arc", "push_pull", "insert"), dispatch_local))
-        sam3_mode = self.cfg.perception_backend == "sam3"
         blend_enabled = mode == "async_m2" and self.cfg.hal_backend in ("libero", "mujoco")
         self.engine = engine = StreamingEngineV3(
             self.hal, guard=self.guard, context=context, binder=self.binder, recorder=self.recorder,
             handlers=handlers, clock_ns=now_ns,
-            default_min_id_conf=0.30 if sam3_mode else 0.45,
+            default_min_id_conf=min_id_conf,
             default_max_geometry_age_ms=5000.0 if sam3_mode else 500.0,
             enable_blending=blend_enabled,
             queue_max_depth=4,
@@ -370,18 +404,17 @@ class StreamingEpisode:
                     ref_ambiguous_recovery = bool(
                         recovery and last_flush is not None and last_flush.reason == "ref_ambiguous"
                     )
-                    if ref_ambiguous_recovery and sam3_mode:
-                        # Give the flush-requested SAM3 keyframe a short window to land so
-                        # newly detected objects enter the scene table before re-planning.
-                        prev_ns = self.scene_ns
-                        wait_until = now_ns() + 350_000_000
-                        while now_ns() < wait_until and self.perception.latest_perception_ns == prev_ns:
-                            await asyncio.sleep(.02)
+                    if recovery:
+                        await self._wait_for_recovery()
+                        if (self.guard.estop_latched or now_ns() >= deadline
+                                or last_flush is not self.guard.last_flush_event):
+                            continue
                     state = self._refresh()
+                    scene, refresh = self._prompt_scene(state)
                     images, seqs = self._images(tier)
                     if not self.steps:
                         seqs = {**initial_seqs, **seqs}
-                    snap = WorldSnapshot(state.monotonic_ns, self.guard.epoch_id, {}, self.scene,
+                    snap = WorldSnapshot(state.monotonic_ns, self.guard.epoch_id, {}, scene,
                                          state.eef_pose, state.gripper_width, state.wrench_6d,
                                          state.in_flight_cmd, is_holding_object=state.is_holding_object,
                                          eef_speed_mps=state.eef_speed_mps)
@@ -396,8 +429,12 @@ class StreamingEpisode:
                         )
                         delta += f" valid_ids=[{valid}]"
                     prefix_intact = prefix_intact and context.get_static_prefix_hash() == prefix_hash
-                    turn = engine.begin_turn(category, objects=self.scene, delta_text=delta,
+                    turn = engine.begin_turn(category, objects=scene, refresh=refresh, delta_text=delta,
                                              images=images, frame_seqs=seqs)
+                    active = engine.queue.active
+                    if (turn.speculative and state.is_holding_object and active
+                            and active.name in ("place", "release")):
+                        self._verify_done_plan_id = turn.plan_id
                     self.vision = "S0"
                     last_epoch = turn.epoch_id
                     self.steps += 1

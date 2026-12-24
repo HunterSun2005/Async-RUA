@@ -106,6 +106,10 @@ CORNER_BLEND_REM_MS: float = 280.0
 GRIPPER_CLOSE_MAX_STEPS: int = 20
 GRIPPER_OPEN_MAX_STEPS: int = 16
 GRIPPER_MIN_STEPS: int = 3
+PREOPEN_MAX_STEPS = 8
+PLACE_DWELL_STEPS = 2
+PLACE_TOUCHDOWN_M = 0.025
+PLACE_TOUCHDOWN_MPS = 0.08
 SETTLE_MAX_STEPS: int = 6
 CMD_HISTORY_MAX_ENTRIES: int = 512
 CMD_HISTORY_KEEP_ENTRIES: int = 256
@@ -143,6 +147,7 @@ GIVE_WAY_M: float = 0.04
 GIVE_WAY_SPEED_MPS: float = 0.10
 #: Consecutive straining ticks during a motion before it is aborted (runaway-strain guard).
 STRAIN_ABORT_STEPS: int = 2
+FREE_SPACE_STRAIN_ABORT_STEPS = 4
 #: Minimum measured reaction force (N) for a wrench-normal directed compliant retract.
 RETRACT_MIN_WRENCH_N: float = 2.0
 
@@ -490,6 +495,69 @@ class _SmoothPoseTrajectory:
         return _make_pose4x4(_clamp_libero_xyz(pos), rot), vel, ang_vel
 
 
+class _PlaceTrajectory(_SmoothPoseTrajectory):
+    """Decelerate into the last 25 mm without a stop/restart at the waypoint."""
+
+    def __init__(
+        self, start: np.ndarray, dest: np.ndarray, rot0: np.ndarray, rot1: np.ndarray, speed_mps: float
+    ) -> None:
+        waypoints = [start]
+        if start[2] > dest[2] + PLACE_TOUCHDOWN_M:
+            touch = dest + np.array([0.0, 0.0, PLACE_TOUCHDOWN_M])
+            # Round the lateral turn above the slow zone, leaving the final leg vertical.
+            if start[2] > touch[2] + 0.01 and np.linalg.norm(start[:2] - dest[:2]) > 1e-4:
+                waypoints.append(touch + np.array([0.0, 0.0, 0.01]))
+            waypoints.append(touch)
+        waypoints.append(dest)
+        super().__init__(waypoints, rot0, rot1, speed_mps=speed_mps, use_tail=False)
+        slow = min(self.speed_mps, PLACE_TOUCHDOWN_MPS)
+        upper = self.total_len - PLACE_TOUCHDOWN_M if len(waypoints) > 2 else 0.0
+        fast = self.speed_mps
+        # Fit the three velocity ramps and dwell into the old 0.12 m/s
+        # trapezoid's tick budget when possible. Never speed up touchdown.
+        ramp = LIBERO_CONTROL_DT
+        if upper > 0:
+            old_duration = float(np.linalg.norm(dest - start)) / 0.12 + 0.15
+            travel = upper / fast + PLACE_TOUCHDOWN_M / slow
+            ticks = max(math.ceil(old_duration / ramp - 1e-9) - PLACE_DWELL_STEPS,
+                        math.ceil(travel / ramp - 1e-9))
+            spare = ticks * ramp - travel
+            if spare > 1e-9:
+                ramp = min(ramp, spare / (1.5 - 0.5 * slow / fast))
+        self._ramps: list[tuple[float, float, float, float]] = []
+        t = s = v = 0.0
+
+        def add(duration: float, end_speed: float) -> None:
+            nonlocal t, s, v
+            if duration > 0:
+                self._ramps.append((t, s, v, (end_speed - v) / duration))
+                s += (v + end_speed) * duration / 2
+                t += duration
+                v = end_speed
+
+        overhead = (fast + slow / 2) * ramp
+        if upper >= overhead:
+            add(ramp, fast)
+            add((upper - overhead) / fast, fast)
+            add(ramp, slow)
+        else:
+            add(min(ramp, self.total_len / slow), slow)
+        tail = min(ramp, self.total_len / slow)
+        add((self.total_len - s) / slow - tail / 2, slow)
+        add(tail, 0.0)
+        self.lin_duration_s = t
+        self.duration_s = max(t, self._rot_angle / ARM_TURN_RAD_S, LIBERO_CONTROL_DT)
+
+    def _arc_s_and_ds(self, t: float) -> tuple[float, float]:
+        if t >= self.lin_duration_s:
+            return self.total_len, 0.0
+        for start, s, v, accel in reversed(self._ramps):
+            if t >= start:
+                dt = t - start
+                return s + dt * (v + accel * dt / 2), v + accel * dt
+        return 0.0, 0.0
+
+
 # ----------------------------------------------------------------------
 # Camera Calibration & RGBDFrame Construction Helpers
 # ----------------------------------------------------------------------
@@ -640,7 +708,7 @@ class _ActiveExecution:
     cmd: ActionCommand
     started_ns: int
     sim_start_s: float
-    phase: str  # "traj", "gripper_close", "gripper_open", "wait"
+    phase: str  # preopen, traj, soft_touchdown, gripper_close, gripper_open, wait
     traj: Optional[_SmoothPoseTrajectory] = None
     phase_start_sim_s: float = 0.0
     phase_duration_s: float = 0.0
@@ -653,7 +721,6 @@ class _ActiveExecution:
     compliant_mode: bool = False
     force_limit_n: float = 5.0
     settle_steps: int = 0
-    need_preopen_before_descend: bool = False
     # v1.5 per-step dynamics guard bookkeeping (fresh per motion => reset on new motion / blend).
     plan_target_xyz: Optional[np.ndarray] = None
     plan_move_xyz: Optional[np.ndarray] = None
@@ -664,6 +731,15 @@ class _ActiveExecution:
     max_lag_m: float = 0.0
     pending_target: Optional[np.ndarray] = None
     local: Optional[LocalMotion] = None
+
+    @property
+    def guarded_descent(self) -> bool:
+        return (
+            self.cmd.name == "move_to"
+            and bool(self.cmd.args.get("stop_on_contact"))
+            and self.traj is not None
+            and self.traj.pts[-1, 2] < self.traj.pts[0, 2]
+        )
 
 
 # ----------------------------------------------------------------------
@@ -828,6 +904,7 @@ class LiberoRuaHarnessAdapter:
         self._joint_pos: list[float] = []
         self._joint_vel: list[float] = []
         self._wrench_6d: list[float] = [0.0] * 6
+        self._contact_force_n = 0.0
         self._force_sample_sim_ns: Optional[int] = None
         self._raw_ft_wrench_6d: np.ndarray = np.zeros(6, dtype=np.float64)
         self._ft_bias_6d: np.ndarray = np.zeros(6, dtype=np.float64)
@@ -1462,7 +1539,12 @@ class LiberoRuaHarnessAdapter:
                 active.strain_steps += 1
             else:
                 active.strain_steps = 0
-            if active.strain_steps >= STRAIN_ABORT_STEPS:
+            free_space = (
+                active.cmd.tier == "T1_BLENDABLE"
+                and active.cmd.name in ("approach_object", "move_to", "transport_to")
+                and self._contact_force_n < 10.0
+            )
+            if active.strain_steps >= (FREE_SPACE_STRAIN_ABORT_STEPS if free_space else STRAIN_ABORT_STEPS):
                 self._guard_abort_locked(
                     GUARD_MSG_STRAIN,
                     give_way=True,
@@ -2194,7 +2276,11 @@ class LiberoRuaHarnessAdapter:
             h = self._hold_pose_4x4.copy()
             return h, h, h, None
 
-        if active.phase == "wait":
+        if active.phase == "preopen":
+            h = self._hold_pose_4x4.copy()
+            return h, h, h, 1.0
+
+        if active.phase in ("wait", "soft_touchdown"):
             h = self._hold_pose_4x4.copy()
             return h, h, h, None
 
@@ -2244,11 +2330,6 @@ class LiberoRuaHarnessAdapter:
                 )
                 self._last_blend_handoff_gap_ms = 0.0
 
-            grip_open: Optional[float] = None
-            if active.need_preopen_before_descend:
-                grip_open = 1.0
-                active.need_preopen_before_descend = False
-
             # v1.5 elbow-room slowdown: advance trajectory time by scale*dt per 20 Hz tick by
             # shifting phase_start (keeps every elapsed-time consumer consistent).
             speed_scale = self._update_elbow_speed_scale_locked()
@@ -2276,7 +2357,7 @@ class LiberoRuaHarnessAdapter:
                     active.plan_move_xyz = np.asarray(step.delta_xyz)
                     active.plan_settling = step.stopped
                     self._hold_pose_4x4 = target.copy()
-                    return pose, target, target, grip_open
+                    return pose, target, target, None
             elapsed_prev = max(0.0, sim_t - active.phase_start_sim_s)
 
             if elapsed_prev >= active.traj.duration_s - 1e-9:
@@ -2286,7 +2367,7 @@ class LiberoRuaHarnessAdapter:
                 active.plan_target_xyz = end_p[:3, 3].copy()
                 active.plan_move_xyz = np.zeros(3, dtype=np.float64)
                 active.plan_settling = True
-                return end_p, end_p, end_p, grip_open
+                return end_p, end_p, end_p, None
 
             step_s = dt
             if speed_scale < 1.0 - 1e-9:
@@ -2308,7 +2389,7 @@ class LiberoRuaHarnessAdapter:
             else:
                 self._motion_mode = "moving"
 
-            return prev_pose, target_pose, next_pose, grip_open
+            return prev_pose, target_pose, next_pose, None
 
         if active.phase in ("gripper_close", "gripper_open"):
             grip_open = None
@@ -2346,7 +2427,37 @@ class LiberoRuaHarnessAdapter:
                 self._finish_active_cmd_locked("completed", "wait finished")
             return
 
+        if active.phase == "preopen":
+            active.gripper_steps += 1
+            if self._gripper_width >= 0.072 or active.gripper_steps >= PREOPEN_MAX_STEPS:
+                active.prior_duration_s = sim_t - active.phase_start_sim_s
+                active.phase = "traj"
+                active.phase_start_sim_s = sim_t
+                active.gripper_steps = 0
+            return
+
+        if active.phase == "soft_touchdown":
+            active.settle_steps += 1
+            if self._eef_speed_mps <= TIER2_BARRIER_MAX_SPEED_MPS or active.settle_steps >= SETTLE_MAX_STEPS:
+                self._finish_active_cmd_locked("completed", "soft_touchdown")
+            return
+
         if active.phase == "traj" and active.traj is not None:
+            if (
+                active.guarded_descent
+                and self._contact_force_n > float(active.cmd.args.get("stop_on_force_n", 10.0))
+            ):
+                # Brake at the measured TCP, not the deeper commanded pose.
+                self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
+                self._preempt_clear_integral = True
+                active.phase = "soft_touchdown"
+                active.prior_duration_s = sim_t - active.sim_start_s
+                active.phase_start_sim_s = sim_t
+                active.phase_duration_s = SETTLE_MAX_STEPS * self._control_dt
+                active.planned_end_pose = list(self._eef_pose)
+                active.settle_steps = 0
+                return
+
             # v1.5 per-step Arm.follow-equivalent guards: strain -> elbow stretch -> tracking-lag BLOCKED.
             if self._run_dynamics_guards_locked(active):
                 return
@@ -2378,7 +2489,7 @@ class LiberoRuaHarnessAdapter:
                 if not local or not local.finished:
                     self._hold_pose_4x4 = active.traj.end_pose_4x4.copy()
                 if active.post_traj_action == "grasp_close":
-                    active.prior_duration_s = active.traj.duration_s
+                    active.prior_duration_s += active.traj.duration_s
                     active.phase = "gripper_close"
                     active.phase_start_sim_s = sim_t
                     active.phase_duration_s = GRIPPER_CLOSE_MAX_STEPS * self._control_dt
@@ -2387,7 +2498,12 @@ class LiberoRuaHarnessAdapter:
                     active.traj = None
                     return
                 if active.post_traj_action == "place_release":
-                    active.prior_duration_s = active.traj.duration_s
+                    # The arrival tick is not a full stationary tick.
+                    if active.plan_settling:
+                        active.settle_steps += 1
+                    if active.settle_steps < PLACE_DWELL_STEPS:
+                        return
+                    active.prior_duration_s = sim_t - active.sim_start_s
                     active.phase = "gripper_open"
                     active.phase_start_sim_s = sim_t
                     active.phase_duration_s = GRIPPER_OPEN_MAX_STEPS * self._control_dt
@@ -2648,7 +2764,7 @@ class LiberoRuaHarnessAdapter:
             # Keep injected fault-test wrenches intact.
             if (
                 self._active_exec is not None
-                and self._active_exec.phase in ("gripper_close", "gripper_open")
+                and self._active_exec.phase in ("preopen", "gripper_close", "gripper_open")
                 and now_ns() >= self._injected_wrench_until_ns
             ):
                 self._wrench_6d = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
@@ -2847,9 +2963,9 @@ class LiberoRuaHarnessAdapter:
                 except Exception:
                     torque_ratio = 0.0
 
-        with self._lock:
-            self._strain_detected = bool(strain_detected)
-
+        # Keep measured contact separate from the synthetic strain floor
+        # published to the external safety guard.
+        contact = wrench[:3].copy()
         est_strain_f = 0.0
         if strain_detected:
             est_strain_f = max(STRAIN_FORCE_N, 15.0 * max(1.0, torque_ratio))
@@ -2871,6 +2987,9 @@ class LiberoRuaHarnessAdapter:
         with self._lock:
             if ts < self._injected_wrench_until_ns:
                 wrench = wrench + self._injected_wrench_6d
+                contact += self._injected_wrench_6d[:3]
+            self._strain_detected = bool(strain_detected)
+            self._contact_force_n = float(np.linalg.norm(contact))
 
         return wrench
 
@@ -2971,14 +3090,18 @@ class LiberoRuaHarnessAdapter:
         sim_t = self._sim_time_s
         elapsed_phase = max(0.0, sim_t - active.phase_start_sim_s)
 
-        if active.phase == "traj" and active.traj is not None:
-            rem_traj = max(0.0, active.traj.duration_s - elapsed_phase)
+        if active.phase in ("preopen", "traj") and active.traj is not None:
+            preopen_s = PREOPEN_MAX_STEPS * self._control_dt if active.phase == "preopen" else 0.0
+            traj_s = preopen_s + active.traj.duration_s
+            rem_traj = max(0.0, traj_s - elapsed_phase)
             extra_s = 0.0
             if active.post_traj_action == "grasp_close":
                 extra_s = GRIPPER_CLOSE_MAX_STEPS * self._control_dt
             elif active.post_traj_action == "place_release":
                 extra_s = GRIPPER_OPEN_MAX_STEPS * self._control_dt
-            total_s = max(active.traj.duration_s + extra_s, 1e-6)
+                rem_traj += (PLACE_DWELL_STEPS - active.settle_steps) * self._control_dt
+                traj_s += PLACE_DWELL_STEPS * self._control_dt
+            total_s = max(active.prior_duration_s + traj_s + extra_s, 1e-6)
             rem_total_s = rem_traj + extra_s
             prog = float(np.clip((total_s - rem_total_s) / total_s, 0.0, 1.0))
         else:
@@ -3054,7 +3177,7 @@ class LiberoRuaHarnessAdapter:
                 return CommandResult(cmd.cmd_id, cmd.epoch_id, "rejected_barrier", "invalid tier or goal")
             result = self._dispatch_motion(base)
             active = self._active_exec
-            if result.status == "accepted" and active is not None and active.phase == "traj":
+            if result.status == "accepted" and active is not None and active.phase in ("preopen", "traj"):
                 active.cmd = cmd
                 active.local = local
                 self._latest_state = self._build_robot_state_locked(now_ns())
@@ -3108,6 +3231,14 @@ class LiberoRuaHarnessAdapter:
             else (self._workspace_bounds if self._clock_mode == "wallclock_realtime" else None)
         )
         ok, err_msg = validate_primitive_args(cmd.name, cmd.args, move_bounds=eff_move_bounds)
+        if ok and cmd.name == "move_to" and cmd.args.get("stop_on_contact"):
+            try:
+                limit = float(cmd.args.get("stop_on_force_n", 10.0))
+                ok = math.isfinite(limit) and limit > 0
+            except (ValueError, TypeError, OverflowError):
+                ok = False
+            if not ok:
+                err_msg = "stop_on_force_n must be finite and positive"
         if not ok:
             with self._lock:
                 res = CommandResult(
@@ -3446,20 +3577,20 @@ class LiberoRuaHarnessAdapter:
                         use_tail=False,
                         standard_trapezoid=True,
                     )
+                    preopen = not self._is_holding and self._gripper_width < 0.070
+                    if preopen:
+                        self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
                     self._active_exec = _ActiveExecution(
                         cmd=cmd,
                         started_ns=ts,
                         sim_start_s=self._sim_time_s,
-                        phase="traj",
+                        phase="preopen" if preopen else "traj",
                         traj=traj,
                         phase_start_sim_s=self._sim_time_s,
                         phase_duration_s=traj.duration_s,
                         planned_end_pose=end_pose,
                         gripper_target_opening=target_opening,
                         post_traj_action="grasp_close",
-                        need_preopen_before_descend=(
-                            not self._is_holding and self._gripper_width < 0.070
-                        ),
                     )
                 else:
                     self._hold_pose_4x4 = self._tcp_pose_4x4.copy()
@@ -3515,18 +3646,15 @@ class LiberoRuaHarnessAdapter:
                 do_release = bool(args.get("release", True))
                 width_m = float(args.get("width_m", MAX_PANDA_GRIPPER_WIDTH))
                 target_opening = float(np.clip(width_m / MAX_PANDA_GRIPPER_WIDTH, 0.0, 1.0))
-                speed_mps = float(args.get("speed_mps", 0.12))
+                speed_mps = float(args.get("speed_mps", 0.14 if do_release else 0.12))
                 dest = _clamp_libero_xyz(np.array([tx, ty, tz + z_off], dtype=np.float64))
                 end_pose = _pose4x4_to_7d(_make_pose4x4(dest, target_rot))
-                traj = _SmoothPoseTrajectory(
-                    waypoints=[cur_pos, dest],
-                    rot0=cur_rot,
-                    rot1=target_rot,
-                    v0=np.zeros(3, dtype=np.float64),
-                    speed_mps=speed_mps,
-                    use_tail=False,
-                    standard_trapezoid=True,
-                )
+                if do_release and cur_pos[2] > dest[2]:
+                    traj = _PlaceTrajectory(cur_pos, dest, cur_rot, target_rot, speed_mps)
+                else:
+                    traj = _SmoothPoseTrajectory(
+                        [cur_pos, dest], cur_rot, target_rot, speed_mps=speed_mps, use_tail=False,
+                    )
                 self._active_exec = _ActiveExecution(
                     cmd=cmd,
                     started_ns=ts,
@@ -3599,6 +3727,9 @@ class LiberoRuaHarnessAdapter:
 
     def _should_blend_now_locked(self, active: _ActiveExecution, next_cmd: ActionCommand) -> bool:
         if active.cmd.tier != "T1_BLENDABLE" or active.phase != "traj" or active.traj is None:
+            return False
+        # Keep monitoring contact all the way to the surface before handing off.
+        if active.guarded_descent:
             return False
         blend_zone = max(
             float(active.cmd.blend_radius_m),

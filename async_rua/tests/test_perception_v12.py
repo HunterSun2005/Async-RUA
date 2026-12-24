@@ -39,6 +39,7 @@ from async_rua.perception_daemon import (
     ON_ROBOT,
     ROBOT_SCORE,
     ColorDepthSegmenter,
+    PerceptionConfig,
     PerceptionDaemon,
     Sam3Segmenter,
     back_project_mask,
@@ -507,8 +508,11 @@ def test_sam3_parallel_multicamera_speedup_and_fusion() -> None:
         # 1. Parallel (default for segmenter_backend="sam3")
         par_daemon = PerceptionDaemon(
             hal,
-            segmenter_backend="sam3",
-            sam3_url=srv.url,
+            config=PerceptionConfig(
+                segmenter_backend="sam3",
+                sam3_url=srv.url,
+                seed_agentview_only=False,
+            ),
             expected_labels=["red_cube", "blue_zone"],
         )
         assert par_daemon.parallel_cameras is True
@@ -526,9 +530,12 @@ def test_sam3_parallel_multicamera_speedup_and_fusion() -> None:
         # 2. Sequential baseline (`parallel_cameras=False`)
         seq_daemon = PerceptionDaemon(
             hal,
-            segmenter_backend="sam3",
-            sam3_url=srv.url,
-            parallel_cameras=False,
+            config=PerceptionConfig(
+                segmenter_backend="sam3",
+                sam3_url=srv.url,
+                parallel_cameras=False,
+                seed_agentview_only=False,
+            ),
             expected_labels=["red_cube", "blue_zone"],
         )
         assert seq_daemon.parallel_cameras is False

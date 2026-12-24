@@ -43,6 +43,10 @@ G0_LIMITS_V26 = {
 }
 
 _DEFAULT_DZ = {"approach": 80, "carry": 100, "place": 10, "lift": 120}
+_G0_PROFILES = ("legacy", "v26", "v27_strict")
+_PIXEL_TOLERANCE = 5
+_CAMERA_RIMS = ("rim_front", "rim_back", "rim_left", "rim_right")
+_CARDINAL_RIMS = ("rim_north", "rim_south", "rim_east", "rim_west")
 
 
 def _rows(source):
@@ -128,10 +132,10 @@ def _relative_error(a, b, row):
         return 1e6 if a.ref != b.ref else _relative_error(a, b, {})
 
 
-def _geometry_pair(a, b, row):
+def _geometry_pair(a, b, row, *, strict=False):
     """Return the scoring error and the bound-only error from one binding pass."""
     if b and any(row.get(k) is not None for k in ("objects", "scene_objects", "geometry", "eef_pose", "pixel_hits")):
-        left, right = _bound_position(a, row), _bound_position(b, row)
+        left, right = (_bound_position(action, row, strict=strict) for action in (a, b))
         if left is not None and right is not None:
             error = 100 * math.dist(left, right)
             if math.isfinite(error):
@@ -153,15 +157,19 @@ def _f1(pairs):
     return statistics.mean(scores)
 
 
-def _pixel_hit(ref, hits):
+def _camera(cam):
+    return "agentview" if cam == "agent" else cam
+
+
+def _pixel_hit(ref, hits, *, strict=False):
     """Use a cached back-projection from the same camera, preferring an exact pixel."""
-    cam = "agentview" if ref.cam == "agent" else ref.cam
+    cam = _camera(ref.cam)
     hit = hits.get(f"{ref.cam}:{ref.u}:{ref.v}")
     if hit is None:
         nearest = math.inf
         for key, value in hits.items():
             parts = key.split(":")
-            if len(parts) != 3 or ("agentview" if parts[0] == "agent" else parts[0]) != cam:
+            if len(parts) != 3 or _camera(parts[0]) != cam:
                 continue
             try:
                 distance = math.hypot(int(parts[1])-ref.u, int(parts[2])-ref.v)
@@ -169,12 +177,14 @@ def _pixel_hit(ref, hits):
                 continue
             if distance < nearest:
                 nearest, hit = distance, value
+        if strict and nearest > _PIXEL_TOLERANCE:
+            return None
     if isinstance(hit, dict):
         return hit.get("bp_xyz", hit.get("xyz_m"))
     return hit
 
 
-def _bound_position(action, row):
+def _bound_position(action, row, *, strict=False):
     """Resolve a comparable endpoint in metres only when its geometry is available."""
     if not action:
         return None
@@ -186,13 +196,27 @@ def _bound_position(action, row):
         state = replace(state, eef_pose=row["eef_pose"])
     geometry = row.get("geometry")
     if ref.kind == "pixel":
-        hit = _pixel_hit(ref, row.get("pixel_hits") or {})
+        hit = _pixel_hit(ref, row.get("pixel_hits") or {}, strict=strict)
         if hit is None:
             return None
         geometry = {"hit": hit}
         ref = RefSpec("geom", geom_id="hit")
-    binder = LateBinder(scene_objects(row), geometry=geometry, frame_sizes=row.get("frame_sizes"),
+    objects = scene_objects(row)
+    # Explicit sides bind by name. For camera-only scenes, resolve a generic
+    # rim from actual camera anchors without assuming a camera-to-world rotation.
+    if ref.anchor in ("rim", "rim_nearest"):
+        for obj in objects:
+            if ref.obj_id in (obj.short_id, obj.obj_id) and not any(k in obj.anchors for k in _CARDINAL_RIMS):
+                sides = [k for k in _CAMERA_RIMS if k in obj.anchors]
+                if sides:
+                    nearest = min(sides, key=lambda k: math.dist(obj.anchors[k], state.eef_pose[:3]))
+                    ref = replace(ref, anchor=nearest)
+                break
+    binder = LateBinder(objects, geometry=geometry, frame_sizes=row.get("frame_sizes"),
                         clock_ns=lambda: 0, place_frame=row.get("place_frame", "obj"))
+    # Historical endpoints predate the runtime container clearance adjustment.
+    if not strict and hasattr(binder, "enable_container_clearance_guard"):
+        binder.enable_container_clearance_guard = False
     if row.get("held_delta_xy") is not None:
         binder.held_delta_xy = tuple(float(v) for v in row["held_delta_xy"])
     seg = PlanSegment("s", "g0", 1, 0, action.name, "T1_BLENDABLE", ref, action.args)
@@ -212,11 +236,18 @@ def _bound_position(action, row):
 
 
 def evaluate_g0(source, *, tokenizer=None, profile="legacy"):
-    if profile not in ("legacy", "v26"):
-        raise ValueError("expected legacy or v26 profile")
+    """Report comparable gate scores plus same-camera pixel and label diagnostics.
+
+    The strict profile scores directional references exactly and limits cached
+    pixel reuse to five pixels. Its checks use the v26 thresholds for comparison.
+    """
+    if profile not in _G0_PROFILES:
+        raise ValueError(f"expected one of {_G0_PROFILES}")
     valid = correct = references = matched = escapes = primitives = estimates = 0
     rim_matched = nontrivial = nontrivial_correct = 0
     ref_obj_total = ref_obj_correct = 0
+    pixel_distances = []
+    unique, duplicate = [], []
     done_pairs = []
     bound_errors, bound_contact, bound_hover = [], [], []
     contact_errors, hover_errors = [], []
@@ -251,6 +282,14 @@ def evaluate_g0(source, *, tokenizer=None, profile="legacy"):
                            any(a.name == "done" for a in predicted)))
         escapes += sum(a.name == "py" for a in predicted)
         primitives += len(predicted)
+        labels = {}
+        counts = Counter()
+        objects = scene_objects(row) if row.get("objects") or row.get("scene_objects") else []
+        for obj in objects:
+            label = (obj.label or "").strip().casefold()
+            if label:
+                labels[obj.short_id] = labels[obj.obj_id] = label
+                counts[label] += 1
         for j, expected in enumerate(truth):
             actual = predicted[j] if j < len(predicted) else None
             if expected.ref:
@@ -260,9 +299,16 @@ def evaluate_g0(source, *, tokenizer=None, profile="legacy"):
                                     == _identity(actual.ref, rim_equiv=True))
                 if expected.ref.obj_id:
                     ref_obj_total += 1
-                    ref_obj_correct += bool(actual and actual.ref and actual.ref.obj_id == expected.ref.obj_id)
+                    hit = bool(actual and actual.ref and actual.ref.obj_id == expected.ref.obj_id)
+                    ref_obj_correct += hit
+                    label = labels.get(expected.ref.obj_id)
+                    if label:
+                        (duplicate if counts[label] > 1 else unique).append(hit)
+                elif (expected.ref.kind == "pixel" and actual and actual.ref and actual.ref.kind == "pixel"
+                      and _camera(expected.ref.cam) == _camera(actual.ref.cam)):
+                    pixel_distances.append(math.hypot(expected.ref.u - actual.ref.u, expected.ref.v - actual.ref.v))
             if expected.ref or expected.name == "lift":
-                err, bound = _geometry_pair(expected, actual, row)
+                err, bound = _geometry_pair(expected, actual, row, strict=profile == "v27_strict")
                 errors.append(err)
                 if bound is not None:
                     bound_errors.append(bound)
@@ -302,8 +348,21 @@ def evaluate_g0(source, *, tokenizer=None, profile="legacy"):
                    geom_err_bound_hover_median_cm=statistics.median(bound_hover) if bound_hover else None,
                    geom_bound_pairs=len(bound_errors), geom_target_pairs=len(errors),
                    geom_bound_coverage=len(bound_errors)/max(1, len(errors)))
-    limits = G0_LIMITS_V26 if profile == "v26" else G0_LIMITS
-    return dict(**_gate("G0", metrics, limits), turns=n, estimated_token_counts=estimates)
+    diagnostics = dict(
+        pixel_dist_px_p50=statistics.median(pixel_distances) if pixel_distances else None,
+        pixel_dist_px_p90=_p90(pixel_distances) if pixel_distances else None,
+        pixel_exact_hit_rate=statistics.mean(d <= _PIXEL_TOLERANCE for d in pixel_distances)
+        if pixel_distances else None,
+        pixel_pairs=len(pixel_distances),
+        ref_obj_acc_unique=statistics.mean(unique) if unique else None,
+        ref_obj_acc_duplicate=statistics.mean(duplicate) if duplicate else None,
+        done_support_pos=sum(a for a, _ in done_pairs),
+        keep_support_pos=sum(a for a, _ in decisions),
+    )
+    metrics.update(diagnostics)
+    limits = G0_LIMITS if profile == "legacy" else G0_LIMITS_V26
+    return dict(**_gate("G0", metrics, limits), turns=n, estimated_token_counts=estimates,
+                v27_strict=diagnostics)
 
 
 def _rollouts(results, clock=None):
@@ -423,7 +482,7 @@ def main(argv=None):
     p.add_argument("--train")
     p.add_argument("--teacher", help="teacher TaskEvalResult JSONL")
     p.add_argument("--tokenizer", type=Path)
-    p.add_argument("--profile", choices=("legacy", "v26"), default="legacy")
+    p.add_argument("--profile", choices=_G0_PROFILES, default="legacy")
     args = p.parse_args(argv)
     if args.gate == "audit":
         if not args.train:

@@ -56,6 +56,7 @@ from async_rua.sim_wallclock import (
     get_benchmark_tasks,
     get_task_by_id,
 )
+from async_rua.sim_wallclock.libero_adapter import LIBERO_WORKSPACE_BOUNDS
 
 RunMode = Literal["sync", "sync_fair", "async_m1", "async_m2"]
 LLMBackend = Literal["sim", "vllm"]
@@ -195,6 +196,20 @@ class AsyncRUARunner:
     def _is_libero_hal(self) -> bool:
         """Return True when configured for LIBERO or attached to a LiberoRuaHarnessAdapter."""
         return self.config.hal_backend == "libero" or isinstance(self.hal, LiberoRuaHarnessAdapter)
+
+    def _perception_config(self, **kwargs: Any) -> PerceptionConfig:
+        if self.config.hal_backend == "libero":
+            try:
+                param = inspect.signature(PerceptionConfig).parameters.get("workspace_bounds")
+            except (TypeError, ValueError):
+                param = None
+            if param is not None and param.kind != inspect.Parameter.POSITIONAL_ONLY:
+                # Keep the LIBERO floor and allow detections just outside the arm envelope.
+                kwargs["workspace_bounds"] = {
+                    axis: (lo if axis == "z" else round(lo - 0.05, 6), round(hi + 0.05, 6))
+                    for axis, (lo, hi) in LIBERO_WORKSPACE_BOUNDS.items()
+                }
+        return PerceptionConfig(**kwargs)
 
     def _build_flush_guard(
         self, recorder: Optional[TimelineRecorder] = None
@@ -380,7 +395,7 @@ class AsyncRUARunner:
         lease = GpuLease()
         perception = PerceptionDaemon(
             self.hal, gpu_lease=lease, task_instruction=task.instruction,
-            config=PerceptionConfig(
+            config=self._perception_config(
                 rate_hz=cfg.perception_rate_hz,
                 segmenter_backend=cfg.perception_backend,
                 sam3_url=cfg.sam3_url,
@@ -426,7 +441,7 @@ class AsyncRUARunner:
         guard = self._build_flush_guard(recorder)
         perception = PerceptionDaemon(
             self.hal,
-            config=PerceptionConfig(
+            config=self._perception_config(
                 rate_hz=self.config.perception_rate_hz,
                 segmenter_backend=self.config.perception_backend,
                 sam3_url=self.config.sam3_url,
@@ -646,7 +661,7 @@ class AsyncRUARunner:
         guard = self._build_flush_guard(recorder)
         perception = PerceptionDaemon(
             self.hal,
-            config=PerceptionConfig(
+            config=self._perception_config(
                 rate_hz=self.config.perception_rate_hz,
                 segmenter_backend=self.config.perception_backend,
                 sam3_url=self.config.sam3_url,

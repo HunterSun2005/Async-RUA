@@ -48,11 +48,11 @@ def test_multi_bowl_support_and_anchors():
     center = scene[1]
     assert set(center.relations) >= {"between(o1,o3)", "on:o5", "front_of:o4", "left_of:o3"}
     assert "left_of:o2" in scene[0].relations
-    assert center.rim_z == center.top_z == pytest.approx(.10)
+    assert center.top_z == pytest.approx(.10) and center.rim_z == pytest.approx(.088)
     assert center.anchors["rim"] == center.anchors["rim_nearest"] == center.anchors["rim_south"]
-    assert center.anchors["rim_west"] == pytest.approx((.35, 0, .1))
-    assert center.anchors["rim_east"] == pytest.approx((.45, 0, .1))
-    assert center.anchors["rim_north"] == pytest.approx((.4, .05, .1))
+    assert center.anchors["rim_west"] == pytest.approx((.354, 0, .088))
+    assert center.anchors["rim_east"] == pytest.approx((.446, 0, .088))
+    assert center.anchors["rim_north"] == pytest.approx((.4, .046, .088))
     assert enrich_scene(objects[1:2], ids=ids)[0].short_id == "o2"
     assert compute_affordances(replace(objects[0], label="door handle")).anchors["handle"] == objects[0].pos_xyz
 
@@ -125,13 +125,56 @@ def test_retarget_same_execution_and_velocity():
     assert not hal.retarget(lift.cmd_id, [.56, .20, .22])
 
 
+def test_pointcloud_obb_yaw_confidence_and_late_binder_gating():
+    from async_rua.contracts import RobotState
+    from async_rua.contracts.types_v3 import PlanSegment, RefSpec
+    from async_rua.scheduler.streaming_engine import LateBinder
+
+    # 1. Elongated box rotated by +35 deg: high anisotropy confidence, wrapped continuous yaw.
+    theta = math.radians(35.0)
+    u = np.linspace(-0.06, 0.06, 12)
+    v = np.linspace(-0.015, 0.015, 4)
+    uu, vv = np.meshgrid(u, v)
+    x = uu * math.cos(theta) - vv * math.sin(theta)
+    y = uu * math.sin(theta) + vv * math.cos(theta)
+    z = np.full_like(x, 0.02)
+    pts_long = np.column_stack([x.ravel(), y.ravel(), z.ravel()])
+    long_box = SceneObject("box_1", "butter", (0.0, 0.0, 0.02), (0.0, 0.0, 0.0, 1.0), (0.14, 0.14, 0.04), 0.9, 0, "tracked")
+    v3_long = compute_affordances(long_box, "o1", points=pts_long)
+    assert v3_long.grasp_yaw == pytest.approx(theta, abs=math.radians(2.0))
+    assert v3_long.grasp_yaw_conf >= 0.70
+
+    # 2. Isotropic disk: confidence must be 0.0 so LateBinder never injects spurious yaw.
+    ang = np.linspace(0, 2 * math.pi, 32, endpoint=False)
+    pts_round = np.column_stack([0.04 * np.cos(ang), 0.04 * np.sin(ang), np.full_like(ang, 0.02)])
+    round_obj = SceneObject("bowl_1", "bowl", (0.0, 0.0, 0.02), (0.0, 0.0, 0.0, 1.0), (0.09, 0.09, 0.04), 0.9, 0, "tracked")
+    v3_round = compute_affordances(round_obj, "o2", points=pts_round)
+    assert v3_round.grasp_yaw_conf == 0.0
+
+    # 3. LateBinder injects yaw for grasp/approach on elongated box, NOT on place/carry/round/rim/explicit yaw.
+    binder = LateBinder([v3_long, v3_round])
+    state = RobotState(now_ns(), [0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 1.0], [0.0] * 6, 0.0, 0.08, [0.0] * 6, None, "idle", False)
+
+    def _seg(name, ref, args=None):
+        return PlanSegment("s", "p", 1, 0, name, "T2_BARRIER", ref, args or {})
+
+    assert binder.bind(_seg("grasp", RefSpec("anchor", "o1", "grip")), state).yaw_rad == pytest.approx(v3_long.grasp_yaw)
+    assert binder.bind(_seg("approach", RefSpec("anchor", "o1", "grip")), state).yaw_rad == pytest.approx(v3_long.grasp_yaw)
+    assert binder.bind(_seg("grasp", RefSpec("anchor", "o1", "grip"), {"yaw": 0}), state).yaw_rad == pytest.approx(0.0)
+    assert binder.bind(_seg("place", RefSpec("anchor", "o1", "top")), state).yaw_rad is None
+    assert binder.bind(_seg("carry", RefSpec("anchor", "o1", "top")), state).yaw_rad is None
+    assert binder.bind(_seg("grasp", RefSpec("anchor", "o2", "grip")), state).yaw_rad is None
+    assert binder.bind(_seg("grasp", RefSpec("anchor", "o2", "rim_nearest")), state).yaw_rad is None
+
+
 def test_lease_blocks_regular_sam3_and_permits_urgent():
     lease = GpuLease(decode_limit=1)
     lease.set_phase("DECODE", "a")
     assert lease.may_submit(reserve=True) and not lease.may_submit()
     lease.release()
     lease.set_phase("PREFILL", "b")
-    assert not lease.may_submit() and lease.may_submit(urgent=True)
+    assert not lease.may_submit() and not lease.may_submit(urgent=True)
+    assert lease.may_submit(urgent=True, allow_during_prefill=True)
     lease.set_phase("URGENT")
     assert lease.may_submit()
     lease.set_phase("IDLE")
@@ -147,6 +190,7 @@ def test_lease_blocks_regular_sam3_and_permits_urgent():
     segmenter = Segmenter()
     daemon = PerceptionDaemon(MockRobotHAL(), gpu_lease=lease, segmenter_backend="sam3",
                               segmenter=segmenter, keyframe_interval_s=0)
+    daemon.config.seed_agentview_only = False
     try:
         assert not asyncio.run(daemon.wait_until_seeded(.001))
         frames = {"wrist": wrist()}

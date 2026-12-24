@@ -179,8 +179,9 @@ def _valid_retry(actions, truth):
 
 
 def score_diagnostic_slices(preds):
-    """Score corrective turns only. None indicates an empty denominator."""
+    """Keep the historical all-turn pixel slice alongside corrective turns."""
     guards = defaultdict(list)
+    diagnostic_pixels = []
     releases, strategies, objects, retries, probes, pixels, keeps, inserts = ([] for _ in range(8))
     for row in preds:
         aug = row["augmentation"]
@@ -195,6 +196,8 @@ def score_diagnostic_slices(preds):
                 )
         if aug == "px_missing_target" and any(a.ref and a.ref.kind == "pixel" for a in truth):
             pixels.append(any(a.ref and a.ref.kind == "pixel" for a in pred))
+            if row.get("diagnostic_turn"):
+                diagnostic_pixels.append(pixels[-1])
         if not row.get("diagnostic_turn", True):
             continue
         if aug == "premature_done_guard":
@@ -239,6 +242,7 @@ def score_diagnostic_slices(preds):
         dispatch_rejected_recovery=metric("valid_retry_acc", retries, ">= 0.90"),
         probe_missing_target=metric("probe_emit_rate", probes, ">= 0.85"),
         px_missing_target=metric("px_emit_rate", pixels, ">= 0.75"),
+        px_missing_target_diag_only=metric("px_emit_rate", diagnostic_pixels, ">= 0.75"),
         heartbeat_keep=dict(
             n=len(keeps),
             keep_precision=rate([a for a, b in keeps if b]),

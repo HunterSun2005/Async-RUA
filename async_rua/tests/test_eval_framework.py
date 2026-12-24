@@ -272,6 +272,7 @@ def test_resume_cli(monkeypatch, tmp_path):
 
     monkeypatch.setattr(cli, "_runner", lambda name: serial)
     monkeypatch.setattr(cli, "_git", lambda *a: "abcdef012" if a[0] == "rev-parse" else "")
+    monkeypatch.setattr(cli, "_preflight", lambda *a, **k: {"ok": True, "contamination_flag": "clean", "foreign_pids": [], "gpus": []})
     args = ["g2", "--root", str(tmp_path), "--lock-path", str(tmp_path / "lock")]
     assert cli.main(args) == 0
     run = next(tmp_path.glob("*/*/*/run_meta.json")).parent

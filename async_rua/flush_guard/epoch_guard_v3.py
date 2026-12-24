@@ -54,6 +54,17 @@ class RetryBudget:
         self._counts: Counter[tuple[str, str]] = Counter()
         self._lock = threading.Lock()
 
+    def exhausted(self, key: tuple[str, str]) -> bool:
+        with self._lock:
+            return self._counts[key] > self.budget
+
+    def activate(self, key: tuple[str, str]) -> None:
+        """Only a dispatched change of target supersedes the previous subgoal."""
+        with self._lock:
+            for previous in list(self._counts):
+                if previous[1] == key[1] and previous != key:
+                    del self._counts[previous]
+
     def record(self, subgoal: str, primitive: str) -> RetryDecision:
         key = subgoal, primitive
         with self._lock:
@@ -74,12 +85,29 @@ class EpochFlushGuardV3(EpochFlushGuard):
     """Serialize epoch transitions with HAL submission using the v1 dispatch lock."""
 
     def __init__(self, hal: RobotHAL | None = None, recorder: EventRecorder | None = None,
-                 *, retry_budget: int = 2, **kwargs: Any):
+                 *, retry_budget: int = 2, post_grasp_l2_grace_s: float = 0.35,
+                 post_grasp_l2_limit_n: float = 28.0, **kwargs: Any):
         defaults = dict(default_l2_force_limit_n=14, l2_sustain_ms=100, retract_distance_m=0.025,
                         l3_force_limit_n=55, l3_sustain_ms=150, l3_consecutive_breaches=3,
                         l1_displacement_threshold_m=0.05, primitive_force_limits=LIBERO_PRIMITIVE_FORCE_LIMITS)
         super().__init__(hal, recorder, **{**defaults, **kwargs})
         self.retries = RetryBudget(budget=retry_budget)
+        self.post_grasp_l2_grace_s = post_grasp_l2_grace_s
+        self.post_grasp_l2_limit_n = post_grasp_l2_limit_n
+        self._grasp_grace_until_ns = 0
+
+    def notify_grasp_settled(self) -> None:
+        with self._lock:
+            self._grasp_grace_until_ns = self._clock_ns() + round(self.post_grasp_l2_grace_s * 1e9)
+
+    def l2_force_limit_for(self, active_cmd: ActionCommand | None,
+                           state: RobotState | None = None) -> float:
+        base = super().l2_force_limit_for(active_cmd, state)
+        if active_cmd is None and (state is None or state.in_flight_cmd is None):
+            with self._lock:
+                if self._clock_ns() < self._grasp_grace_until_ns:
+                    return max(base, self.post_grasp_l2_limit_n)
+        return base
 
     @classmethod
     def for_libero(cls, *args: Any, **kwargs: Any) -> EpochFlushGuardV3:

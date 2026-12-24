@@ -55,7 +55,7 @@ MAX_PREDICT_S: float = 0.6
 MAX_SPEED_MPS: float = 1.0
 VEL_EMA: float = 0.6
 #: Consecutive fast-tick misses before a track is dropped until the next keyframe.
-MAX_MISSES: int = 6
+MAX_MISSES: int = 20
 #: Label + 3D gate used to carry velocity across keyframe refreshes / associate world objects.
 KEYFRAME_MATCH_M: float = 0.10
 MIN_TRACK_PIXELS: int = 8

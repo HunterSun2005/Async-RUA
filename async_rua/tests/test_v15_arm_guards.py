@@ -381,12 +381,13 @@ def test_motor_strain_guard_triggers_clean_abort() -> None:
     assert _run_until_done(adapter, blip.cmd_id).status == "completed"
     assert adapter.guard_counts["motor_strain_limit"] == 0
 
-    # Sustained strain (>= 2 consecutive 20 Hz ticks) aborts cleanly and gives way toward the shoulder.
+    # Sustained free-space strain (>= 4 consecutive 20 Hz ticks when force < 10 N)
+    # aborts cleanly and gives way toward the shoulder.
     cmd = make_command("move_to", 1, {"target_xyz": [0.62, -0.10, 0.18]})
     assert adapter.send_motion(cmd).status == "accepted"
     _tick(adapter, 4)
     sim._sim_strain = True
-    _tick(adapter)
+    _tick(adapter, 3)
     assert _result(adapter, cmd.cmd_id) is None
     _tick(adapter)
     res = _result(adapter, cmd.cmd_id)
@@ -395,7 +396,7 @@ def test_motor_strain_guard_triggers_clean_abort() -> None:
     assert st.motion_mode == "compliant_retract"
     assert st.force_norm_n() >= 12.0
     evt = adapter.last_guard_event
-    assert evt is not None and evt["guard"] == "motor_strain_limit" and evt["strain_steps"] == 2
+    assert evt is not None and evt["guard"] == "motor_strain_limit" and evt["strain_steps"] == 4
 
     abort_xyz = _xyz(adapter)
     sim._sim_strain = False

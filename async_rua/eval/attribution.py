@@ -7,6 +7,17 @@ from pathlib import Path
 from .store import read_jsonl
 from .timeline_view import read_events, is_flush
 
+_READONLY = {"keep", "keep_going", "look", "wait", "probe", "done", "replan"}
+
+
+def _subgoal_met(name, payload):
+    """Require a manipulation outcome beyond resuming arm motion."""
+    if name == "grasp":
+        return payload.get("holding") is True
+    if name in ("release", "place", "place_on"):
+        return payload.get("holding") is not True
+    return name in ("insert", "compliant_insert", "push_pull")
+
 
 def resolve_record(row, records_dir=None):
     path = row.get("record_path")
@@ -44,12 +55,18 @@ class FailureTaxonomy:
         row = episode_dict
         details = row.get("details") or {}
         data = {**(details.get("details") or {}), **details, **(row.get("safety") or {}), **row}
-        if data.get("success"):
-            return dict(primary=None, secondary=[])
         timeline_events = list(timeline_events)
         counts = Counter()
-        turns = attempts = recovered = 0
-        pending = grasp = placed = missed = early = False
+        turns = attempts = recovered = subgoals = 0
+        pending = pending_subgoal = grasp = placed = missed = early = False
+        recovery_epoch = None
+        failed_binds = set()
+        last_bind = {}
+        # Prefer the execution event with holding evidence over its lifecycle mirror.
+        settled_ids = {
+            e["payload"]["seg_id"] for e in timeline_events
+            if e.get("event_type") == "settled" and (e.get("payload") or {}).get("seg_id")
+        }
         scene = data.get("s2_scene")
         target = data.get("target_label") or data.get("target")
         missing = bool(data.get("missing_target"))
@@ -57,7 +74,7 @@ class FailureTaxonomy:
         exit_reason = data.get("exit_reason")
         goal = data.get("goal_details") or {}
 
-        def observe(kind, p):
+        def observe(kind, p, *, paired=False):
             signals = {
                 kind,
                 str(p.get("error", "")),
@@ -79,6 +96,8 @@ class FailureTaxonomy:
                 if p.get(key):
                     signals.add(key)
             signals = {signal.split(":")[0] for signal in signals}
+            if paired:
+                signals.discard("ref_ambiguous")
             counts.update(signals)
             if any(s.startswith("dispatch_rejected") for s in signals):
                 counts["reject"] += 1
@@ -99,9 +118,22 @@ class FailureTaxonomy:
         for event in timeline_events:
             kind = event.get("event_type", "")
             p = event.get("payload") or {}
+            epoch = p.get("epoch_id", p.get("epoch", event.get("epoch_id", event.get("epoch"))))
+            seg_id = p.get("seg_id", event.get("seg_id"))
+            paired = False
+            if str(p.get("reason", "")).split(":")[0] == "ref_ambiguous":
+                if kind == "bind_failed" and seg_id is not None:
+                    last_bind[epoch] = seg_id
+                    failed_binds.add((epoch, seg_id))
+                elif is_flush(event) and p.get("level") == "L0_REPLAN":
+                    # FlushEvent records the new epoch and often omits seg_id.
+                    old = p.get("old_epoch", epoch)
+                    key = (old, seg_id if seg_id is not None else last_bind.get(old))
+                    paired = key in failed_binds
+                    failed_binds.discard(key)
             if kind == "started" and event.get("stream") == "inference":
                 turns += 1
-            if observe(kind, p) and p.get("turn_idx", turns) <= 2:
+            if observe(kind, p, paired=paired) and p.get("turn_idx", turns) <= 2:
                 early = True
             if kind == "episode_end":
                 exit_reason = exit_reason or p.get("exit_reason")
@@ -112,23 +144,38 @@ class FailureTaxonomy:
             seeded = p.get("seeded", seeded)
             if is_flush(event) and str(p.get("level", "")).startswith("L2"):
                 attempts += 1
-                pending = True
+                pending = pending_subgoal = True
+                recovery_epoch = p.get("new_epoch", epoch)
             name = p.get("name", p.get("primitive"))
             state = p.get("state", p.get("outcome"))
             if kind == "seg_lifecycle" and name == "grasp" and state == "failed":
                 missed = True
-            if kind == "settled" or (kind == "seg_lifecycle" and state == "done"):
+            if kind == "settled" or (kind == "seg_lifecycle" and state == "done" and seg_id not in settled_ids):
                 ok = state not in ("failed", "purged") and p.get("success", True)
-                if pending and ok:
-                    recovered += 1
-                    pending = False
+                current = recovery_epoch is None or epoch is None or epoch >= recovery_epoch
+                if ok and current and p.get("tier") != "T0_READONLY" and name not in _READONLY:
+                    if pending:
+                        recovered += 1
+                        pending = False
+                    if pending_subgoal and _subgoal_met(name, p):
+                        subgoals += 1
+                        pending_subgoal = False
                 if name == "grasp":
                     missed |= not ok or p.get("holding") is False
                     grasp |= ok and p.get("holding") is not False
                 if name in ("place", "release", "insert") and grasp and ok:
                     placed = True
         if data.get("l2_attempts"):
-            attempts, recovered = data["l2_attempts"], data.get("l2_recovered", 0)
+            attempts = data["l2_attempts"]
+            recovered = data.get("l2_recovered", recovered)
+        recovery = dict(
+            l2_attempts=attempts,
+            l2_recovered=recovered,
+            l2_actuation_resumed=data.get("l2_actuation_resumed", recovered),
+            l2_subgoal_recovered=data.get("l2_subgoal_recovered", min(subgoals, recovered)),
+        )
+        if data.get("success"):
+            return dict(primary=None, secondary=[], **recovery)
         # Historical recordings have no scene snapshot. Absence alone is not evidence of a miss.
         if scene is not None:
             missing |= not scene or bool(target and str(target).lower() not in str(scene).lower())
@@ -155,7 +202,7 @@ class FailureTaxonomy:
         secondary = (
             ["done_while_holding"] if primary == "premature_done" and counts["done_guard_rejected"] else []
         )
-        return dict(primary=primary, secondary=secondary)
+        return dict(primary=primary, secondary=secondary, **recovery)
 
 
 def attribute_episode(row, timeline_path=None):

@@ -76,6 +76,39 @@ def _partition_median(arr: np.ndarray):
     return (part[..., left] + part[..., right]) * 0.5
 
 
+def compact_points(points: np.ndarray) -> tuple[tuple[float, float, float], ...]:
+    """Sample the deterministic raster order of the inlier pixels."""
+    if len(points) > 128:
+        points = points[np.linspace(0, len(points) - 1, 128, dtype=np.intp)]
+    return tuple(map(tuple, points.tolist()))
+
+
+def planar_geometry(xy: np.ndarray) -> tuple[
+    Optional[tuple[float, float]], Optional[float], Optional[tuple[tuple[float, float], ...]]
+]:
+    """Fit the full footprint before simplifying its hull.
+
+    Yaw is the Panda top-down ``yaw_rad`` (major axis modulo pi) so the gripper
+    finger closing line ``[-sin(yaw), cos(yaw)]`` spans the narrow axis.
+    """
+    if len(xy) < 3:
+        return None, None, None
+    hull = cv2.convexHull(np.ascontiguousarray(xy, dtype=np.float32))
+    _, (w, h), angle = cv2.minAreaRect(hull)
+    if min(w, h) < 1e-5:
+        return None, None, None
+    yaw = math.radians(angle + (90 if w < h else 0))
+    yaw = math.remainder(yaw, math.pi)
+    if yaw <= -math.pi / 2:
+        yaw += math.pi
+    contour = hull
+    epsilon = 0.0001
+    while len(contour) > 32:
+        contour = cv2.approxPolyDP(hull, epsilon, True)
+        epsilon *= 1.5
+    return (min(w, h), max(w, h)), yaw, tuple(map(tuple, contour.reshape(-1, 2).tolist()))
+
+
 @dataclass(slots=True)
 class ViewDetection3D:
     """Single-camera 2D detection lifted into world-frame 3D points."""
@@ -88,9 +121,27 @@ class ViewDetection3D:
     camera_origin: np.ndarray  # (3,) float64
     ring_z: Optional[float] = None
     area_px: int = 0
+    points_xyz: Optional[tuple[tuple[float, float, float], ...]] = None
+    obb_size_xy: Optional[tuple[float, float]] = None
+    obb_yaw_rad: Optional[float] = None
+    contour_xy: Optional[tuple[tuple[float, float], ...]] = None
 
     _median: Optional[np.ndarray] = field(default=None, init=False, repr=False, compare=False)
     _span: Optional[float] = field(default=None, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if not len(self.points_world):
+            return
+        if self.points_xyz is None:
+            self.points_xyz = compact_points(self.points_world)
+        if self.obb_size_xy is None or self.obb_yaw_rad is None or self.contour_xy is None:
+            size, yaw, contour = planar_geometry(self.points_world[:, :2])
+            if self.obb_size_xy is None:
+                self.obb_size_xy = size
+            if self.obb_yaw_rad is None:
+                self.obb_yaw_rad = yaw
+            if self.contour_xy is None:
+                self.contour_xy = contour
 
     @property
     def median_xyz(self) -> Optional[np.ndarray]:
@@ -121,6 +172,10 @@ class FusedObservation3D:
     color_rgb: tuple[float, float, float]
     num_points: int
     views: list[str] = field(default_factory=list)
+    points_xyz: Optional[tuple[tuple[float, float, float], ...]] = None
+    obb_size_xy: Optional[tuple[float, float]] = None
+    obb_yaw_rad: Optional[float] = None
+    contour_xy: Optional[tuple[tuple[float, float], ...]] = None
 
 
 def valid_depth_mask(
@@ -543,6 +598,7 @@ def estimate_3d_box_and_centroid(
     is_holding_object: bool = False,
     gripper_xy: Optional[tuple[float, float]] = None,
     stacked_support_z: Optional[float] = None,
+    is_bowl: bool = False,
 ) -> tuple[
     tuple[float, float, float],
     tuple[float, float, float],
@@ -646,10 +702,16 @@ def estimate_3d_box_and_centroid(
             for rz in ring_zs
             if math.isfinite(rz)
             and rz < z_max - 0.004
-            and rz <= z_min_raw + 0.015
+            # Bowl masks can include low pixels through the opening or below
+            # the lip of an untracked plate. Trust a consistent raised ring.
+            and (rz <= z_min_raw + 0.015 or (is_bowl and rz > table_z + 0.025))
             and rz >= table_z - 0.015
         ]
         if valid_rings:
+            if is_bowl:
+                # Another camera may see the tabletop beyond the plate.
+                elevated = [rz for rz in valid_rings if rz > table_z + 0.025]
+                valid_rings = elevated or valid_rings
             ring_med = float(np.median(valid_rings))
             has_ring_support = True
             if abs(ring_med - table_z) <= 0.005:
@@ -668,6 +730,10 @@ def estimate_3d_box_and_centroid(
         if z_base - support_z < 0.010:
             z_base = support_z
         height = max(0.002, z_max - z_base)
+        cz = z_base + 0.5 * height
+    elif not is_held and is_bowl and support_z > table_z + 0.025:
+        z_base = support_z
+        height = z_max - z_base
         cz = z_base + 0.5 * height
     elif stacked_support_z is not None and z_min_raw > table_z + 0.035:
         # Stacked on top of another tracked object directly beneath in XY
@@ -749,6 +815,7 @@ def fuse_multiview_detections(
     table_z: float = 0.0,
     robot_state: Optional[RobotState] = None,
     existing_objects: Optional[Sequence[SceneObject]] = None,
+    workspace_bounds: Optional[dict[str, tuple[float, float]]] = None,
 ) -> list[FusedObservation3D]:
     """Fuse per-camera 3D detections of the same physical object across multiple views.
 
@@ -759,6 +826,8 @@ def fuse_multiview_detections(
     - Processes fused groups bottom-up in ``z_max`` so stacked cubes recognize the lower
       supporting object while non-stacked tabletop objects anchor cleanly to ``table_z``.
     """
+    axis_indices = {"x": 0, "y": 1, "z": 2}
+    bounds = [(axis_indices[axis], lo, hi) for axis, (lo, hi) in (workspace_bounds or {}).items()]
     valid_dets = [d for d in view_detections if len(d.points_world) > 0]
     if not valid_dets:
         return []
@@ -766,7 +835,7 @@ def fuse_multiview_detections(
     groups: list[list[ViewDetection3D]] = []
     for det in sorted(valid_dets, key=lambda d: (-d.score, -len(d.points_world))):
         m = det.median_xyz
-        if m is None:
+        if m is None or any(not lo <= m[i] <= hi for i, lo, hi in bounds):
             continue
         best_group: Optional[list[ViewDetection3D]] = None
         best_dist = float("inf")
@@ -844,7 +913,10 @@ def fuse_multiview_detections(
             is_holding_object=is_holding,
             gripper_xy=gripper_xy,
             stacked_support_z=stacked_support_z,
+            is_bowl="bowl" in label.lower(),
         )
+        if any(not lo <= pos_xyz[i] <= hi for i, lo, hi in bounds):
+            continue
 
         if not is_flat_hint:
             obj_z_top = pos_xyz[2] + 0.5 * bbox_xyz[2]
@@ -864,6 +936,9 @@ def fuse_multiview_detections(
         gr = sum(o.color_rgb[1] * len(o.points_world) for o in g) / total_w
         b = sum(o.color_rgb[2] * len(o.points_world) for o in g) / total_w
 
+        # Keep all four fields from the same view to avoid inconsistent axes
+        # and contours or a widened footprint from camera registration error.
+        shape = max(g, key=lambda o: (len(o.points_world), o.score))
         fused.append(
             FusedObservation3D(
                 label=label,
@@ -874,6 +949,10 @@ def fuse_multiview_detections(
                 color_rgb=(float(r), float(gr), float(b)),
                 num_points=int(len(pts)),
                 views=sorted({o.cam_name for o in g}),
+                points_xyz=shape.points_xyz,
+                obb_size_xy=shape.obb_size_xy,
+                obb_yaw_rad=shape.obb_yaw_rad,
+                contour_xy=shape.contour_xy,
             )
         )
 

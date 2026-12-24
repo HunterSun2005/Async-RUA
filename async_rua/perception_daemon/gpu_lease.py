@@ -1,6 +1,6 @@
 """Nonblocking admission control shared between inference and SAM3 workers."""
 from enum import Enum
-from threading import Lock
+from threading import Condition
 
 
 class GpuPhase(str, Enum):
@@ -11,8 +11,9 @@ class GpuPhase(str, Enum):
 
 
 class GpuLease:
-    def __init__(self, decode_limit: int | None = 1):
-        self._lock = Lock()
+    def __init__(self, decode_limit: int | None = 1, *, urgent_respects_prefill: bool = True):
+        self._lock = Condition()
+        self.urgent_respects_prefill = urgent_respects_prefill
         self._requests: dict[str, GpuPhase] = {}
         self._active = 0
         self.decode_limit = decode_limit
@@ -24,6 +25,7 @@ class GpuLease:
                 self._requests.pop(request_id, None)
             else:
                 self._requests[request_id] = phase
+            self._lock.notify_all()
 
     def _phase(self) -> GpuPhase:
         for phase in (GpuPhase.URGENT, GpuPhase.PREFILL, GpuPhase.DECODE):
@@ -36,13 +38,17 @@ class GpuLease:
         with self._lock:
             return self._phase()
 
-    def may_submit(self, *, urgent: bool = False, reserve: bool = False) -> bool:
-        """Atomically reserve a keyframe slot if requested. Urgent work bypasses admission."""
+    def may_submit(self, *, urgent: bool = False, reserve: bool = False,
+                   allow_during_prefill: bool = False, timeout_s: float = 0.) -> bool:
+        """Check immediately by default. Only urgent workers may wait for prefill."""
         with self._lock:
+            if not allow_during_prefill and (not urgent or self.urgent_respects_prefill):
+                if not self._lock.wait_for(lambda: self._phase() != GpuPhase.PREFILL,
+                                           timeout=min(.25, timeout_s) if urgent else 0.):
+                    return False
             phase = self._phase()
-            if not urgent and (phase == GpuPhase.PREFILL or
-                               (phase == GpuPhase.DECODE and self.decode_limit is not None
-                                and self._active >= self.decode_limit)):
+            if (not urgent and phase == GpuPhase.DECODE and self.decode_limit is not None
+                    and self._active >= self.decode_limit):
                 return False
             if reserve:
                 self._active += 1

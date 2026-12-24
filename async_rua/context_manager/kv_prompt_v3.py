@@ -14,6 +14,8 @@ from async_rua.contracts.types import FlushEvent
 from async_rua.contracts.types_v3 import PlanSegment, SceneObjectV3, VisionTier, XYZ
 from async_rua.flush_guard.epoch_guard_v3 import format_aggregated_flush
 
+RowState = tuple[XYZ, str, bool]
+
 PROTOCOL = """Output 1-3 Action-Line calls, one per line. Optional first line replan().
 No prose, assignments, control flow or imports. Lengths in mm, yaw integers in
 tenths of a degree, floating yaw in degrees. References: o1.rim, o1.top,
@@ -90,14 +92,19 @@ class AppendOnlyContextManagerV3:
     """
 
     def __init__(self, task_instruction: str, objects: Sequence[SceneObjectV3] = (),
-                 images: Sequence[bytes | str] = (), *, fold_threshold_tokens: int = 6000):
+                 images: Sequence[bytes | str] = (), *, fold_threshold_tokens: int = 6000,
+                 min_id_conf: float = 0.45):
         self._lock = threading.RLock()
         self.fold_threshold_tokens = fold_threshold_tokens
-        self._positions = {o.short_id: tuple(o.pos_xyz) for o in objects}
+        self.min_id_conf = min_id_conf
+        self._positions = {o.short_id: self._row_state(o) for o in objects}
         table = "\n".join(_row(o) for o in objects)
         self._blocks = [_block("S1", "system", PROTOCOL),
                         _block("S2", "user", f"Task {task_instruction}\nS2 scene mm\n{table}", "S2", images)]
         self._settled: set[str] = set()
+
+    def _row_state(self, obj: SceneObjectV3) -> RowState:
+        return tuple(obj.pos_xyz), obj.status, obj.id_conf >= self.min_id_conf
 
     def prefix_bytes(self, section: str | None = None) -> bytes:
         with self._lock:
@@ -117,7 +124,7 @@ class AppendOnlyContextManagerV3:
 
     def append_turn(self, delta_text: str, reply: str, vision_tier: VisionTier = "S0",
                     images: Sequence[bytes | str] = (), *,
-                    positions: Mapping[str, XYZ] | None = None) -> None:
+                    positions: Mapping[str, RowState] | None = None) -> None:
         with self._lock:
             self._blocks.extend((_delta(delta_text, vision_tier, images), _block("S4", "assistant", reply)))
             if positions:
@@ -125,8 +132,9 @@ class AppendOnlyContextManagerV3:
 
     def prepare_delta(self, objects: Iterable[SceneObjectV3], queue: Iterable[PlanSegment],
                       h_ms: float, predict_next_on: str = "-", *,
-                      predicted_tcp: Sequence[float] | None = None, refresh: Sequence[str] = ()) -> tuple[str, dict[str, XYZ]]:
-        """Snapshot just the moved objects. A discarded preview cannot move the baseline."""
+                      predicted_tcp: Sequence[float] | None = None,
+                      refresh: Sequence[str] = ()) -> tuple[str, dict[str, RowState]]:
+        """Preview row changes without advancing the baseline until the turn is committed."""
         queue = tuple(queue)
         flight = next((seg for seg in queue if seg.state == "active"), None)
         if flight and predict_next_on == "-":
@@ -137,9 +145,11 @@ class AppendOnlyContextManagerV3:
         with self._lock:
             for obj in objects:
                 old = self._positions.get(obj.short_id)
-                if obj.short_id in refresh or old is None or math.dist(old, obj.pos_xyz) > 0.01 + 1e-12:
+                current = self._row_state(obj)
+                if (obj.short_id in refresh or old is None or old[1:] != current[1:]
+                        or math.dist(old[0], current[0]) > 0.01 + 1e-12):
                     lines.append(_row(obj))
-                    positions[obj.short_id] = tuple(obj.pos_xyz)
+                    positions[obj.short_id] = current
         if flight:
             lines.append(f"[IN_FLIGHT] {flight.seg_id}:{flight.name} progress={flight.progress:.0%}")
             end = f"[PREDICTED_END] in={round(h_ms)}ms predict_on={predict_next_on}"

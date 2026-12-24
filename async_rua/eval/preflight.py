@@ -15,6 +15,16 @@ from .gpu_guard import GPU_FIELDS
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 
 
+def eligible_for_release(checks, *, git_dirty):
+    """A GPU override permits diagnostics but cannot certify a contaminated run."""
+    return bool(
+        checks.get("ok")
+        and checks.get("contamination_flag") == "clean"
+        and not checks.get("foreign_pids")
+        and not git_dirty
+    )
+
+
 def _proc_info(pid: int) -> tuple[str, str, int | None]:
     """Best-effort (cmdline, cwd, ppid) from /proc on Linux; empty when unavailable."""
     base = Path("/proc") / str(pid)

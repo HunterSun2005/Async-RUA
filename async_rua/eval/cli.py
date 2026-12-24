@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
 import subprocess
+import sys
 import time
 
 from . import store
 from .attribution import attribute_run
 from .compare import compare_runs, load_eval_source, render_comparison_markdown
 from .gpu_guard import DEFAULT_LOCK, GpuMonitor, GpuWindowLock
-from .preflight import run_preflight
+from .preflight import eligible_for_release, run_preflight
 from .schema import EvalRunReport, RunMeta, GateSummary, EvalEpisodeRecord, from_task_eval_dict
 from .suites import PARTITIONS, expand_episodes, get_suite, list_suites, stratified_summary, task_tag
 from .timeline_view import compute_timeline_metrics, format_timeline_turns
@@ -166,11 +167,34 @@ def _git(*args):
     return subprocess.check_output(["git", *args], text=True, cwd=Path(__file__).parent).strip()
 
 
+@dataclass
+class _ArchiveMeta(RunMeta):
+    eligible_for_release: bool = False
+
+
+def _record_preflight(meta, args, checks, *, resume=False):
+    meta.git_dirty |= bool(_git("status", "--porcelain"))
+    eligible = eligible_for_release(checks, git_dirty=meta.git_dirty)
+    meta.eligible_for_release = eligible and (not resume or meta.eligible_for_release)
+    contamination = dict(
+        flag=checks.get("contamination_flag", "unchecked"),
+        foreign_pids=checks.get("foreign_pids", []),
+        apps=checks.get("apps", []),
+        errors=checks.get("errors", []),
+        allow_foreign_gpu=args.allow_foreign_gpu,
+        git_dirty=meta.git_dirty,
+    )
+    if resume:
+        previous = meta.contamination.copy()
+        contamination["history"] = [*previous.pop("history", []), previous]
+    meta.contamination = contamination
+
+
 def _new_run(args, spec, checks):
     tag = args.model_tag or (args.model or "default").split("/")[-1]
     if args.resume:
         run = args.resume
-        meta = RunMeta.from_dict(json.loads((run / "run_meta.json").read_text()))
+        meta = _ArchiveMeta.from_dict(json.loads((run / "run_meta.json").read_text()))
         if (
             meta.suite != spec.name
             or (args.model_tag and meta.model_tag != tag)
@@ -179,11 +203,12 @@ def _new_run(args, spec, checks):
             raise ValueError("Resume suite or model mismatch")
         if args.seeds is None:
             args.seeds = meta.params.get("seeds")
+        if checks:
+            _record_preflight(meta, args, checks, resume=True)
+            store.atomic_write_json(run / "run_meta.json", meta)
         return run, meta
     sha = _git("rev-parse", "HEAD")
-    run = store.create_run_dir(tag, spec.name, sha, root=args.root)
-    meta = RunMeta(
-        run_id=run.name,
+    meta = _ArchiveMeta(
         suite=spec.name,
         gate=spec.gate,
         hw_class=spec.hw_class,
@@ -192,15 +217,13 @@ def _new_run(args, spec, checks):
         served_name=args.model or "",
         checkpoint_path=args.checkpoint_path,
         git_sha=sha,
-        git_dirty=bool(_git("status", "--porcelain", "-uno")),
         params=json.loads(json.dumps(vars(args), default=str)),
         hardware={"gpus": checks.get("gpus", [])},
-        contamination={
-            "flag": checks.get("contamination_flag", "unchecked"),
-            "foreign_pids": checks.get("foreign_pids", []),
-        },
         servers={k: checks[k] for k in ("sam3", "vllm") if k in checks},
     )
+    _record_preflight(meta, args, checks)
+    run = store.create_run_dir(tag, spec.name, sha, root=args.root)
+    meta.run_id = run.name
     meta.params["suite_spec"] = asdict(spec)
     if spec.gate == "G0" and args.limit_packs:
         meta.comparability_notes.append(f"G0 restricted to the first {args.limit_packs} packs.")
@@ -290,10 +313,14 @@ def _gate(spec, records, args, report):
 def _run(args, name, checks):
     spec = get_suite(name)
     with GpuWindowLock(args.lock_path, spec.hw_class):
-        if args.command == "all" and spec.hw_class == "realtime_exclusive":
+        if spec.hw_class == "realtime_exclusive" and (args.command == "all" or spec.gate in ("G2", "G3")):
             checks = _preflight(args, "realtime")
             if not checks["ok"]:
-                raise RuntimeError(str(checks["errors"]))
+                # Single-suite diagnostics can still run without GPU telemetry
+                # (e.g. simulated faults). Never waive a detected foreign PID.
+                if args.command == "all" or checks.get("contamination_flag") != "unknown" or checks.get("foreign_pids"):
+                    raise RuntimeError(str(checks["errors"]))
+                print(f"GPU status unknown, run ineligible for release. {checks['errors']}", file=sys.stderr)
         fn = _runner(spec.runner)
         run, meta = _new_run(args, spec, checks)
         completed = store.load_completed_keys(run)

@@ -70,7 +70,12 @@ class SceneObjectV3(SceneObject):
     top_z: float | None = None
     rim_z: float | None = None
     grasp_yaw: float | None = None
+    grasp_yaw_conf: float = 0.0
     grasp_width: float | None = None
+    obb_size_xy: tuple[float, float] | None = None
+    obb_yaw_rad: float | None = None
+    contour_xy: tuple[tuple[float, float], ...] | None = None
+    points_xyz: tuple[XYZ, ...] | None = None
     anchors: dict[str, XYZ] = field(default_factory=dict)
     relations: list[str] = field(default_factory=list)
     vel_xyz: XYZ = (0, 0, 0)

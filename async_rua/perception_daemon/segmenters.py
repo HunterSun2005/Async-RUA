@@ -365,7 +365,7 @@ def extract_query_labels_from_instruction(instruction: str) -> list[str]:
     if not instruction or not instruction.strip():
         return []
 
-    text = instruction.strip().lower()
+    text = instruction.strip().lower().replace("’", "'").replace("‘", "'")
     # Split possessive "'s" (e.g. "wooden cabinet's drawer" -> "wooden cabinet | drawer")
     text = _POSSESSIVE_RE.sub(" | ", text)
     # Remove stray quotes/apostrophes and turn clause punctuation into delimiters
@@ -396,6 +396,7 @@ def extract_query_labels_from_instruction(instruction: str) -> list[str]:
         while tokens and (
             tokens[-1] in _POSITIONAL_MODIFIERS
             or tokens[-1] in _LEADING_DETERMINERS
+            or tokens[-1] in {"not", "never", "without"}
         ):
             tokens.pop()
         if not tokens:
@@ -1210,6 +1211,12 @@ class Sam3Segmenter:
             self._http = httpx.Client(**kwargs)
         self._known: OrderedDict[str, None] = OrderedDict()
         self._lock = threading.Lock()
+        self._winning_prompts: dict[str, str] = {}
+
+    def reset_episode_cache(self) -> None:
+        with self._lock:
+            # Replace the map so in-flight requests can only update the old episode.
+            self._winning_prompts = {}
 
     def health(self) -> dict[str, Any]:
         status, data = self._request("GET", "/health", None)
@@ -1567,6 +1574,9 @@ class Sam3Segmenter:
             if rm.shape != (h, w):
                 raise ValueError(f"robot_mask shape {rm.shape} != frame shape {(h, w)}")
 
+        with self._lock:
+            episode = self._winning_prompts
+            winners = episode.copy()
         raw_prompts = list(expected_labels) if expected_labels else list(self.default_prompts)
         prompts = self._prepare_prompts(raw_prompts)
         if not prompts:
@@ -1614,42 +1624,44 @@ class Sam3Segmenter:
                         raise RuntimeError("SAM3 batch returned a different image_id")
                     results.update((text, data["results"].get(text, [])) for text in texts)
 
-            def first_hit(candidates: list[str]) -> list[dict[str, Any]]:
-                for text in candidates:
-                    if self.cancel_event.is_set():
-                        raise _Sam3Cancelled()
-                    if text in results:
-                        masks = results[text]
+            # Batch cached winners alongside uncached direct queries. Retry only
+            # labels with no usable masks, keeping visual cues at lower priority.
+            hits: dict[str, tuple[bool, list[Detection2D]]] = {}
+            matched_text: dict[str, str] = {}
+            for stage in range(3):
+                pending = []
+                for label, direct, visual in queries:
+                    if label in hits:
+                        continue
+                    winner = winners.get(label)
+                    if stage == 0:
+                        candidates = [winner] if winner else direct
+                    elif stage == 1:
+                        candidates = [t for t in direct if t != winner] if winner else []
                     else:
-                        data = self._post_segment_with_reupload(rgb, key, {**options, "text": text})
-                        masks = data.get("masks", [])
-                    if masks:
-                        return masks
-                return []
-
-            # Preserve candidate priority and legacy early exits. Only request
-            # visual cues for labels with no direct hit, reusing shared texts.
-            fetch_batch([t for _, direct, _ in queries for t in direct])
-            if self._supports_batch:
-                fetch_batch([t for _, direct, visual in queries
-                             if not any(results.get(d) for d in direct) for t in visual])
-
-            prompt_results: list[tuple[bool, list[Detection2D]]] = []
-            for label, direct, visual in queries:
-                masks = first_hit(direct)
-                used_visual_fallback = not masks and bool(visual)
-                if used_visual_fallback:
-                    masks = first_hit(visual)
-                dets = self._decode_and_filter_masks(
-                    masks,
-                    rgb=rgb,
-                    label=label,
-                    rm=rm,
-                    min_score=max(self.min_score, 0.34) if used_visual_fallback else self.min_score,
-                    max_results=None,
-                )
-                if dets:
-                    prompt_results.append((used_visual_fallback, dets))
+                        candidates = [t for t in visual if t != winner]
+                    if candidates:
+                        pending.append((label, candidates, visual))
+                fetch_batch([t for _, candidates, _ in pending for t in candidates])
+                for label, candidates, visual in pending:
+                    for text in candidates:
+                        if self.cancel_event.is_set():
+                            raise _Sam3Cancelled()
+                        if text not in results:
+                            data = self._post_segment_with_reupload(rgb, key, {**options, "text": text})
+                            results[text] = data.get("masks", [])
+                        if not results[text]:
+                            continue
+                        used_visual = text in visual
+                        dets = self._decode_and_filter_masks(
+                            results[text], rgb=rgb, label=label, rm=rm,
+                            min_score=max(self.min_score, 0.34) if used_visual else self.min_score,
+                        )
+                        if dets:
+                            hits[label] = (used_visual, dets)
+                            matched_text[label] = text
+                            break
+            prompt_results = [hits[label] for label, _, _ in queries if label in hits]
 
             # Cross-prompt mask deduplication: prefer direct hits over visual-container
             # fallbacks and higher confidence on ties so a fallback prompt (e.g. "ramekin" -> "bowl")
@@ -1671,6 +1683,9 @@ class Sam3Segmenter:
                 deduped.append((orig_idx, det))
             deduped.sort(key=lambda item: item[0])
             detections = [det for _, det in deduped]
+            with self._lock:
+                for det in detections:
+                    episode[det.label] = matched_text[det.label]
         except _Sam3Cancelled:
             return []
 

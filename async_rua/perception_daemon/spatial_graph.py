@@ -120,12 +120,12 @@ def annotate_relations(
             dx, dy = ox - x, oy - y
             key = other.short_id
             top = other.top_z if other.top_z is not None else oz + oh / 2
-            thin_support = oh <= 0.030 and top <= 0.035 and z > oz + 0.010
+            thin_support = oh <= 0.035
             stacked = (
                 z > oz + 0.008
-                and (abs((z - h / 2) - top) <= 0.028 or thin_support)
-                and abs(dx) <= ow / 2 + 0.025
-                and abs(dy) <= od / 2 + 0.025
+                and abs((z - h / 2) - top) <= (0.032 if thin_support else 0.028)
+                and abs(dx) <= ow / 2 + (w / 2 + 0.015 if thin_support else 0.025)
+                and abs(dy) <= od / 2 + (d / 2 + 0.015 if thin_support else 0.025)
             )
             if stacked:
                 on_rels.append("on:" + key)

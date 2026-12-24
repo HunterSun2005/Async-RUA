@@ -25,6 +25,7 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 from async_rua.contracts.types import ObjectStatus, RobotState, SceneObject
+from async_rua.contracts.types_v3 import SceneObjectV3, XYZ
 
 from .geometry_3d import FLAT_DZ_M, FusedObservation3D, labels_compatible
 
@@ -70,12 +71,22 @@ class _Track:
     missed_frames: int = 0
     pending_jump_count: int = 0
     pending_jump_pos: Optional[np.ndarray] = None
+    points_xyz: Optional[tuple[XYZ, ...]] = None
+    obb_size_xy: Optional[tuple[float, float]] = None
+    obb_yaw_rad: Optional[float] = None
+    contour_xy: Optional[tuple[tuple[float, float], ...]] = None
+
+    def set_geometry(self, obs: FusedObservation3D) -> None:
+        self.points_xyz = obs.points_xyz
+        self.obb_size_xy = obs.obb_size_xy
+        self.obb_yaw_rad = obs.obb_yaw_rad
+        self.contour_xy = obs.contour_xy
 
     def to_scene_object(self, now_ts_ns: Optional[int] = None) -> SceneObject:
         age = self.age_ms
         if now_ts_ns is not None and self.status != "tracked":
             age = max(age, max(0, int((now_ts_ns - self.last_seen_ns) // 1_000_000)))
-        return SceneObject(
+        obj = SceneObject(
             obj_id=self.obj_id,
             label=self.label,
             pos_xyz=(float(self.pos[0]), float(self.pos[1]), float(self.pos[2])),
@@ -87,6 +98,16 @@ class _Track:
             last_seen_ns=int(self.last_seen_ns),
             color_rgb=self.color_rgb,
         )
+        if (self.points_xyz is None and self.obb_size_xy is None
+                and self.obb_yaw_rad is None and self.contour_xy is None):
+            return obj
+        # Scene enrichment assigns the episode-local short ID later.
+        out = SceneObjectV3.from_v1(obj, short_id=self.obj_id)
+        out.points_xyz = self.points_xyz
+        out.obb_size_xy = self.obb_size_xy
+        out.obb_yaw_rad = self.obb_yaw_rad
+        out.contour_xy = self.contour_xy
+        return out
 
 
 class ObjectRegistry:
@@ -105,6 +126,7 @@ class ObjectRegistry:
         stale_timeout_ms: int = 2000,
         purge_timeout_ms: Optional[int] = 30_000,
         min_occluded_conf: float = 0.20,
+        established_occluded_floor: float = 0.35,
         target_moved_threshold_m: float = 0.02,
         jump_confirm_frames: int = 2,
         fast_confirm_dist_m: float = 0.045,
@@ -123,6 +145,7 @@ class ObjectRegistry:
         self.stale_timeout_ms = int(stale_timeout_ms)
         self.purge_timeout_ms = int(purge_timeout_ms) if purge_timeout_ms is not None else None
         self.min_occluded_conf = float(min_occluded_conf)
+        self.established_occluded_floor = float(established_occluded_floor)
         self.target_moved_threshold_m = float(target_moved_threshold_m)
         self.jump_confirm_frames = max(1, int(jump_confirm_frames))
         self.fast_confirm_dist_m = float(fast_confirm_dist_m)
@@ -386,6 +409,7 @@ class ObjectRegistry:
                     hits=1,
                     missed_frames=0,
                 )
+                self._tracks[obj_id].set_geometry(obs)
                 matched_obs[j] = self._tracks[obj_id]
 
             updated = [] if full_frame else [matched_obs[j].to_scene_object() for j in sorted(matched_obs)]
@@ -402,7 +426,10 @@ class ObjectRegistry:
             tr.status = "occluded"
             tau = max(600.0, float(self.stale_timeout_ms))
             decayed = tr.peak_conf * math.exp(-age_ms / tau) - 0.015 * min(3, tr.missed_frames)
-            tr.conf = float(max(self.min_occluded_conf, min(tr.conf, decayed)))
+            floor = self.min_occluded_conf
+            if tr.hits >= 2 and tr.peak_conf >= 0.55:
+                floor = max(floor, self.established_occluded_floor)
+            tr.conf = float(max(floor, min(tr.conf, decayed)))
         else:
             tr.status = "stale"
             extra_ms = float(age_ms - self.stale_timeout_ms)
@@ -492,7 +519,9 @@ class ObjectRegistry:
         )
         tr.quat_xyzw = obs.quat_xyzw
         tr.conf = float(obs.conf)
-        tr.peak_conf = float(obs.conf)
+        tr.peak_conf = max(tr.peak_conf, float(obs.conf))
+        if not tr.pending_jump_count:
+            tr.set_geometry(obs)
         tr.status = "tracked"
         tr.last_seen_ns = int(timestamp_ns)
         tr.age_ms = 0
