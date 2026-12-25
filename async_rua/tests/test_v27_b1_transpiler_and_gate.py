@@ -186,7 +186,8 @@ def _center_place(train, val):
 
 
 def _move_release(train, val):
-    train[-1]["messages"][-1].update(content="move(o1.top)\nrelease(w=80)")
+    for row in train[-3:]:
+        row["messages"][-1].update(content="move(o1.top)\nrelease(w=80)")
 
 
 def _oow(train, val):

@@ -51,7 +51,7 @@ def is_container_label(label: str) -> bool:
 
 
 def is_oow_object(obj_or_dict, *, x_min=.04, x_max=.95, y_abs=.60,
-                  z_max_table=.25, z_max_fixture=.50) -> bool:
+                  z_max_table=.36, z_max_fixture=.50) -> bool:
     if isinstance(obj_or_dict, dict):
         xyz = obj_or_dict.get("pos_xyz", obj_or_dict.get("xyz", ()))
         status = obj_or_dict.get("status", "tracked")

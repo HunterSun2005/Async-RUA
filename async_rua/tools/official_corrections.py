@@ -8,7 +8,7 @@ from pathlib import Path
 
 from async_rua.tools import dataset_output, read_jsonl, scene_objects, write_row
 from async_rua.tools.augment_async import _Pack, _verified
-from async_rua.tools.import_official import SOURCE
+from async_rua.tools.import_official import SOURCE, V27_SFT_DATASET
 from async_rua.tools.official_cells import Unsupported
 from async_rua.tools.official_recovery import simple_stop
 from async_rua.tools.replay_official import NoRetry, _execute_line, _pose, _reset, bind_line
@@ -106,12 +106,14 @@ def recovery_pack(raw, i, lines, *, som_mode="off", prompt_profile="v26"):
     before, after = raw["snapshots"][i:i+2]
     stop = raw["rpcs"][i]["stop"]
     reason = "+".join(k for k in ("blocked", "stalled") if stop[k])
-    pack = _Pack(raw, scene_objects(raw["snapshots"][0]), v25=prompt_profile == "v27",
+    pack = _Pack(raw, scene_objects(raw["snapshots"][0]),
                  som_mode=som_mode, prompt_profile=prompt_profile)
     failed = pack.turn([lines[0]], before, tier="S2", defer=True)
     pack.settle([failed], failed=True)
     pack.turn([lines[1]], after, tier="S2", note=f"[SETTLED] move failed reason={reason}")
     row = pack.result("observed_recovery", i)
+    if prompt_profile == "v27":
+        row["dataset"] = V27_SFT_DATASET
     row.update(recovery_verified=True, source_rpc_indices=[i, i+1],
                source_steps=[s["step"] for s in raw["snapshots"][i:i+3]],
                parent_encoding="raw_rpc", frame_source=raw["frame_source"])

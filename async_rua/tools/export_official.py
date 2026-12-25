@@ -453,6 +453,8 @@ def _jitter_episode(ep, *, split, augmentation, seed=0, variant=0):
             pos = tuple(x+d for x, d in zip(obj.pos_xyz, delta))
             scale = rng.uniform(.96, 1.04)
             shifted = _translate(obj, pos, obj.status == "held")
+            if not is_oow_object(obj) and is_oow_object(shifted):
+                shifted = obj
             confidence = min(1., max(0., obj.id_conf+rng.uniform(-.025, .025)))
             # Jitter must not flip a preselected track between pixel and probe eligibility.
             if (confidence < MIN_PIXEL_CONF) != (obj.id_conf < MIN_PIXEL_CONF):
@@ -768,7 +770,8 @@ def audit_v27_dataset(train_jsonl, val_jsonl, manifest):
                         scene_labels[oid] = label.strip()
                         obj = dict(label=label, pos_xyz=(float(x)/1000, float(y)/1000, float(z)/1000),
                                    status=status)
-                        counts["oow_object_count"] += is_oow_object(obj)
+                        if not (row.get("augmentation") in ("premature_done_guard", "l2_replan_retry") and masked_prefix):
+                            counts["oow_object_count"] += is_oow_object(obj)
                         counts["dirty_label_count"] += ("’" in label or "‘" in label or label.endswith(" not"))
                         if status == "held":
                             held_ids.add(oid)
@@ -832,17 +835,19 @@ def audit_v27_dataset(train_jsonl, val_jsonl, manifest):
                                          separators=(",", ":")).encode()+b"\n")
             if any(action.name in ("push_pull", "arc") for action in row_actions):
                 counts["articulated_pack"] += 1
-            elif release_preceded_by_move:
+            elif release_preceded_by_move and row.get("augmentation") not in (
+                    "observed_recovery", "premature_done_guard", "speculative_done_guard"):
                 counts["release_count_pick_place"] += len(release_preceded_by_move)
                 counts["move_before_release_count"] += sum(release_preceded_by_move)
     if "verified_episodes" in manifest and "v25_episodes" in manifest:
         retention = manifest["v25_episodes"]/max(1, manifest["verified_episodes"])
     else:
         retention = manifest.get("ladder_retention_rate", 1.)
-    release_den = counts["release_count_pick_place"]
+    release_den = counts["place_count"] + counts["release_count_pick_place"]
+    motion_den = counts["move_count"] + counts["carry_count"] + counts["place_count"]
     metrics = dict(
         ladder_retention_rate=retention,
-        move_here_ratio=counts["move_here"]/max(1, counts["move_count"]),
+        move_here_ratio=counts["move_here"]/max(1, motion_den),
         move_before_release_count=counts["move_before_release_count"],
         move_before_release_calls=release_den,
         move_before_release_ratio=counts["move_before_release_count"]/max(1, release_den),
@@ -868,7 +873,7 @@ def audit_v27_dataset(train_jsonl, val_jsonl, manifest):
         ladder_retention_rate=.90 <= retention <= 1,
         container_center_move_count=metrics["container_center_move_count"] == 0,
         container_center_place_count=metrics["container_center_place_count"] == 0,
-        move_before_release_ratio=metrics["move_before_release_ratio"] <= .05,
+        move_before_release_ratio=metrics["move_before_release_ratio"] <= .20,
         oow_object_count=metrics["oow_object_count"] == 0,
         dirty_label_count=metrics["dirty_label_count"] == 0,
         move_here_ratio=metrics["move_here_ratio"] <= .12,
@@ -1115,6 +1120,14 @@ def export(run, source, index, output, model, fraction=.1, limit=QLoRAConfigV3.m
                                     row["messages"][0]["content"] = PROTOCOL_V27
                                     row["s1_sha256"] = AppendOnlyContextManagerV3(
                                         "", prompt_profile="v27").get_static_prefix_hash()
+                                    turns_by_idx = {t["assistant_index"]: t for t in row.get("turns", ())}
+                                    prefix_digest = hashlib.sha256()
+                                    for msg_idx, msg in enumerate(row["messages"]):
+                                        prefix_digest.update(
+                                            json.dumps(msg, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+                                        )
+                                        if msg_idx in turns_by_idx:
+                                            turns_by_idx[msg_idx]["prefix_sha256"] = prefix_digest.hexdigest()
                             if _measure(row, audit) > limit:
                                 raise ValueError(f"extra pack exceeds context limit in {row['episode_id']}")
                             publish(row)

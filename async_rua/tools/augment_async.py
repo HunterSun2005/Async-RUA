@@ -1047,7 +1047,7 @@ def _augment_v27_slice(ep, actions, kind, seed, variant, *, som_mode="id_pill", 
                   note="first object placed; second target remains", objects=scene,
                   refresh=[o.short_id for o in scene])
         pack.counterfactual_turn = len(pack.turns)
-        pack.turn([f"probe({second_oid})"], review, tier="S2", objects=scene)
+        pack.turn([f"probe({second_oid})" if second_oid else 'look("wrist")'], review, tier="S2", objects=scene)
         for j in range(second_i, len(actions)):
             if actions[j].name != "done":
                 own_snap = snaps[indices[j]]
