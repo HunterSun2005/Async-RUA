@@ -106,6 +106,7 @@ class Reconstruction:
         self.trace["measurements"].append(dict(turn=self.turn, step=self.sim.steps, **thing))
 
     def snapshot(self):
+        from async_rua.sim_wallclock.libero_adapter import libero_camera_dict_to_calibration
         step = self.sim.steps
         scene = []
         for oid, (seen, thing) in self.tracks.items():
@@ -120,6 +121,15 @@ class Reconstruction:
             enriched.grasp_yaw = None  # A printed grip suggestion is not a commanded wrist rotation.
             scene.append(enriched)
         frames = {}
+        camera_calibrations = {}
+        try:
+            obs = self.sim.observe(cams=["agentview", "wrist"], robot_mask=True)
+            camera_calibrations = {
+                cam: asdict(libero_camera_dict_to_calibration(cam, value))
+                for cam, value in obs.get("cameras", {}).items()
+            }
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass
         for cam in ("agentview", "wrist"):
             path = self.directory / f"{step:04}-{cam}.jpg"
             if not path.exists():
@@ -132,6 +142,7 @@ class Reconstruction:
             pinched_body=pinched_body(self.sim) if self.relaxed_sim else None, opening=self.host.grip_goal,
             objects=[asdict(o) for o in annotate_relations(scene)], frames=frames,
             frame_seqs={cam: step for cam in frames},
+            camera_calibrations=camera_calibrations,
         ))
 
     def motion(self, name, args, kw):
@@ -441,12 +452,15 @@ class LadderRejected(Unsupported):
     """No v2.5 encoding passed verification."""
 
 
-def resolve_ladder_v25(ep, cache_entry, *, server=None, seed=0):
+def resolve_ladder_v25(ep, cache_entry, *, server=None, seed=0, v27=False):
     """Stop at the first passing encoding. Once physics fails, replay every retry."""
     replay = False
     for level in ("L0", "L1", "L2"):
         try:
-            view = reground_episode_v25(ep, cache_entry, seed=seed, ladder_level=level)
+            kwargs = dict(seed=seed, ladder_level=level)
+            if v27:
+                kwargs["v27"] = True
+            view = reground_episode_v25(ep, cache_entry, **kwargs)
         except BindingError:
             continue
         audit = view.get("geometry_audit") or verify_reground_geometry(view)
@@ -472,9 +486,11 @@ def _replay_batch(batch):
     server = Server()
     verified = []
     try:
-        for ep, entry, seed in batch:
+        for item in batch:
+            ep, entry, seed = item[:3]
+            v27 = item[3] if len(item) > 3 else False
             try:
-                verified.append(resolve_ladder_v25(ep, entry, server=server, seed=seed))
+                verified.append(resolve_ladder_v25(ep, entry, server=server, seed=seed, v27=v27))
             except LadderRejected:
                 continue
     finally:
@@ -482,7 +498,7 @@ def _replay_batch(batch):
     return verified
 
 
-def run_parallel_ladder_v25(episodes, cache, *, workers=8, seed=0):
+def run_parallel_ladder_v25(episodes, cache, *, workers=8, seed=0, v27=False):
     """Group expensive resets by task, reuse one Server per batch, preserve input order."""
     episodes = list(episodes.values() if isinstance(episodes, dict) else episodes)
     cache = cache or {}
@@ -492,12 +508,15 @@ def run_parallel_ladder_v25(episodes, cache, *, workers=8, seed=0):
         entry = cache.get(eid)
         if workers <= 0:
             try:
-                accepted[eid] = resolve_ladder_v25(ep, entry, seed=seed)
+                accepted[eid] = resolve_ladder_v25(ep, entry, seed=seed, v27=v27)
             except LadderRejected:
                 pass
             continue
         try:
-            view = reground_episode_v25(ep, entry, seed=seed, ladder_level="L0")
+            kwargs = dict(seed=seed, ladder_level="L0")
+            if v27:
+                kwargs["v27"] = True
+            view = reground_episode_v25(ep, entry, **kwargs)
             audit = view["geometry_audit"]
             if (view["lines"] and not view.get("unresolved_grasps") and not view.get("soft_unresolved_grasp")
                     and not audit["needs_physics_replay"] and _geometry_passes(audit)):
@@ -505,7 +524,7 @@ def run_parallel_ladder_v25(episodes, cache, *, workers=8, seed=0):
                 continue
         except BindingError:
             pass
-        pending.setdefault(ep["task_id"], []).append((ep, entry, seed))
+        pending.setdefault(ep["task_id"], []).append((ep, entry, seed, v27))
     if pending:
         task_groups = sorted(pending.values(), key=len, reverse=True)
         n_workers = min(workers, len(task_groups))
@@ -529,7 +548,8 @@ def run_parallel_ladder_v25(episodes, cache, *, workers=8, seed=0):
     return views, dict(histogram)
 
 
-def run_one(episode, directory, *, relaxed_sim=False, repair=None, recover_missing=False):
+def run_one(episode, directory, *, relaxed_sim=False, repair=None, recover_missing=False,
+            allow_short_contact_noop=False):
     from rua_harness.benches.libero.server import Server
     from rua_harness.kernel.host import CallFailed
 
@@ -562,7 +582,8 @@ def run_one(episode, directory, *, relaxed_sim=False, repair=None, recover_missi
         modes = [True] if repair or report["adjustments"] else [False, True]
         for exact in modes:
             report.update(stage="transpile", encoding="waypoints" if exact else "compact", reason="")
-            ep = transpile_episode(trace, verify_replay=True, preserve_waypoints=exact)
+            ep = transpile_episode(trace, verify_replay=True, preserve_waypoints=exact,
+                                   allow_short_contact_noop=allow_short_contact_noop)
             report["adjustments"] = ep.trace.get("adjustments", [])
             report.update(transpiled=ep.transpile_valid, kinematic=ep.replay_verified, actions=len(ep.lines))
             if not trace["success"]:

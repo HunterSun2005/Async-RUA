@@ -147,17 +147,22 @@ def _arc_point(start, center, axis, degrees):
     return point
 
 
-def _contact_motion(trace, i, args, snap, indices):
+def _contact_motion(trace, i, args, snap, indices, *, allow_short_contact_noop: bool = False):
     """Use two adjacent *observations*, never an interrupted controller goal."""
     rpc = trace["rpcs"][i]
     stop = rpc.get("stop") or {}
     if (trace.get("success") is not True or trace.get("source_success") is False
             or not (trace.get("suite", "").startswith("libero") or trace.get("source") in (SOURCE, "official"))
             or rpc["name"] not in ("goto", "push", "pull", "push_pull", "arc")
-            or not (stop.get("blocked") or stop.get("stalled"))
+            or not (stop.get("blocked") or stop.get("stalled") or rpc.get("status") in ("blocked", "stalled"))
             or any(stop.get(k) for k in ("jammed", "stretched", "at_limit"))
-            or args.get("grip_change") or indices[snap:snap+2] != [i, i+1]):
+            or args.get("grip_change") or snap + 1 >= len(indices)
+            or not (indices[snap] <= i < indices[snap+1] <= i + 1)):
         return None
+    if indices[snap] < i:
+        motion_names = {"goto", "push", "pull", "push_pull", "arc", "gripper"}
+        if any(trace["rpcs"][j].get("name") in motion_names for j in range(indices[snap], i)):
+            return None
     before, after = trace["snapshots"][snap:snap+2]
     holding = before.get("holding")
     if (type(holding) is not bool or after.get("holding") is not holding
@@ -166,10 +171,14 @@ def _contact_motion(trace, i, args, snap, indices):
                 and before["pinched_body"] != after["pinched_body"])):
         return None
     start, end = (s.get("eef_pose", [])[:3] for s in (before, after))
-    if (len(start) != 3 or len(end) != 3 or not all(map(math.isfinite, (*start, *end)))
-            or math.dist(start, end) < .005 - 1e-12):
+    if len(start) != 3 or len(end) != 3 or not all(map(math.isfinite, (*start, *end))):
         return None
     delta = [y-x for x, y in zip(start, end)]
+    if math.dist(start, end) < .005 - 1e-12:
+        if not allow_short_contact_noop:
+            return None
+        return "noop", dict(xyz=end), dict(index=i, kind="contact_stop_noop", start_xyz=start,
+                                end_xyz=end, delta_xyz=delta, action="noop")
     adjustment = dict(index=i, kind="contact_stop", start_xyz=start, end_xyz=end, delta_xyz=delta)
     if "center" in args and (rpc["name"] == "arc" or "deg" in args or "angle" in args):
         axis, _ = _arc_axis(args.get("axis", "z"))
@@ -191,7 +200,7 @@ def _push_line(args):
     return f"push_pull(here,dxyz=({mm}))"
 
 
-def _motions(trace, *, indexed=False, adjustments=None):
+def _motions(trace, *, indexed=False, adjustments=None, allow_short_contact_noop: bool = False):
     """Normalize relative motion using the TCP immediately before the RPC."""
     snapshots = trace["snapshots"]
     indices = [s.get("rpc_index", j) for j, s in enumerate(snapshots)]
@@ -210,13 +219,17 @@ def _motions(trace, *, indexed=False, adjustments=None):
         if args.get("dry_run") or rpc.get("status") in ("not_executed", "rejected"):
             continue
         status = rpc.get("status", "completed")
-        if status == "interrupted":
-            contact = _contact_motion(trace, i, args, snap, indices)
+        if status in ("interrupted", "blocked", "stalled"):
+            contact = _contact_motion(trace, i, args, snap, indices,
+                                      allow_short_contact_noop=allow_short_contact_noop)
             if contact:
                 name, args, correction = contact
                 tcp = args["xyz"]
                 if adjustments is not None:
                     adjustments.append(correction)
+                if name == "noop":
+                    status = "ok"
+                    continue
                 status = "ok"
         if status not in ("completed", "noop", "ok"):
             raise ValueError(f"unsettled RPC {i}")
@@ -371,13 +384,15 @@ def compact_action_line(line: str, *, xyz_decimals: int = 1, quat_decimals: int 
     return out
 
 
-def _mine(episode, *, preserve_waypoints=False):
+def _mine(episode, *, preserve_waypoints=False, allow_short_contact_noop=False):
     trace = episode.trace
     snapshots = trace["snapshots"]
     corrections = []
-    motions = list(_motions(trace, adjustments=corrections))
+    motions = list(_motions(trace, adjustments=corrections,
+                            allow_short_contact_noop=allow_short_contact_noop))
     if corrections:
-        previous = [a for a in trace.get("adjustments", []) if a["kind"] != "contact_stop"]
+        previous = [a for a in trace.get("adjustments", [])
+                    if a["kind"] not in ("contact_stop", "contact_stop_noop")]
         episode.trace = dict(trace, adjustments=previous + corrections)
     holding = snapshots[0].get("holding", False)
 
@@ -470,10 +485,12 @@ def _mine(episode, *, preserve_waypoints=False):
         i += 1
 
 
-def transpile_episode(trace, *, verify_replay=False, preserve_waypoints=False) -> TranspiledEpisode:
+def transpile_episode(trace, *, verify_replay=False, preserve_waypoints=False,
+                      allow_short_contact_noop=False) -> TranspiledEpisode:
     episode = TranspiledEpisode(trace)
     try:
-        _mine(episode, preserve_waypoints=preserve_waypoints)
+        _mine(episode, preserve_waypoints=preserve_waypoints,
+              allow_short_contact_noop=allow_short_contact_noop)
         for turn in episode.turns:
             parse_action_lines(turn)
             episode.token_estimates.append(estimate_tokens(turn))

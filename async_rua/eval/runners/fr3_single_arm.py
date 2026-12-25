@@ -21,6 +21,9 @@ def run_fr3_single_arm(
     max_sim_steps=350,
     timeout_s=120.0,
     export_video=False,
+    som_mode="off",
+    prompt_profile="v26",
+    seed_distractor_prompts=False,
 ) -> dict:
     from async_rua.contracts import TaskSpec
     from async_rua.runner import AsyncRUARunner, RunnerConfig
@@ -48,6 +51,9 @@ def run_fr3_single_arm(
             timeout_s=timeout_s,
             record_dir=str(trial / "records"),
             seed=index,
+            som_mode=som_mode,
+            prompt_profile=prompt_profile,
+            seed_distractor_prompts=False,
         )
         task = TaskSpec("fr3_3w_single_arm_lid_capping", instruction, [], {}, timeout_s=timeout_s, seed=index)
         hal = Fr3WorkcellWallClockHAL(

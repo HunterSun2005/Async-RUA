@@ -46,10 +46,12 @@ def _snapshot(trace, hal, objects, ids):
                 objects=[asdict(o) for o in scene],
                 affordance={o.short_id: o.anchors for o in scene},
                 spatial_graph={o.short_id: o.relations for o in scene},
-                frames={}, frame_seqs={}, pixels={})
+                frames={}, frame_seqs={}, pixels={}, camera_calibrations={})
     directory = Path(trace["frame_dir"])
     directory.mkdir(parents=True, exist_ok=True)
     for cam, frame in hal.get_rgbd_frames().items():
+        if getattr(frame, "calibration", None) is not None:
+            snap["camera_calibrations"][cam] = asdict(frame.calibration)
         path = directory / f"{len(trace['snapshots']):04d}-{cam}.jpg"
         Image.fromarray(frame.rgb).resize((384, 384), Image.Resampling.LANCZOS).save(path, quality=82)
         snap["frames"][cam] = str(path)

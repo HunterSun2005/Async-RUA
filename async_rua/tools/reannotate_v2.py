@@ -21,7 +21,9 @@ from async_rua.perception_daemon.geometry_3d import (
     ViewDetection3D, back_project_mask, estimate_surrounding_ring_z,
     fuse_multiview_detections, project_world_points,
 )
-from async_rua.perception_daemon.segmenters import Sam3Segmenter, extract_query_labels_from_instruction
+from async_rua.perception_daemon.segmenters import (
+    Sam3Segmenter, expand_seed_query_labels, extract_query_labels_from_instruction,
+)
 from async_rua.perception_daemon.spatial_graph import LIBERO_FRAME, annotate_relations, frame_from_calibration
 from async_rua.scheduler.action_line_parser import parse_action_line
 from async_rua.scheduler.streaming_engine import BindingError, LateBinder
@@ -36,6 +38,56 @@ DEFAULT_URL = "http://127.0.0.1:18301"
 
 
 _SHARED_SERVER = None
+
+_CAMERA_RIMS = ("rim_front", "rim_back", "rim_left", "rim_right")
+_CONTAINER_LABELS = ("basket", "bowl", "plate", "tray", "box", "drawer", "cabinet", "caddy",
+                     "bin", "pot", "rack", "microwave", "basin", "mug", "cup")
+_TALL_FIXTURE_LABELS = ("cabinet", "microwave", "shelf", "rack", "stove")
+
+
+def is_container_label(label: str) -> bool:
+    text = str(label).casefold()
+    return any(token in text for token in _CONTAINER_LABELS)
+
+
+def is_oow_object(obj_or_dict, *, x_min=.04, x_max=.95, y_abs=.60,
+                  z_max_table=.25, z_max_fixture=.50) -> bool:
+    if isinstance(obj_or_dict, dict):
+        xyz = obj_or_dict.get("pos_xyz", obj_or_dict.get("xyz", ()))
+        status = obj_or_dict.get("status", "tracked")
+        label = obj_or_dict.get("label", "")
+    else:
+        xyz = getattr(obj_or_dict, "pos_xyz", ())
+        status = getattr(obj_or_dict, "status", "tracked")
+        label = getattr(obj_or_dict, "label", "")
+    if status == "held" or len(xyz) < 3:
+        return False
+    x, y, z = map(float, xyz[:3])
+    z_max = z_max_fixture if any(token in str(label).casefold() for token in _TALL_FIXTURE_LABELS) else z_max_table
+    return x < x_min or x > x_max or abs(y) > y_abs or z < -.05 or z > z_max
+
+
+def extract_placement_landmark(instruction: str) -> str | None:
+    text = " ".join(str(instruction).casefold().split())
+    verbs = list(re.finditer(r"\b(?:place|put|set|drop|insert|stack|move)\b", text))
+    if not verbs:
+        return None
+    clause = text[verbs[-1].start():]
+    clause = re.split(r"\band\s+(?:close|turn|open|push)\b", clause, maxsplit=1)[0]
+    prep = re.compile(
+        r"\b(?:to\s+the\s+(?:left|right)\s+of|in\s+front\s+of|behind|next\s+to|inside|into|onto|under|near|beside|to|on|in)\b"
+    )
+    matches = list(prep.finditer(clause))
+    if not matches:
+        return None
+    phrase = clause[matches[-1].end():].strip(" ,.")
+    known = set(_CONTAINER_LABELS) | {"stove", "shelf", "table", "counter", "sink"}
+    noun_matches = [m for m in re.finditer(r"\b[a-z][a-z-]*\b", phrase)
+                    if m.group(0) in known]
+    if noun_matches:
+        return noun_matches[0].group(0)
+    words = re.findall(r"[a-z][a-z-]*", phrase)
+    return words[-1] if words else None
 
 
 def _usable_label(label):
@@ -132,13 +184,22 @@ def _cache_row(ep, segmenter, *, affordance_profile="v26"):
         if name == "goto" and (hit := _pixel_hit(frame, args["xyz"])):
             hits[str(i)] = hit
     row = {k: ep[k] for k in ("episode_id", "suite", "task_id", "seed", "init_state_sha256", "instruction")}
+    calibration = frame.calibration
+    if calibration is None:
+        calibration_dict = {}
+    elif hasattr(calibration, "__dataclass_fields__"):
+        calibration_dict = asdict(calibration)
+    else:
+        calibration_dict = dict(vars(calibration))
     return dict(row, query_labels=labels, affordance_profile=affordance_profile,
+                camera_calibrations={CAM: calibration_dict} if calibration is not None else {},
                 sam3_objects=[asdict(o) for o in scene],
                 obj_pixels=pixels, rpc_pixel_hits=hits)
 
 
 def build_sam3_v2_cache(verified_jsonl: Path, output_jsonl: Path, *, sam3_url: str = DEFAULT_URL,
-                        limit: int | None = None, affordance_profile: str = "v26") -> dict:
+                        limit: int | None = None, affordance_profile: str = "v26",
+                        seed_distractor_prompts: bool = False) -> dict:
     """Append at most limit new episodes. Failed measurements remain retryable."""
     if verified_jsonl.resolve() == output_jsonl.resolve() or (limit is not None and limit < 0):
         raise ValueError("expected distinct paths and non-negative limit")
@@ -169,6 +230,8 @@ def build_sam3_v2_cache(verified_jsonl: Path, output_jsonl: Path, *, sam3_url: s
         with Sam3Segmenter(url=sam3_url, prompt_fallback=True) as segmenter, output_jsonl.open("a") as out:
             for ep in pending:
                 row = _cache_row(ep, segmenter, affordance_profile=affordance_profile)
+                if seed_distractor_prompts:
+                    row["query_labels"] = expand_seed_query_labels(row["query_labels"], enable_distractors=True)
                 if needs_separator:
                     out.write("\n")
                     needs_separator = False
@@ -193,7 +256,7 @@ def _translate(obj, tcp, holding):
                    rim_z=None if obj.rim_z is None else obj.rim_z+delta[2])
 
 
-def persistent_scene(ep, cache_entry, *, seed=0):
+def persistent_scene(ep, cache_entry, *, seed=0, filter_oow=False):
     """Also usable on raw correction traces, whose failed RPC cannot be transpiled."""
     cache = cache_entry or {}
     for key in ("episode_id", "init_state_sha256", "task_id", "suite", "seed", "instruction"):
@@ -201,11 +264,12 @@ def persistent_scene(ep, cache_entry, *, seed=0):
             raise ValueError(f"cache {key} mismatch for {ep['episode_id']}")
     rng = random.Random(f"scene/{seed}/{ep['episode_id']}")
     sam = [o for o in scene_objects(dict(objects=cache.get("sam3_objects", [])))
-           if _usable_label(o.label)]
+           if _usable_label(o.label) and (not filter_oow or not is_oow_object(o))]
     scene = list(sam)
     used = {o.short_id for o in scene}
     for o in scene_objects(ep["snapshots"][0]):
-        if not _usable_label(o.label) or any(math.dist(o.pos_xyz, s.pos_xyz) <= .06 for s in sam):
+        if (not _usable_label(o.label) or (filter_oow and is_oow_object(o)
+                or any(math.dist(o.pos_xyz, s.pos_xyz) <= .06 for s in sam))):
             continue
         oid = o.short_id
         if sam or not oid or oid in used:
@@ -231,9 +295,14 @@ def persistent_scene(ep, cache_entry, *, seed=0):
             held_id = None
         prev = holding
         scene = annotate_relations([replace(o, relations=[], age_ms=rng.randint(10, 45)) for o in scene])
-        snaps.append(dict(snap, objects=[asdict(o) for o in scene],
+        snap_out = dict(snap, objects=[asdict(o) for o in scene],
                           pixels={CAM: cache.get("obj_pixels", {})},
-                          rpc_pixel_hits=cache.get("rpc_pixel_hits", {})))
+                          rpc_pixel_hits=cache.get("rpc_pixel_hits", {}))
+        if "camera_calibrations" not in snap_out:
+            calibrations = cache.get("camera_calibrations") or cache.get("cameras")
+            if calibrations:
+                snap_out["camera_calibrations"] = calibrations
+        snaps.append(snap_out)
     return dict(ep, snapshots=snaps)
 
 
@@ -243,20 +312,21 @@ def _same_category(a, b):
     return bool(left and right and (left <= right or right <= left))
 
 
-def persistent_scene_v25(ep, cache_entry, *, seed=0):
+def persistent_scene_v25(ep, cache_entry, *, seed=0, filter_oow=False):
     """Associate each GT track once, then transport held geometry at a rigid offset."""
     cache = cache_entry or {}
     for key in ("episode_id", "init_state_sha256", "task_id", "suite", "seed", "instruction"):
         if key in cache and cache[key] != ep[key]:
             raise ValueError(f"cache {key} mismatch for {ep['episode_id']}")
     sam = [replace(o, grasp_yaw=None) for o in scene_objects(dict(objects=cache.get("sam3_objects", [])))
-           if _usable_label(o.label)]
+           if _usable_label(o.label) and (not filter_oow or not is_oow_object(o))]
     scene = list(sam)
     used = {o.short_id for o in sam}
     matches = {}
     for snap in ep["snapshots"]:
         for gt in scene_objects(snap):
-            if gt.obj_id in matches or not _usable_label(gt.label):
+            if (gt.obj_id in matches or not _usable_label(gt.label)
+                    or (filter_oow and is_oow_object(gt))):
                 continue
             near = [o for o in sam if math.dist(o.pos_xyz, gt.pos_xyz) <= .06]
             if near:
@@ -300,9 +370,14 @@ def persistent_scene_v25(ep, cache_entry, *, seed=0):
                 held_id = None
         previous = holding
         scene = annotate_relations([replace(o, relations=[]) for o in scene], frame=LIBERO_FRAME)
-        snaps.append(dict(snap, objects=[asdict(o) for o in scene],
+        snap_out = dict(snap, objects=[asdict(o) for o in scene],
                           pixels={CAM: cache.get("obj_pixels", {})},
-                          rpc_pixel_hits=cache.get("rpc_pixel_hits", {})))
+                          rpc_pixel_hits=cache.get("rpc_pixel_hits", {}))
+        if "camera_calibrations" not in snap_out:
+            calibrations = cache.get("camera_calibrations") or cache.get("cameras")
+            if calibrations:
+                snap_out["camera_calibrations"] = calibrations
+        snaps.append(snap_out)
     return dict(ep, snapshots=snaps, gt_to_scene=matches)
 
 
@@ -350,16 +425,22 @@ def clean_pixel_hit(hit, motion, *, grasp_fallback=False):
 _CARDINAL_RIMS = ("rim_north", "rim_south", "rim_east", "rim_west")
 
 
-def _anchors(obj, motion):
+def _anchors(obj, motion, *, holding=False, v27=False):
     anchors = {"center": obj.pos_xyz, **obj.anchors}
     if obj.top_z is not None:
         anchors.setdefault("top", (*obj.pos_xyz[:2], obj.top_z))
         anchors.setdefault("grip", (*obj.pos_xyz[:2], max(obj.pos_xyz[2], obj.top_z-.025)))
-    if motion in ("move", "carry", "place"):
+    if v27 and motion in ("carry", "place") and is_container_label(obj.label):
+        names = ("top",)
+    elif v27 and motion == "move" and holding and is_container_label(obj.label):
+        names = ("top",)
+    elif motion in ("move", "carry", "place"):
         names = ("top", "center")
     elif motion in ("grasp", "approach"):
         container = any(k in obj.label.casefold() for k in ("bowl", "cup", "mug", "pot"))
-        if container and any(k in anchors for k in _CARDINAL_RIMS):
+        if v27 and container and any(k in anchors for k in _CAMERA_RIMS):
+            names = _CAMERA_RIMS
+        elif container and any(k in anchors for k in _CARDINAL_RIMS):
             names = _CARDINAL_RIMS
         else:
             names = ("grip", "top", "center", "handle")
@@ -371,7 +452,7 @@ def _anchors(obj, motion):
 def resolve_ref_v25(point, objects, *, motion="move", pixel_hit=None,
                     anchor_radius_m=.08, pure_anchor_radius_m=.020,
                     offset_quant_mm=5, role_oid=None, holding=False, place_oid=None,
-                    prefer_surface_top=False):
+                    prefer_surface_top=False, v27=False, landmark_label=None):
     """Return (bounded reference, vertical clearance in mm), or no binding."""
     surface = motion in ("carry", "place")
     candidates = []
@@ -381,16 +462,21 @@ def resolve_ref_v25(point, objects, *, motion="move", pixel_hit=None,
         destination = motion == "move" and holding and obj.short_id == place_oid
         if not destination and role_oid is not None and role_oid != obj.short_id:
             continue
-        for rank, (name, xyz) in enumerate(_anchors(obj, motion)):
+        for rank, (name, xyz) in enumerate(_anchors(obj, motion, holding=holding, v27=v27)):
             xy = math.dist(point[:2], xyz[:2])
-            dist = xy if surface else math.dist(point, xyz)
-            preferred = destination and name == "top"
+            landmark = bool(v27 and holding and landmark_label
+                           and landmark_label in obj.label.casefold() and xy <= .30 + 1e-12)
+            dist = xy if surface or landmark else math.dist(point, xyz)
+            preferred = (destination and name == "top") or landmark
             if motion == "move":
                 if xy > (.30 if preferred else .15) + 1e-12 or abs(point[2]-xyz[2]) > .25 + 1e-12:
                     continue
             elif dist > (.14 if surface else anchor_radius_m) + 1e-12:
                 continue
+            allow_deep_top = (v27 and name == "top" and is_container_label(obj.label)
+                              and (motion in ("carry", "place") or (motion == "move" and holding)))
             if (surface and name == "top" and point[2] < xyz[2] - .005
+                    and not allow_deep_top
                     and not (prefer_surface_top and xy <= pure_anchor_radius_m + 1e-12)):
                 # L0 can try a centered drop at zero clearance. Finer encodings
                 # can recover a deeper placement by using the center height.
@@ -624,20 +710,23 @@ def verify_reground_geometry(ep_view):
     return audit
 
 
-def reground_episode_v25(ep, cache_entry, *, seed=0, ladder_level="L0", place_frame="obj"):
+def reground_episode_v25(ep, cache_entry, *, seed=0, ladder_level="L0", place_frame="obj", v27=False):
     """Lower each vertical segment independently. L2 keeps the original waypoints."""
     if ladder_level not in ("L0", "L1", "L2"):
         raise ValueError("ladder_level must be L0, L1 or L2")
     if place_frame not in ("obj", "tcp"):
         raise ValueError("place_frame must be obj or tcp")
     pure, quant = {"L0": (.020, 5), "L1": (.010, 1), "L2": (0, 1)}[ladder_level]
-    view = persistent_scene_v25(ep, cache_entry, seed=seed)
+    view = persistent_scene_v25(ep, cache_entry, seed=seed, filter_oow=v27)
     snaps = view["snapshots"]
     scenes = [scene_objects(s) for s in snaps]
     corrections = []
-    motions = list(_motions(view, indexed=True, adjustments=corrections))
+    motions = list(_motions(view, indexed=True, adjustments=corrections,
+                            allow_short_contact_noop=v27))
+    landmark_label = extract_placement_landmark(ep.get("instruction", "")) if v27 else None
     if corrections:
-        view["adjustments"] = [a for a in view.get("adjustments", []) if a["kind"] != "contact_stop"] + corrections
+        view["adjustments"] = [a for a in view.get("adjustments", [])
+                                if a["kind"] not in ("contact_stop", "contact_stop_noop")] + corrections
     lines, indices, rpc_indices, targets = [], [], [], []
     holding = bool(snaps[0].get("holding"))
     folded = False
@@ -660,12 +749,20 @@ def reground_episode_v25(ep, cache_entry, *, seed=0, ladder_level="L0", place_fr
             oid = view["gt_to_scene"][obj.obj_id]
             if oid in held:
                 continue
-            distance = min(math.dist(point[:dims], a[:dims]) for _, a in _anchors(obj, motion))
-            if distance <= (.14 if surface else .08):
-                candidates.append((distance, obj.obj_id, oid))
+            is_landmark = bool(v27 and holding and motion == "move" and landmark_label
+                               and landmark_label in obj.label.casefold())
+            obj_dims = 2 if (surface or is_landmark) else dims
+            distances = [(math.dist(point[:obj_dims], a[:obj_dims]), oid, name)
+                         for name, a in _anchors(obj, motion, holding=holding, v27=v27)]
+            if not distances:
+                continue
+            distance = min(item[0] for item in distances)
+            cutoff = .20 if is_landmark else (.14 if surface else .08)
+            if distance <= cutoff + 1e-12:
+                candidates.append((not is_landmark, distance, obj.obj_id, oid))
         if candidates:
             # The GT role is known even when the only nearby SAM label disagrees.
-            return min(candidates)[2] or "unmatched"
+            return min(candidates)[3] or "unmatched"
         return None
 
     def emit(line, s, rpc, expected=None):
@@ -681,13 +778,27 @@ def reground_episode_v25(ep, cache_entry, *, seed=0, ladder_level="L0", place_fr
         return resolve_ref_v25(point, scenes[s], motion=motion, pixel_hit=hit, role_oid=role,
                                holding=holding, place_oid=place_oid,
                                prefer_surface_top=place_frame == "obj" and ladder_level == "L0",
-                               pure_anchor_radius_m=pure, offset_quant_mm=quant)
+                               pure_anchor_radius_m=pure, offset_quant_mm=quant,
+                               v27=v27, landmark_label=landmark_label)
 
     def place_point(target, s):
         delta = held_delta_xy(scenes[s], snaps[s]["eef_pose"]) if place_frame == "obj" else None
         if delta is None:
             return target
         return (target[0]+delta[0], target[1]+delta[1], target[2])
+
+    def carry_clearance(ref, resolved_dz, hover_z, down_z, s):
+        if not v27:
+            return round((hover_z - down_z) * 1000) + resolved_dz
+        match = re.match(r"(o\d+)\.([^.()+]+)", ref)
+        anchor_z = None
+        if match:
+            obj = next((o for o in scenes[s] if o.short_id == match.group(1)), None)
+            if obj is not None:
+                anchor_z = obj.top_z if match.group(2) == "top" else obj.anchors.get(match.group(2), obj.pos_xyz)[2]
+        if anchor_z is None:
+            anchor_z = hover_z - resolved_dz / 1000
+        return max(resolved_dz + 10, round((hover_z - anchor_z) * 1000))
 
     def next_place_oid(start, s):
         # Look ahead only to the next release. Bind its role in the current scene.
@@ -705,6 +816,15 @@ def reground_episode_v25(ep, cache_entry, *, seed=0, ladder_level="L0", place_fr
                     if ref:
                         return ref[0].split(".", 1)[0]
                 break
+        if (v27 and holding and ep.get("success") is True and target is not None):
+            point = place_point(target, s)
+            role = role_at(point, s, "place")
+            ref = resolve_ref_v25(point, scenes[s], motion="place", role_oid=role,
+                                  holding=holding, v27=True, landmark_label=landmark_label,
+                                  prefer_surface_top=place_frame == "obj" and ladder_level == "L0",
+                                  pure_anchor_radius_m=pure, offset_quant_mm=quant)
+            if ref:
+                return ref[0].split(".", 1)[0]
         return None
 
     def grasp(ref, point, s, width):
@@ -726,6 +846,44 @@ def reground_episode_v25(ep, cache_entry, *, seed=0, ladder_level="L0", place_fr
         if name == "goto":
             point = args["xyz"]
             vertical = _vertical(args)
+            trailing_waits = all(item[1] == "wait" for item in motions[i+1:])
+            if (v27 and ladder_level != "L2" and holding and ep.get("success") is True and vertical
+                    and (i + 1 == len(motions) - 1 or trailing_waits)
+                    and (i == len(motions) - 1 or motions[i+1][1] == "wait")
+                    and (i == 0 or motions[i-1][1] != "goto")):
+                goal = place_point(point, s)
+                role = role_at(goal, s, "place")
+                ref = resolve(goal, s, rpc, "place", role)
+                if ref:
+                    emit(f"place({ref[0]},dz={ref[1]})", s, rpc, point)
+                    holding = False
+                    folded = True
+                    last_goto = None
+                    i += 1
+                    continue
+            if (v27 and ladder_level != "L2" and holding and ep.get("success") is True and vertical
+                    and i + 1 < len(motions) and motions[i+1][1] == "goto"
+                    and _vertical(motions[i+1][2])):
+                _, _, down_args, down_s, _, _ = motions[i+1]
+                down = down_args["xyz"]
+                dz = point[2] - down[2]
+                tail = motions[i+2:]
+                terminal_pair = (not tail or all(item[1] == "wait" for item in tail))
+                if (terminal_pair and dz >= .01 - 1e-12
+                        and math.dist(point[:2], down[:2]) <= .06 + 1e-12):
+                    goal = place_point(down, down_s)
+                    role = role_at(goal, down_s, "place")
+                    ref = resolve(goal, down_s, motions[i+1][0], "place", role)
+                    if ref:
+                        emit(f"carry({ref[0]},dz={carry_clearance(ref[0], ref[1], point[2], down[2], down_s)})", s,
+                             motions[i+1][0], point)
+                        emit(f"place({ref[0]},dz={ref[1]})", down_s,
+                             motions[i+1][0], down)
+                        holding = False
+                        folded = True
+                        last_goto = None
+                        i += 2
+                        continue
             if (ladder_level != "L2" and vertical and i+2 < len(motions)
                     and motions[i+1][1] == "goto" and _vertical(motions[i+1][2])):
                 j, _, down, ds, _, _ = motions[i+1]
@@ -734,7 +892,9 @@ def reground_episode_v25(ep, cache_entry, *, seed=0, ladder_level="L0", place_fr
                 dz = point[2]-target[2]
                 pick = not holding and grip == "close" and dz <= .25+1e-12
                 place = holding and grip == "open"
-                if (pick or place) and dz >= .02-1e-12 and math.dist(point[:2], target[:2]) < .04-1e-12:
+                min_dz = .01 if v27 else .02
+                max_xy = .06 if v27 else .04
+                if (pick or place) and dz >= min_dz-1e-12 and math.dist(point[:2], target[:2]) <= max_xy+1e-12:
                     motion = "grasp" if pick else "place"
                     goal = target if pick else place_point(target, s)
                     ref = resolve(goal, s, j, motion, role_at(goal, s, motion))
@@ -744,7 +904,7 @@ def reground_episode_v25(ep, cache_entry, *, seed=0, ladder_level="L0", place_fr
                             emit(f"approach({ref[0]},dz={round(dz*1000)}{_wrist_suffix(down)})", s, j, point)
                             emit(grasp(ref[0], target, ds, width), ds, j, target)
                         else:
-                            emit(f"carry({ref[0]},dz={round(dz*1000)+ref[1]})", s, j, point)
+                            emit(f"carry({ref[0]},dz={carry_clearance(ref[0], ref[1], point[2], target[2], ds)})", s, j, point)
                             emit(f"place({ref[0]},dz={ref[1]})", ds, j, target)
                         holding = pick if result is None else result
                         folded = True
@@ -811,6 +971,11 @@ def reground_episode_v25(ep, cache_entry, *, seed=0, ladder_level="L0", place_fr
         if outcome is not None:
             holding = outcome
         i += 1
+    if v27 and folded and lines and parse_action_line(lines[-1]).name == "place":
+        final = dict(view["snapshots"][-1], holding=False, gripper_width=.08)
+        final["objects"] = [dict(obj, status="tracked") if isinstance(obj, dict) and obj.get("status") == "held"
+                              else obj for obj in final.get("objects", ())]
+        view["snapshots"][-1] = final
     turns = ["\n".join(lines[a:b]) for a, b in canonical_turns(lines, indices, ep["rpcs"])]
     view.update(lines=lines, snapshot_indices=indices, rpc_indices=rpc_indices, source_targets=targets,
                 turns=turns, token_estimates=[estimate_tokens(t) for t in turns],
@@ -849,7 +1014,7 @@ def reground_correction_lines_v2(raw_v2: dict, rpc_i: int, orig_lines: Sequence[
     return first, second
 
 
-def reground_correction_lines_v25(view, rpc_i, lines):
+def reground_correction_lines_v25(view, rpc_i, lines, *, v27=False):
     """Keep both observed targets distinct, including sub-mm corrections."""
     result = []
     for i, line in enumerate(lines, rpc_i):
@@ -859,7 +1024,8 @@ def reground_correction_lines_v25(view, rpc_i, lines):
             continue
         snap = view["snapshots"][i]
         point = [x/1000 for x in action.ref.xyz_mm]
-        resolved = resolve_ref_v25(point, scene_objects(snap), pure_anchor_radius_m=0, offset_quant_mm=1)
+        resolved = resolve_ref_v25(point, scene_objects(snap), pure_anchor_radius_m=0, offset_quant_mm=1,
+                                   holding=bool(snap.get("holding")), v27=v27)
         call = ast.parse(line, mode="eval").body
         suffix = line[call.args[0].end_col_offset:-1]
         target = _checked(_move(point, snap["eef_pose"][:3], resolved, suffix))
@@ -876,10 +1042,12 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--sam3-url", default=DEFAULT_URL)
     parser.add_argument("--affordance-profile", choices=("v26", "legacy"), default="v26")
+    parser.add_argument("--seed-distractor-prompts", action="store_true")
     parser.add_argument("--limit", type=int)
     args = parser.parse_args(argv)
     print(json.dumps(build_sam3_v2_cache(args.verified, args.output, sam3_url=args.sam3_url,
-                                         limit=args.limit, affordance_profile=args.affordance_profile)))
+                                         limit=args.limit, affordance_profile=args.affordance_profile,
+                                         seed_distractor_prompts=args.seed_distractor_prompts)))
 
 
 if __name__ == "__main__":

@@ -45,9 +45,9 @@ from pathlib import Path
 
 from PIL import Image
 
-from async_rua.context_manager.kv_prompt_v3 import AppendOnlyContextManagerV3
+from async_rua.context_manager.kv_prompt_v3 import AppendOnlyContextManagerV3, PROTOCOL_V27
 from async_rua.tools import check_metadata, estimate_tokens, read_jsonl, task_identity
-from async_rua.tools.import_official import V25_SFT_DATASET, V26_SFT_DATASET
+from async_rua.tools.import_official import V25_SFT_DATASET, V26_SFT_DATASET, V27_SFT_DATASET
 
 
 @dataclass(frozen=True)
@@ -74,6 +74,7 @@ class QLoRAConfigV3:
     eval_every_epochs: float = 0.5
     save_every_epochs: float = 0.0
     weight_decay: float = 0.01
+    mix_weights: dict[str, float] | None = None
 
     def __post_init__(self):
         if min(self.r, self.alpha, self.max_seq_len, self.epochs, self.grad_accum_steps) < 1:
@@ -98,6 +99,43 @@ class QLoRAConfigV3:
             raise ValueError("save_every_epochs must be non-negative")
         if not (math.isfinite(self.weight_decay) and self.weight_decay >= 0):
             raise ValueError("weight_decay must be non-negative")
+        if self.mix_weights is not None:
+            for k, v in self.mix_weights.items():
+                if not isinstance(k, str) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+                    raise ValueError("mix_weights values must be finite non-negative numbers")
+
+
+def apply_mix_weights(records: list[dict], mix_weights, *, seed: int = 0):
+    if not mix_weights:
+        return list(records), {"applied": False, "input_packs": len(records), "output_packs": len(records)}
+    allowed_prefixes = {"source", "suite", "aug", "augmentation", "dataset"}
+    for key in mix_weights:
+        if ":" in key:
+            prefix = key.split(":", 1)[0]
+            if prefix not in allowed_prefixes:
+                raise ValueError(f"unknown mix_weights prefix: {prefix!r}")
+    def matches(r, key):
+        if ":" in key:
+            prefix, val = key.split(":", 1)
+            field = {"source":"source", "suite":"suite", "aug":"augmentation",
+                     "augmentation":"augmentation", "dataset":"dataset"}.get(prefix)
+            return field is not None and str(r.get(field)) == val
+        return any(str(r.get(f)) == key for f in ("source", "suite", "augmentation"))
+    out = []
+    for idx, r in enumerate(records):
+        weight = 1.0
+        for k, v in mix_weights.items():
+            if matches(r, k): weight *= float(v)
+        whole, frac = int(math.floor(weight)), weight - math.floor(weight)
+        copies = whole + (1 if frac and random.Random(f"mix/{seed}/{idx}/{r.get('episode_id','')}/{r.get('augmentation','')}").random() < frac else 0)
+        out.extend([r] * copies)
+    def counts(field):
+        vals = sorted({r.get(field) for r in records} | {r.get(field) for r in out}, key=lambda x: str(x))
+        return {str(v): {"before": sum(r.get(field)==v for r in records), "after": sum(r.get(field)==v for r in out)} for v in vals}
+    return out, {"applied": True, "seed": seed, "mix_weights": dict(mix_weights),
+                 "input_packs": len(records), "output_packs": len(out),
+                 "by_source": counts("source"), "by_suite": counts("suite"),
+                 "by_augmentation": counts("augmentation")}
 
 
 PROJECTIONS = {"q_proj", "k_proj", "v_proj", "o_proj", "out_proj", "gate_proj", "up_proj", "down_proj"}
@@ -170,14 +208,21 @@ def validate_pack(row, *, train=True, official_sft=False):
     check_metadata(row, train=train, official_sft=official_sft)
     messages = row["messages"]
     sections = row["sections"]
-    v25 = row.get("dataset") in (V25_SFT_DATASET, V26_SFT_DATASET)
-    valid_prefixes = {AppendOnlyContextManagerV3("").get_static_prefix_hash()}
-    if not v25:
+    dataset = row.get("dataset")
+    v27 = dataset == V27_SFT_DATASET
+    v25 = dataset in (V25_SFT_DATASET, V26_SFT_DATASET, V27_SFT_DATASET)
+    v26_prefix = AppendOnlyContextManagerV3("").get_static_prefix_hash()
+    v27_prefix = AppendOnlyContextManagerV3("", prompt_profile="v27").get_static_prefix_hash()
+    valid_prefixes = {v26_prefix}
+    if v27:
+        valid_prefixes = {v27_prefix}
+    elif not v25:
         # Published v1 and v2 SFT packs retain the protocol shipped with their release.
         valid_prefixes.update(("2d04d30ae48c741939f6f1b2cfc440b7634a2e605ece1b0d6845be8e81097f82",
                                "8fa7c67802c404e654b4e614caa69112d3760492563515d55cf640cd4c4e27dc"))
     if (sections[:2] != ["S1", "S2"] or len(sections) != len(messages)
             or row["s1_sha256"] not in valid_prefixes
+            or (v27 and messages[0]["content"] != PROTOCOL_V27)
             or hashlib.sha256(json.dumps(messages[0], ensure_ascii=False,
                                          separators=(",", ":")).encode()+b"\n").hexdigest() != row["s1_sha256"]):
         raise ValueError("S1 global prefix changed")
@@ -836,7 +881,25 @@ def train(dataset, model, output, cfg, *, official_sft=False, val_dataset=None):
         if not hasattr(processor, "image_processor"):
             raise RuntimeError("install Transformers with Qwen3_5 multimodal processor support")
 
-        records = _index_jsonl_records(dataset)
+        train_path = Path(dataset)
+        mix_manifest = None
+        if cfg.mix_weights:
+            mixed_path = output / "_mixed_train.jsonl"
+            if is_main:
+                raw = [json.loads(line) for line in train_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                mixed, mix_manifest = apply_mix_weights(raw, cfg.mix_weights, seed=cfg.seed)
+                output.mkdir(parents=True, exist_ok=True)
+                tmp_path = output / f".{mixed_path.name}.{os.getpid()}.tmp"
+                tmp_path.write_text(
+                    "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in mixed),
+                    encoding="utf-8",
+                )
+                os.replace(tmp_path, mixed_path)
+                (output / "mix_manifest.json").write_text(json.dumps(mix_manifest, indent=2) + "\n", encoding="utf-8")
+            if dist.is_initialized():
+                dist.barrier()
+            train_path = mixed_path
+        records = _index_jsonl_records(train_path)
         if not records:
             raise ValueError("empty dataset")
         val_shards = None
@@ -876,7 +939,7 @@ def train(dataset, model, output, cfg, *, official_sft=False, val_dataset=None):
 
         best_val_loss = math.inf
         global_step = 0
-        with Path(dataset).open("rb") as data:
+        with train_path.open("rb") as data:
             for epoch in range(cfg.epochs):
                 epoch_steps = first_epoch_steps if epoch == 0 else plan_epoch_steps(
                     records, world_size=world_size, grad_accum_steps=cfg.grad_accum_steps,
@@ -1004,6 +1067,8 @@ def main(argv=None):
                    default=defaults.fsdp_sharding)
     p.add_argument("--world-size", type=int, default=None,
                    help="Override world size for --dry-run planning estimates")
+    p.add_argument("--mix-weights", default=None,
+                   help="JSON object or path to a JSON file containing source/suite mix weights")
     for key in ("r", "alpha", "lr", "epochs", "grad_accum_steps", "max_seq_len", "seed", "dropout",
                 "length_bucket_size", "eval_every_epochs", "save_every_epochs", "weight_decay"):
         default = getattr(defaults, key)
@@ -1014,6 +1079,17 @@ def main(argv=None):
     dry = args.pop("dry_run")
     official_sft = args.pop("official_sft")
     world_size = args.pop("world_size")
+    mix_arg = args.pop("mix_weights")
+    if mix_arg:
+        try:
+            candidate = Path(mix_arg)
+            text = candidate.read_text(encoding="utf-8") if candidate.suffix == ".json" and candidate.exists() else mix_arg
+            parsed = json.loads(text)
+            if not isinstance(parsed, dict):
+                raise ValueError("mix weights must be a JSON object")
+            args["mix_weights"] = parsed
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            p.error(f"invalid --mix-weights: {exc}")
     if not dry and not (model and output):
         p.error("training requires --model and --output")
     cfg = QLoRAConfigV3(**args)

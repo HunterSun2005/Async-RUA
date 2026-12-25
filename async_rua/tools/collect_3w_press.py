@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
@@ -26,7 +27,7 @@ from async_rua.tests.experimental_staged_3w.staged_3w_runner import (
     LOCAL_HARNESS_SRC, LOCAL_WORKCELL_DIR, RETURN, _prepare_workcell,
 )
 from async_rua.tools import dataset_output, scene_objects, write_row
-from async_rua.tools.import_official import V26_SFT_DATASET
+from async_rua.tools.import_official import V26_SFT_DATASET, V27_SFT_DATASET
 
 SAM3_URL = "http://127.0.0.1:18301"
 PRESS_HOLD = "pick up the white cover, press it onto the fixture and keep holding it under pressure"
@@ -183,11 +184,14 @@ def _snapshot(view, anchor, *, home=False, initial_cover=None):
         buf = io.BytesIO()
         Image.fromarray(frame.rgb).save(buf, "PNG")
         frames[cam] = buf.getvalue()
-    return dict(objects=scene, frames=frames, holding=state.is_holding_object,
+    return dict(objects=scene, frames=frames,
+                camera_calibrations={cam: asdict(frame.calibration) for cam, frame in view.get_rgbd_frames().items()
+                                     if getattr(frame, "calibration", None) is not None},
+                holding=state.is_holding_object,
                 gripper_width=state.gripper_width, eef_pose=state.eef_pose, step=step)
 
 
-def _packs(metadata, press, back, instruction):
+def _packs(metadata, press, back, instruction, *, prompt_profile: str = "v26", som_mode: str = "off"):
     from async_rua.tools.augment_async import _Pack
     from async_rua.tools.train_qlora_v3 import validate_pack
 
@@ -200,11 +204,13 @@ def _packs(metadata, press, back, instruction):
     def start(stage, snaps, task):
         ep = dict(metadata, task_id=stage, instruction=task, snapshots=snaps,
                   metadata={"allow_holding_done": stage == "stage2a"})
-        return _Pack(ep, scene_objects(snaps[0]), v25=True)
+        return _Pack(ep, scene_objects(snaps[0]), v25=True,
+                     prompt_profile=prompt_profile, som_mode=som_mode)
 
     def finish(pack, kind):
         row = pack.result(kind, 0)
-        row.update(dataset=V26_SFT_DATASET, complete=True, seal_success=metadata["seal_success"],
+        row.update(dataset=V27_SFT_DATASET if prompt_profile == "v27" else V26_SFT_DATASET,
+                   complete=True, seal_success=metadata["seal_success"],
                    domain=metadata["domain"], press_force_n=metadata["press_force_n"],
                    groove_max_error_m=metadata["groove_max_error_m"], perception=metadata["perception"])
         validate_pack(row)
@@ -230,7 +236,7 @@ def _packs(metadata, press, back, instruction):
     yield finish(pack, "verified_path")
 
 
-def _episode(hal, seed, sam3_url, instruction):
+def _episode(hal, seed, sam3_url, instruction, *, prompt_profile="v26", som_mode="off"):
     import workcell
 
     detected = _phase1(hal, sam3_url)
@@ -284,10 +290,10 @@ def _episode(hal, seed, sam3_url, instruction):
     metadata = dict(episode_id=f"3w/{seed}", suite="mujoco", seed=seed, source="mujoco_3w_press",
                     split="train", seal_success=success, init_state_sha256=initial, domain=domain, press_force_n=measured["press_force_n"],
                     groove_max_error_m=hal.progress["groove_max_error_m"], perception="sam3" if sam3_url else "geometry")
-    return list(_packs(metadata, press, back, instruction))
+    return list(_packs(metadata, press, back, instruction, prompt_profile=prompt_profile, som_mode=som_mode))
 
 
-def collect(episodes, output, *, seed=0, sam3_url=SAM3_URL):
+def collect(episodes, output, *, seed=0, sam3_url=SAM3_URL, prompt_profile="v26", som_mode="off"):
     if episodes <= 0:
         raise ValueError("episodes must be positive")
     local = LOCAL_HARNESS_SRC / "rua_harness/real/franka/workcell_proxy.py"
@@ -301,7 +307,10 @@ def collect(episodes, output, *, seed=0, sam3_url=SAM3_URL):
             try:
                 hal.start()
                 try:
-                    rows = _episode(hal, seed+i, sam3_url, PRESS_INSTRUCTIONS[successes % len(PRESS_INSTRUCTIONS)])
+                    episode_args = (dict(prompt_profile=prompt_profile, som_mode=som_mode)
+                                    if prompt_profile != "v26" or som_mode != "off" else {})
+                    rows = _episode(hal, seed+i, sam3_url,
+                                    PRESS_INSTRUCTIONS[successes % len(PRESS_INSTRUCTIONS)], **episode_args)
                 except _TrialFailed as exc:
                     print(f"episode={seed+i} discarded: {exc}", file=sys.stderr)
                     continue
@@ -324,9 +333,12 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--sam3-url", default=SAM3_URL)
     parser.add_argument("--no-sam3", action="store_true")
+    parser.add_argument("--prompt-profile", choices=("v26", "v27"), default="v26")
+    parser.add_argument("--som-mode", choices=("off", "id_pill"), default="off")
     args = parser.parse_args(argv)
     print(json.dumps(collect(args.episodes, args.output, seed=args.seed,
-                             sam3_url=None if args.no_sam3 else args.sam3_url)))
+                             sam3_url=None if args.no_sam3 else args.sam3_url,
+                             prompt_profile=args.prompt_profile, som_mode=args.som_mode)))
 
 
 if __name__ == "__main__":

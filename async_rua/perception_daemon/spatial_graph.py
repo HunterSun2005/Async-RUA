@@ -92,11 +92,15 @@ def annotate_relations(
     *,
     frame: SpatialFrame = LIBERO_FRAME,
     max_rels_per_obj: int = 6,
+    dup_max_rels_per_obj: int = 8,
 ) -> list[SceneObjectV3]:
     """Annotate in place using viewer-aligned XY axes and priority pruning."""
     roles = _same_label_roles(objects, frame)
     rx, ry = frame.right_xy
     ax, ay = frame.away_xy
+    duplicate_labels = {
+        label for label, group in _groups_by_label(objects).items() if len(group) >= 2
+    }
 
     for obj in objects:
         rel = obj.relations
@@ -121,11 +125,18 @@ def annotate_relations(
             key = other.short_id
             top = other.top_z if other.top_z is not None else oz + oh / 2
             thin_support = oh <= 0.035
+            z_tol = 0.032 if thin_support else 0.028
+            xy_bonus = 0.0
+            if obj.status == "occluded" or other.status == "occluded":
+                z_tol += 0.010
+                xy_bonus = 0.015 if obj.status == "occluded" else 0.009
+            xy_x = (w / 2 + 0.015 if thin_support else 0.025) + xy_bonus
+            xy_y = (d / 2 + 0.015 if thin_support else 0.025) + xy_bonus
             stacked = (
                 z > oz + 0.008
-                and abs((z - h / 2) - top) <= (0.032 if thin_support else 0.028)
-                and abs(dx) <= ow / 2 + (w / 2 + 0.015 if thin_support else 0.025)
-                and abs(dy) <= od / 2 + (d / 2 + 0.015 if thin_support else 0.025)
+                and abs((z - h / 2) - top) <= z_tol
+                and abs(dx) <= ow / 2 + xy_x
+                and abs(dy) <= od / 2 + xy_y
             )
             if stacked:
                 on_rels.append("on:" + key)
@@ -154,8 +165,33 @@ def annotate_relations(
         ordered.extend(on_rels)
         if obj.short_id in roles:
             ordered.append(roles[obj.short_id])
+        label_key = " ".join(obj.label.lower().split())
+        if label_key in duplicate_labels:
+            nearest = None
+            for other in objects:
+                if other is obj or other.status == "stale":
+                    continue
+                other_label = " ".join(other.label.lower().split())
+                if other_label == label_key:
+                    continue
+                distance = math.dist(obj.pos_xyz[:2], other.pos_xyz[:2])
+                if distance <= 0.25 and (nearest is None or distance < nearest[0]):
+                    nearest = (distance, other.short_id)
+            if nearest is not None and "on:" + nearest[1] not in on_rels:
+                ordered.append("near:" + nearest[1])
         ordered.extend(between_rels)
         spatial_rels.sort(key=lambda item: item[0])
         ordered.extend(r for _, r in spatial_rels)
-        rel.extend(ordered[:max_rels_per_obj] if max_rels_per_obj > 0 else ordered)
+        limit = dup_max_rels_per_obj if label_key in duplicate_labels and max_rels_per_obj > 0 else max_rels_per_obj
+        rel.extend(ordered[:limit] if limit > 0 else ordered)
     return objects
+
+
+def _groups_by_label(objects: list[SceneObjectV3]) -> dict[str, list[SceneObjectV3]]:
+    groups: dict[str, list[SceneObjectV3]] = defaultdict(list)
+    for obj in objects:
+        if obj.status != "stale":
+            label = " ".join(obj.label.lower().split())
+            if label:
+                groups[label].append(obj)
+    return groups

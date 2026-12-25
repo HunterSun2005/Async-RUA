@@ -60,6 +60,9 @@ def _run_group(
     max_steps,
     timeout_s,
     fast_perception=True,
+    som_mode="off",
+    prompt_profile="v26",
+    seed_distractor_prompts=False,
 ):
     from async_rua.contracts import TaskSpec
     from async_rua.runner import AsyncRUARunner, RunnerConfig
@@ -83,6 +86,9 @@ def _run_group(
         max_steps=max_steps,
         timeout_s=timeout_s,
         record_dir=str(Path(output_dir) / "records"),
+        som_mode=som_mode,
+        prompt_profile=prompt_profile,
+        seed_distractor_prompts=seed_distractor_prompts,
     )
     if hasattr(cfg, "fast_perception"):
         cfg.fast_perception = fast_perception
@@ -146,6 +152,9 @@ def run_libero_serial(
     allow_unsafe_parallel=False,
     resume=False,
     fast_perception=True,
+    som_mode="off",
+    prompt_profile="v26",
+    seed_distractor_prompts=False,
 ) -> dict:
     if clock_mode == "wallclock_realtime" and workers > 1 and not allow_unsafe_parallel:
         raise ValueError("wallclock_realtime requires workers=1 to prevent GPU/vLLM telemetry contamination")
@@ -167,6 +176,9 @@ def run_libero_serial(
                 max_steps=max_steps,
                 timeout_s=timeout_s,
                 fast_perception=fast_perception,
+                som_mode=som_mode,
+                prompt_profile=prompt_profile,
+                seed_distractor_prompts=seed_distractor_prompts,
             ):
                 jobs.append(reports.submit(_postprocess, row, output_dir))
     rows.extend(job.result() for job in jobs)

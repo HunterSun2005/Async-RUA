@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import argparse
 import ast
+import copy
 import hashlib
 import io
 import json
 import math
 import random
+import re
+import tokenize
 from collections import Counter
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -22,7 +25,9 @@ from async_rua.perception_daemon.spatial_graph import annotate_relations
 from async_rua.scheduler.action_line_parser import parse_action_line, parse_action_lines
 from async_rua.scheduler.streaming_engine import BindingError, LateBinder
 from async_rua.tools import check_metadata, dataset_output, read_jsonl, scene_objects, task_identity, write_row
-from async_rua.tools.import_official import SOURCE as OFFICIAL_SOURCE, V25_SFT_DATASET, V26_SFT_DATASET, V26_SLICES
+from async_rua.perception_daemon.som_overlay import encode_frame_jpeg
+from async_rua.tools.import_official import (SOURCE as OFFICIAL_SOURCE, V25_SFT_DATASET,
+    V26_SFT_DATASET, V26_SLICES, V27_SFT_DATASET, V27_NEW_SLICES, V27_SLICES)
 from async_rua.tools.transpile_trace import _fmt_compact_number, canonical_turns
 
 RATIOS = dict(lookahead_resample=.35, post_t2_spec=.15, heartbeat_keep=.12,
@@ -36,6 +41,8 @@ RATIOS_V2 = dict(lookahead_resample=.25, post_t2_spec=.12, heartbeat_keep=.08,
 RATIOS_V26 = dict(RATIOS_V2, post_t2_spec=RATIOS_V2["post_t2_spec"]/2,
                   grasp_miss_retry=RATIOS_V2["post_t2_spec"]/2,
                   premature_done_guard=.45, l2_replan_retry=.35, dispatch_rejected_recovery=.20)
+RATIOS_V27 = dict(RATIOS_V26, px_missing_target=max(RATIOS_V26.get("px_missing_target", 0), .20),
+                  post_release_verify=.14, speculative_done_guard=.14, second_object_reacquire=.14)
 
 
 _MISSING_SLICES = {"px_missing_target", "probe_missing_target"}
@@ -53,16 +60,23 @@ def _verified(ep):
     return all(ep.get(k) is True for k in ("success", "transpile_valid", "replay_verified"))
 
 
-def _images(snapshot, tier, initial=False):
+def _images(snapshot, tier, initial=False, *, objects=(), som_mode="off"):
     cameras = ["agentview"] if initial else {"S0": [], "S1": ["wrist"], "S2": ["wrist", "agentview"]}[tier]
     images = []
     for cam in cameras:
         path = snapshot["frames"][cam]
-        with Image.open(io.BytesIO(path) if isinstance(path, bytes) else path) as image:
-            size = 256 if tier == "S1" else 384
-            buffer = io.BytesIO()
-            image.convert("RGB").resize((size, size), Image.Resampling.LANCZOS).save(buffer, "JPEG", quality=82)
-            images.append(buffer.getvalue())
+        size = 256 if tier == "S1" else 384
+        if som_mode != "off" and cam == "agentview":
+            cal = (snapshot.get("camera_calibrations", {}).get(cam)
+                   or snapshot.get("cameras", {}).get(cam)
+                   or snapshot.get("calibration"))
+            images.append(encode_frame_jpeg(path, size=size, objects=objects, cal=cal,
+                                            som_mode=som_mode, quality=82))
+        else:
+            with Image.open(io.BytesIO(path) if isinstance(path, bytes) else path) as image:
+                buffer = io.BytesIO()
+                image.convert("RGB").resize((size, size), Image.Resampling.LANCZOS).save(buffer, "JPEG", quality=82)
+                images.append(buffer.getvalue())
     return images
 
 
@@ -91,13 +105,18 @@ def _shift_scene(scene, oid, drift_mm):
 
 
 class _Pack:
-    def __init__(self, ep, objects, *, v25=False, geom_sink: list[dict] | None = None):
+    def __init__(self, ep, objects, *, v25=False, geom_sink: list[dict] | None = None,
+                 som_mode: str = "off", prompt_profile: str = "v26"):
         self.ep = ep
         # The official path and recovery renderers forward a shallow episode copy.
         self.geom_sink = geom_sink if geom_sink is not None else ep.get("_geom_sink")
         self.v25 = bool(v25)
+        self.som_mode = som_mode
+        self.prompt_profile = prompt_profile
         self.ctx = AppendOnlyContextManagerV3(ep["instruction"], objects,
-                                             _images(ep["snapshots"][0], "S2", initial=True))
+                                             _images(ep["snapshots"][0], "S2", initial=True,
+                                                     objects=objects, som_mode=som_mode),
+                                             prompt_profile=prompt_profile)
         self.sections = ["S1", "S2"]
         self.turns = []
         self.count = 0
@@ -162,7 +181,8 @@ class _Pack:
             delta += f"\ntcp={tcp} holding={int(holding)} width={width}"
         if note:
             delta += "\n" + note
-        self.ctx.append_turn(delta, reply, tier, _images(snap, tier), positions=positions)
+        self.ctx.append_turn(delta, reply, tier, _images(snap, tier, objects=scene,
+                                                        som_mode=self.som_mode), positions=positions)
         self.sections.extend(["S4", "S4"])
         self.turns.append(dict(assistant_index=len(self.sections)-1, vision_tier=tier,
                                prefix_sha256=hashlib.sha256(self.ctx.prefix_bytes()).hexdigest()))
@@ -217,11 +237,16 @@ class _Pack:
                        parent_source_recoveries=self.ep.get("source_recoveries", []),
                        parent_adjustments=sorted({a["kind"] for a in self.ep.get("adjustments", [])}))
         if self.v25:
-            row.update(dataset=V25_SFT_DATASET, ladder_level=self.ep.get("ladder_level"),
+            row.update(dataset=V27_SFT_DATASET if self.prompt_profile == "v27" else V25_SFT_DATASET,
+                       ladder_level=self.ep.get("ladder_level"),
                        v25_physics_verified=self.ep.get("v25_physics_verified", False),
                        geometry_audit=self.ep.get("geometry_audit"))
             if _allow_holding_done(self.ep):
                 row["metadata"] = {"allow_holding_done": True}
+        if self.ep.get("o_perm"):
+            row["o_perm"] = True
+            if self.ep.get("o_perm_map") is not None:
+                row["o_perm_map"] = self.ep["o_perm_map"]
         messages = self.ctx.build_messages()
         loss_mask = [int(m["role"] == "assistant") for m in messages]
         if self.v25 and self.counterfactual_turn is not None:
@@ -317,7 +342,23 @@ def _without(scene, target):
     return annotate_relations([replace(o, relations=[]) for o in scene if o.short_id != target])
 
 
-def _eligible(actions, *, ep=None, include_v2=False, v25=False, v26=False):
+def _eligible(actions, *, ep=None, include_v2=False, v25=False, v26=False, v27=False):
+    if v27:
+        classic = _eligible_v25(actions, ep)
+        if "post_t2_spec" in classic:
+            classic.append("grasp_miss_retry")
+        classic += list(_events_v26(actions))
+        in_flight_holding = bool(ep and any(s.get("holding") in (True, 1)
+                                           for s in ep.get("snapshots", [])))
+        has_release = any(a.name in ("place", "release") for a in actions)
+        if has_release:
+            classic.append("post_release_verify")
+        if has_release or (in_flight_holding and any(a.name in ("carry", "move") for a in actions)):
+            classic.append("speculative_done_guard")
+        grasps = [a.ref.obj_id for a in actions if a.name == "grasp" and a.ref and a.ref.obj_id]
+        if len(set(grasps)) >= 2 or sum(a.name in ("place", "release") for a in actions) >= 2:
+            classic.append("second_object_reacquire")
+        return list(dict.fromkeys(classic))
     if v26:
         classic = _eligible_v25(actions, ep)
         if "post_t2_spec" in classic:
@@ -357,6 +398,71 @@ def verified_turn_v25(pack, ep, start, end, *, seed=0, **kwargs):
 
 def _allow_holding_done(ep):
     return ep.get("metadata", {}).get("allow_holding_done", ep.get("allow_holding_done")) is True
+
+
+def permute_episode_object_ids(ep: dict, rng: random.Random) -> dict:
+    """Apply a deterministic, syntax-safe permutation to all short object ids."""
+    out = dict(ep)
+    out["snapshots"] = copy.deepcopy(ep.get("snapshots", []))
+    ids = set()
+    for snap in out["snapshots"]:
+        for obj in snap.get("objects", snap.get("scene_objects", [])):
+            sid = obj.get("short_id") if isinstance(obj, dict) else getattr(obj, "short_id", "")
+            if re.match(r"^o\d+$", str(sid)):
+                ids.add(str(sid))
+    for line in ep.get("lines", []):
+        ids.update(re.findall(r"\bo\d+\b", line))
+    old = sorted(ids, key=lambda x: int(x[1:]))
+    if len(old) < 2:
+        return dict(ep)
+    shuffled = old[:]
+    rng.shuffle(shuffled)
+    if shuffled == old:
+        shuffled = shuffled[1:] + shuffled[:1]
+    mapping = dict(zip(old, shuffled))
+    for snap in out["snapshots"]:
+        objects = snap.get("objects", snap.get("scene_objects", []))
+        for obj in objects:
+            if isinstance(obj, dict):
+                sid = obj.get("short_id")
+                if sid in mapping:
+                    obj["short_id"] = mapping[sid]
+                if "relations" in obj:
+                    obj["relations"] = [re.sub(r"\bo\d+\b", lambda m: mapping.get(m.group(), m.group()), r)
+                                        for r in obj["relations"]]
+            else:
+                sid = getattr(obj, "short_id", None)
+                if sid in mapping:
+                    try:
+                        obj.short_id = mapping[sid]
+                    except (AttributeError, TypeError):
+                        pass
+                if hasattr(obj, "relations"):
+                    obj.relations[:] = [re.sub(r"\bo\d+\b", lambda m: mapping.get(m.group(), m.group()), r)
+                                        for r in obj.relations]
+        pixels = snap.get("pixels")
+        if isinstance(pixels, dict):
+            for camera, px_map in list(pixels.items()):
+                if isinstance(px_map, dict):
+                    pixels[camera] = {mapping.get(k, k): v for k, v in px_map.items()}
+    replaced = []
+    for line in ep.get("lines", []):
+        stream = io.StringIO(line)
+        tokens = []
+        try:
+            for tok in tokenize.generate_tokens(stream.readline):
+                if tok.type == tokenize.NAME and tok.string in mapping:
+                    tok = tok._replace(string=mapping[tok.string])
+                tokens.append(tok)
+            replaced.append(tokenize.untokenize(tokens))
+        except (tokenize.TokenError, IndentationError):
+            replaced.append(line)
+    for line in replaced:
+        parse_action_line(line)
+    out["lines"] = replaced
+    out["o_perm"] = True
+    out["o_perm_map"] = mapping
+    return out
 
 
 def terminal_eligible(ep):
@@ -438,7 +544,8 @@ def _eligible_v25(actions, ep):
     return kinds
 
 
-def _missing_v25(ep, actions, turns, kind, seed, variant, *, geom_sink=None):
+def _missing_v25(ep, actions, turns, kind, seed, variant, *, geom_sink=None,
+                 profile="v25", som_mode="off"):
     px, probe, hits = _missing_classes(actions, ep)
     choices = px if kind == "px_missing_target" else probe
     if not choices:
@@ -452,13 +559,15 @@ def _missing_v25(ep, actions, turns, kind, seed, variant, *, geom_sink=None):
         status = "stale" if target.status == "occluded" else "occluded"
         scene = annotate_relations([replace(o, status=status if o.short_id == oid else o.status, relations=[])
                                     for o in scene])
-        pack = _Pack(ep, scene, v25=True, geom_sink=geom_sink)
+        pack = _Pack(ep, scene, v25=True, geom_sink=geom_sink,
+                     prompt_profile="v27" if profile == "v27" else "v26", som_mode=som_mode)
         pack.turn([f"probe(q={json.dumps(target.label, ensure_ascii=False)})"], initial,
                   tier="S2", objects=scene)
         for a, b in turns:
             verified_turn_v25(pack, ep, a, b, seed=seed, refresh=[oid] if a == 0 else ())
     else:
-        pack = _Pack(ep, _without(scene, oid), v25=True, geom_sink=geom_sink)
+        pack = _Pack(ep, _without(scene, oid), v25=True, geom_sink=geom_sink,
+                     prompt_profile="v27" if profile == "v27" else "v26", som_mode=som_mode)
         for a, b in turns:
             snap = ep["snapshots"][ep["snapshot_indices"][a]]
             seq = 1 + _hash_number("px", seed, ep["episode_id"], oid, variant, a) % 180
@@ -544,6 +653,8 @@ def _events_v26(actions):
 
 _OPPOSITE_RIM = dict(rim_west="rim_east", rim_east="rim_west",
                      rim_north="rim_south", rim_south="rim_north")
+_CAMERA_OPPOSITE_RIM = dict(rim_front="rim_back", rim_back="rim_front",
+                            rim_left="rim_right", rim_right="rim_left")
 _RETRY_ANCHOR = dict(_OPPOSITE_RIM, grip="center", center="grip", top="grip")
 
 
@@ -559,7 +670,16 @@ def _regrasp(action, scene, *, opposite=False):
     oid = action.ref.obj_id
     obj = next(o for o in scene if o.short_id == oid)
     anchor = action.ref.anchor
-    if anchor in ("rim", "rim_nearest") and anchor in obj.anchors:
+    if anchor in _CAMERA_OPPOSITE_RIM and anchor in obj.anchors:
+        if opposite:
+            alt_anchor = _CAMERA_OPPOSITE_RIM[anchor]
+            if alt_anchor in obj.anchors:
+                anchor = alt_anchor
+            else:
+                sides = [k for k in _CAMERA_OPPOSITE_RIM if k in obj.anchors]
+                if sides:
+                    anchor = max(sides, key=lambda k: math.dist(obj.anchors[anchor], obj.anchors[k]))
+    elif anchor in ("rim", "rim_nearest") and anchor in obj.anchors:
         sides = [k for k in _OPPOSITE_RIM if k in obj.anchors]
         if sides:
             anchor = min(sides, key=lambda k: math.dist(obj.anchors[anchor], obj.anchors[k]))
@@ -569,7 +689,7 @@ def _regrasp(action, scene, *, opposite=False):
     return [f"approach({ref},dz=110)", f'grasp({ref},mode="{mode}",w={action.args.get("w", 0)})']
 
 
-def _dispatch_retry(actions, i, snap):
+def _dispatch_retry(actions, i, snap, *, profile: str = "v26"):
     oid = actions[i].ref.obj_id
     obj = next(o for o in scene_objects(snap) if o.short_id == oid)
     same = [a for a in actions if a.ref and a.ref.obj_id == oid]
@@ -584,7 +704,10 @@ def _dispatch_retry(actions, i, snap):
             if a.name == name and (not container or a.ref.anchor == "handle" or a.ref.anchor.startswith("rim")):
                 return f"approach({_ref_expr(a)},dz=90)"
     if container:
-        anchor = next((k for k in ("rim_nearest", "rim", *_OPPOSITE_RIM, "handle") if k in obj.anchors), None)
+        order = ((*_CAMERA_OPPOSITE_RIM, "rim_nearest", "rim", *_OPPOSITE_RIM, "handle")
+                 if profile == "v27"
+                 else ("rim_nearest", "rim", *_CAMERA_OPPOSITE_RIM, *_OPPOSITE_RIM, "handle"))
+        anchor = next((k for k in order if k in obj.anchors), None)
         if not anchor:
             return f"probe(q={json.dumps(obj.label, ensure_ascii=False)})"
     else:
@@ -613,13 +736,15 @@ def _dropped_scene(snap, oid, goal, rng):
     return scene, delta
 
 
-def _augment_v26(ep, actions, kind, seed, variant, subtype, *, geom_sink=None):
+def _augment_v26(ep, actions, kind, seed, variant, subtype, *, geom_sink=None,
+                 profile="v26", som_mode="off"):
     events = _events_v26(actions).get(kind)
     if not events:
         raise ValueError(f"no eligible action for {kind}")
     snaps, indices = ep["snapshots"], ep["snapshot_indices"]
     turns = canonical_turns(ep["lines"], indices, ep.get("rpcs", ()))
-    pack = _Pack(ep, scene_objects(snaps[0]), v25=True, geom_sink=geom_sink)
+    pack = _Pack(ep, scene_objects(snaps[0]), v25=True, geom_sink=geom_sink,
+                 som_mode=som_mode, prompt_profile=profile)
     details = {}
 
     def prefix(i, *, interrupt=False):
@@ -711,7 +836,18 @@ def _augment_v26(ep, actions, kind, seed, variant, subtype, *, geom_sink=None):
                    reason="force_limit_exceeded: 18.00N > 15.00N" if force else reason)
         scene = [replace(o, status="tracked", relations=[]) if o.status == "held" else o
                  for o in scene_objects(snap)]
-        decision(_regrasp(actions[g], scene, opposite=True), dict(snap, holding=False, gripper_width=.08), scene)
+        if profile == "v27" and reason == "force_limit_exceeded":
+            oid = actions[g].ref.obj_id
+            # Keep the counterfactual observation probe-only so the old grasp
+            # cannot be pre-bound before the refreshed scene is available.
+            decision([f"probe({oid})" if oid else 'look("wrist")'],
+                     dict(snap, holding=False, gripper_width=.08), scene)
+            retry = _regrasp(actions[g], scene, opposite=True)
+            retry[0] = retry[0].replace("dz=110", "dz=120")
+            pack.turn(retry, dict(snap, holding=False, gripper_width=.08), tier="S0",
+                      objects=scene, refresh=[o.short_id for o in scene])
+        else:
+            decision(_regrasp(actions[g], scene, opposite=True), dict(snap, holding=False, gripper_width=.08), scene)
         details["reason"] = reason
     else:
         i = events[(variant//2) % len(events)]
@@ -722,24 +858,27 @@ def _augment_v26(ep, actions, kind, seed, variant, subtype, *, geom_sink=None):
         bad = f"approach({_ref_expr(actions[i])},dz=-900)" if variant % 2 else f"move({oid}.center+(900,0,0))"
         failed = pack.turn([bad], snap, defer=True)
         pack.flush(failed, snap, 0, 0, reason=reason)
-        reply = _dispatch_retry(actions, i, snap)
+        reply = _dispatch_retry(actions, i, snap, profile=profile)
         decision([reply], snap, scene_objects(snap))
         details["reason"] = reason
     row = pack.result(kind, variant)
-    row.update(details, dataset=V26_SFT_DATASET, complete=False, async_augmented=True,
+    row.update(details, dataset=V27_SFT_DATASET if profile == "v27" else V26_SFT_DATASET, complete=False, async_augmented=True,
                counterfactual_turn=pack.counterfactual_turn)
     return row
 
 
-def _augment_v25(ep, actions, kind, seed, variant, *, v26=False, geom_sink=None):
+def _augment_v25(ep, actions, kind, seed, variant, *, v26=False, geom_sink=None,
+                 profile="v25", som_mode="off"):
     lines, snaps = ep["lines"], ep["snapshots"]
     turns = canonical_turns(lines, ep["snapshot_indices"], ep.get("rpcs", ()))
     rng = random.Random(f"{seed}/{ep['episode_id']}/{kind}/{variant}")
     target = None
     if kind in _MISSING_SLICES:
-        pack, target = _missing_v25(ep, actions, turns, kind, seed, variant, geom_sink=geom_sink)
+        pack, target = _missing_v25(ep, actions, turns, kind, seed, variant,
+                                    geom_sink=geom_sink, profile=profile, som_mode=som_mode)
     else:
-        pack = _Pack(ep, scene_objects(snaps[0]), v25=True, geom_sink=geom_sink)
+        pack = _Pack(ep, scene_objects(snaps[0]), v25=True, geom_sink=geom_sink,
+                     prompt_profile="v27" if profile == "v27" else "v26", som_mode=som_mode)
         candidates = _event_indices(actions, kind)
         if kind == "lookahead_resample":
             # Prefer an active segment with an empty queue so planning can continue.
@@ -762,6 +901,9 @@ def _augment_v25(ep, actions, kind, seed, variant, *, v26=False, geom_sink=None)
             scene = [replace(o, status="stale" if variant % 2 else "occluded")
                      if o.short_id == oid else o for o in scene_objects(launch)]
             pack.turn(['look("wrist")'], launch, objects=scene, tier="S1", refresh=[oid])
+            if profile == "v27" and variant % 3 == 2 and oid and action.name == "approach":
+                pack.turn(_regrasp(action, scene, opposite=True), launch, objects=scene,
+                          tier="S1", note="camera-relative rim retry", refresh=[oid])
             verified_turn_v25(pack, ep, a, b, seed=seed, refresh=[oid])
         else:
             active = verified_turn_v25(pack, ep, a, b, seed=seed, defer_at=i-a)
@@ -808,11 +950,128 @@ def _augment_v25(ep, actions, kind, seed, variant, *, v26=False, geom_sink=None)
     return row
 
 
+def _augment_v27_slice(ep, actions, kind, seed, variant, *, som_mode="id_pill", geom_sink=None):
+    """Construct the three long-horizon v2.7 counterfactuals."""
+    snaps, indices = ep["snapshots"], ep["snapshot_indices"]
+    pack = _Pack(ep, scene_objects(snaps[0]), v25=True, geom_sink=geom_sink,
+                 som_mode=som_mode, prompt_profile="v27")
+
+    turns = canonical_turns(ep["lines"], indices, ep.get("rpcs", ()))
+
+    def emit(i, line=None, *, tier="S0", snap=None, **kwargs):
+        pack.turn([line or ep["lines"][i]], snap or snaps[indices[i]], tier=tier,
+                  **kwargs)
+
+    def prefix_through(end_i):
+        """Render the verified canonical prefix through action end_i."""
+        for left, right in turns:
+            if left > end_i:
+                break
+            end = min(right, end_i + 1)
+            if end > left:
+                verified_turn_v25(pack, ep, left, end, seed=seed)
+
+    def remaining_from(start_i):
+        for left, right in turns:
+            if right <= start_i:
+                continue
+            begin = max(left, start_i)
+            verified_turn_v25(pack, ep, begin, right, seed=seed)
+
+    releases = [i for i, a in enumerate(actions) if a.name in ("place", "release")]
+    if kind == "post_release_verify":
+        if not releases:
+            raise ValueError("no release action")
+        i = releases[variant % len(releases)]
+        prefix_through(i)
+        review = dict(snaps[min(len(snaps) - 1, indices[i] + 1)], holding=False, gripper_width=.08)
+        review_scene = [replace(o, status="tracked") if o.status == "held" else o for o in scene_objects(review)]
+        pack.counterfactual_turn = len(pack.turns)
+        pack.turn(['look("agent")'], review, tier="S2", note="verify placement settled",
+                  objects=review_scene, refresh=[o.short_id for o in review_scene])
+        if i + 1 < len(actions):
+            remaining_from(i + 1)
+        elif terminal_eligible(ep) and ep.get("_include_done", True):
+            pack.turn(['done("ok")'], review, tier="S2", objects=review_scene)
+    elif kind == "speculative_done_guard":
+        candidates = releases or [i for i, a in enumerate(actions) if a.name in ("carry", "move")]
+        if not candidates:
+            raise ValueError("no speculative completion")
+        i = candidates[variant % len(candidates)]
+        prefix_through(i - 1)
+        action = actions[i]
+        snap = dict(snaps[indices[i]], holding=action.name in ("carry", "move", "place", "release"))
+        active = pack.turn([ep["lines"][i]], snap, tier="S0", defer=True)
+        pack.flush(active, snap, 0, 1, reason="speculative_done_after_barrier")
+        if action.name in ("place", "release"):
+            completion = ep["lines"][i]
+        else:
+            ref = _ref_expr(action) if action.ref else "here"
+            completion = f"place({ref},dz=20,release=1)"
+        pack.counterfactual_turn = len(pack.turns)
+        completion_snap = dict(snap, holding=True)
+        completion_scene = scene_objects(completion_snap)
+        pack.turn([completion], completion_snap, tier="S1",
+                  note="complete release before done", objects=completion_scene)
+        for j in range(i + 1, len(actions)):
+            if actions[j].name == "done":
+                continue
+            next_snap = snaps[indices[j]]
+            if actions[j - 1].name in ("place", "release"):
+                next_snap = dict(next_snap, holding=False)
+            emit(j, snap=next_snap, objects=scene_objects(next_snap))
+    elif kind == "second_object_reacquire":
+        grasps = [(i, a.ref.obj_id) for i, a in enumerate(actions)
+                  if a.name == "grasp" and a.ref and a.ref.obj_id]
+        distinct = []
+        for item in grasps:
+            if item[1] not in [x[1] for x in distinct]:
+                distinct.append(item)
+        if len(distinct) >= 2:
+            first_i, first_oid = distinct[0]
+            second_i, second_oid = distinct[1]
+        elif len(releases) >= 2:
+            first_i = grasps[0][0] if grasps else 0
+            first_oid = grasps[0][1] if grasps else None
+            second_i = next((j for j in range(releases[0] + 1, len(actions))
+                            if actions[j].name == "grasp"), releases[1])
+            second_oid = actions[second_i].ref.obj_id if actions[second_i].ref else first_oid
+        else:
+            raise ValueError("no second object")
+        settle = next((j for j in range(first_i + 1, second_i)
+                       if actions[j].name in ("place", "release")), first_i)
+        prefix_through(settle)
+        review = dict(snaps[min(len(snaps) - 1, indices[settle] + 1)], holding=False, gripper_width=.08)
+        scene = [replace(o, status="tracked") if o.status == "held" else o for o in scene_objects(review)]
+        pack.turn(['look("agent")'], review, tier="S2",
+                  note="first object placed; second target remains", objects=scene,
+                  refresh=[o.short_id for o in scene])
+        pack.counterfactual_turn = len(pack.turns)
+        pack.turn([f"probe({second_oid})"], review, tier="S2", objects=scene)
+        for j in range(second_i, len(actions)):
+            if actions[j].name != "done":
+                own_snap = snaps[indices[j]]
+                if actions[j - 1].name in ("place", "release"):
+                    own_snap = dict(own_snap, holding=False)
+                emit(j, tier="S1", snap=own_snap, objects=scene_objects(own_snap))
+    else:
+        raise ValueError(f"unknown v27 slice {kind}")
+    row = pack.result(kind, variant)
+    row.update(dataset=V27_SFT_DATASET, complete=False, async_augmented=True,
+               counterfactual_turn=pack.counterfactual_turn)
+    return row
+
+
 def augment_episode(ep, kind, *, seed=0, variant=0, profile=None, v25=False, subtype=None,
-                    geom_sink: list[dict] | None = None, allow_heldout_eval: bool = False):
+                    geom_sink: list[dict] | None = None, allow_heldout_eval: bool = False,
+                    som_mode=None, o_perm: bool = False):
     """One coherent counterfactual per pack. Variant alternates positive/negative examples."""
     if hasattr(ep, "to_dict"):
         ep = ep.to_dict()
+    if profile == "v27" and o_perm:
+        ep = permute_episode_object_ids(ep, random.Random((seed, ep.get("episode_id"), kind, variant).__repr__()))
+    if som_mode is None:
+        som_mode = "id_pill" if profile == "v27" else "off"
     diagnostic = allow_heldout_eval and ep.get("split") in ("validation", "eval", "validation_diagnostic")
     if diagnostic:
         # Verify the original replay under its upstream eval contract.
@@ -827,11 +1086,15 @@ def augment_episode(ep, kind, *, seed=0, variant=0, profile=None, v25=False, sub
     rng = random.Random(f"{seed}/{ep['episode_id']}/{kind}/{variant}")
     lines, snaps = list(ep["lines"]), ep["snapshots"]
     actions = [parse_action_line(s) for s in lines]
+    if profile == "v27" and kind in V27_NEW_SLICES:
+        return _augment_v27_slice(ep, actions, kind, seed, variant, som_mode=som_mode, geom_sink=geom_sink)
     if kind in V26_SLICES:
-        return _augment_v26(ep, actions, kind, seed, variant, subtype, geom_sink=geom_sink)
-    if profile == "v26":
-        return dict(_augment_v25(ep, actions, kind, seed, variant, v26=True, geom_sink=geom_sink),
-                    dataset=V26_SFT_DATASET)
+        return _augment_v26(ep, actions, kind, seed, variant, subtype, geom_sink=geom_sink,
+                            profile="v27" if profile == "v27" else "v26", som_mode=som_mode)
+    if profile in ("v26", "v27"):
+        return dict(_augment_v25(ep, actions, kind, seed, variant, v26=True, geom_sink=geom_sink,
+                                 profile="v27" if profile == "v27" else "v26", som_mode=som_mode),
+                    dataset=V27_SFT_DATASET if profile == "v27" else V26_SFT_DATASET)
     if v25 or profile == "v25":
         return _augment_v25(ep, actions, kind, seed, variant, geom_sink=geom_sink)
     if not actions or kind not in _eligible(actions, ep=ep, include_v2=kind in _MISSING_SLICES):
@@ -972,7 +1235,12 @@ def augment_episode(ep, kind, *, seed=0, variant=0, profile=None, v25=False, sub
             obj = next((o for o in scene_objects(snap) if o.short_id == oid), None)
             recovery = [f"probe({oid})", retry] if oid else ['look("wrist")', retry]
             if name == "approach" and obj and ref.anchor.startswith("rim") and ref.anchor in obj.anchors:
-                sides = [k for k in obj.anchors if k in {"rim_north", "rim_south", "rim_east", "rim_west"}]
+                camera_sides = [k for k in obj.anchors if k in _CAMERA_OPPOSITE_RIM]
+                if ref.anchor in _CAMERA_OPPOSITE_RIM and camera_sides:
+                    preferred = _CAMERA_OPPOSITE_RIM.get(ref.anchor)
+                    sides = [preferred] if preferred in obj.anchors else camera_sides
+                else:
+                    sides = [k for k in obj.anchors if k in {"rim_north", "rim_south", "rim_east", "rim_west"}]
                 if sides:
                     other = max(sides, key=lambda k: math.dist(obj.anchors[k], obj.anchors[ref.anchor]))
                     alt = f"{oid}.{other}"
@@ -985,15 +1253,17 @@ def augment_episode(ep, kind, *, seed=0, variant=0, profile=None, v25=False, sub
 
 
 def augment_dataset(source, output, *, seed=0, ratios=None, all_slices=False, summary=None,
-                    profile=None, v25=False):
+                    profile=None, v25=False, som_mode=None, o_perm: bool = False):
     summary = Path(summary or str(output)+".stats.json")
     if len({Path(source).resolve(), Path(output).resolve(), summary.resolve()}) != 3:
         raise ValueError("input, output and stats paths must be distinct")
-    v26 = profile == "v26"
-    v25 = bool(v25 or profile == "v25" or v26)
+    v27 = profile == "v27"
+    v26 = profile in ("v26", "v27")
+    v25 = bool(v25 or profile in ("v25", "v26", "v27"))
     if ratios is None:
-        ratios = RATIOS_V26 if v26 else RATIOS_V2 if v25 else RATIOS
-    if (not ratios or set(ratios)-set(RATIOS_V26 if v26 else RATIOS_V2) or any(not math.isfinite(v) or v < 0 for v in ratios.values())
+        ratios = RATIOS_V27 if v27 else RATIOS_V26 if v26 else RATIOS_V2 if v25 else RATIOS
+    allowed_ratios = RATIOS_V27 if v27 else RATIOS_V26 if v26 else RATIOS_V2
+    if (not ratios or set(ratios)-set(allowed_ratios) or any(not math.isfinite(v) or v < 0 for v in ratios.values())
             or not sum(ratios.values())):
         raise ValueError("invalid augmentation weights")
     rng = random.Random(seed)
@@ -1009,14 +1279,15 @@ def augment_dataset(source, output, *, seed=0, ratios=None, all_slices=False, su
                 skipped += 1
                 continue
             eligible = _eligible([parse_action_line(s) for s in ep["lines"]], ep=ep,
-                                 include_v2=bool(set(ratios)-set(RATIOS)), v25=v25, v26=v26)
+                                 include_v2=bool(set(ratios)-set(RATIOS)), v25=v25, v26=v26, v27=v27)
             choices = [k for k in eligible if ratios.get(k, 0)]
             if not choices:
                 skipped += 1
                 continue
             selected = choices if all_slices else rng.choices(choices, [ratios[k] for k in choices])
             for kind in selected:
-                row = augment_episode(ep, kind, seed=seed, variant=counts[kind], v25=v25, profile=profile)
+                row = augment_episode(ep, kind, seed=seed, variant=counts[kind], v25=v25,
+                                      profile=profile, som_mode=som_mode, o_perm=o_perm)
                 write_row(out, row)
                 counts[kind] += 1
                 turns += len(row["turns"])
@@ -1034,7 +1305,9 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--all-slices", action="store_true")
     p.add_argument("--ratios", type=json.loads, help="JSON object of slice weights")
-    p.add_argument("--profile", choices=("v1", "v2", "v25", "v26"), default=None)
+    p.add_argument("--profile", choices=("v1", "v2", "v25", "v26", "v27"), default=None)
+    p.add_argument("--som-mode", choices=("off", "id_pill"), default=None)
+    p.add_argument("--o-perm", action="store_true")
     p.add_argument("--v25", action="store_true")
     args = vars(p.parse_args(argv))
     print(json.dumps(augment_dataset(args.pop("input"), **args)))

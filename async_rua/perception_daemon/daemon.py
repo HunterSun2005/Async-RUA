@@ -61,7 +61,9 @@ from .segmenters import (
     Detection2D,
     MaskSegmenter,
     Sam3Segmenter,
+    expand_seed_query_labels,
     extract_query_labels_from_instruction,
+    is_distractor_label,
 )
 
 logger = logging.getLogger(__name__)
@@ -104,6 +106,8 @@ class PerceptionConfig:
     lazy_jpeg: bool = False
     workspace_bounds: Optional[dict[str, tuple[float, float]]] = None
     seed_agentview_only: bool = True
+    seed_distractor_prompts: bool = False
+    seed_max_distractors: int = 4
 
 
 def _encode_jpeg(rgb: np.ndarray, quality: int = 85) -> bytes:
@@ -141,6 +145,8 @@ class PerceptionDaemon:
         seed: Optional[int] = None,
         hybrid_tracking: Optional[bool] = None,
         keyframe_interval_s: Optional[float] = None,
+        seed_distractor_prompts: Optional[bool] = None,
+        seed_max_distractors: Optional[int] = None,
         gpu_lease: Optional[GpuLease] = None,
     ) -> None:
         cfg = copy.copy(config) if config is not None else PerceptionConfig()
@@ -148,6 +154,10 @@ class PerceptionDaemon:
             cfg.hybrid_tracking = bool(hybrid_tracking)
         if keyframe_interval_s is not None:
             cfg.keyframe_interval_s = max(0.0, float(keyframe_interval_s))
+        if seed_distractor_prompts is not None:
+            cfg.seed_distractor_prompts = bool(seed_distractor_prompts)
+        if seed_max_distractors is not None:
+            cfg.seed_max_distractors = max(0, int(seed_max_distractors))
         if rate_hz is not None:
             cfg.rate_hz = float(rate_hz)
         if capture_rate_hz is not None:
@@ -210,6 +220,7 @@ class PerceptionDaemon:
         else:
             self._expected_labels = None
             registry_expected_labels = None
+        self._latched_distractor_labels: list[str] = []
 
         self._owns_segmenter = segmenter is None
         if segmenter is not None:
@@ -592,11 +603,13 @@ class PerceptionDaemon:
             self._active_blackout_cams.clear()
             self._last_holding = None
             self._latched_held_label = None
+            self._latched_distractor_labels.clear()
 
     def set_expected_labels(self, expected_labels: Optional[Sequence[str]]) -> None:
         """Update task-instruction object label hints (analogous to SAM3 text prompts)."""
         with self._lock:
             self._expected_labels = list(expected_labels) if expected_labels is not None else None
+            self._latched_distractor_labels.clear()
             self.registry.set_expected_labels(self._expected_labels)
             if isinstance(self._segmenter, Sam3Segmenter) and self._expected_labels:
                 self._segmenter.default_prompts = list(self._expected_labels)
@@ -611,6 +624,7 @@ class PerceptionDaemon:
         with self._lock:
             self._task_instruction = str(task_instruction) if task_instruction is not None else None
             self._expected_labels = list(derived) if derived else None
+            self._latched_distractor_labels.clear()
             self.registry.set_expected_labels(None)
             if isinstance(self._segmenter, Sam3Segmenter) and self._expected_labels:
                 self._segmenter.default_prompts = list(self._expected_labels)
@@ -1055,6 +1069,27 @@ class PerceptionDaemon:
                 if expected_labels_override is not None
                 else (list(self._expected_labels) if self._expected_labels is not None else None)
             )
+            if (self.config.segmenter_backend == "sam3" and self.config.seed_distractor_prompts
+                    and self._seeded.is_set() and expected_labels is not None
+                    and self._latched_distractor_labels):
+                expected_labels = list(dict.fromkeys(
+                    list(expected_labels) + self._latched_distractor_labels
+                ))
+            seed_scan = bool(
+                self.config.segmenter_backend == "sam3"
+                and self.config.seed_distractor_prompts
+                and not self._seeded.is_set()
+                and expected_labels is not None
+            )
+            initial_seed_labels = (
+                expand_seed_query_labels(
+                    expected_labels,
+                    enable_distractors=self.config.seed_distractor_prompts,
+                    max_distractors=self.config.seed_max_distractors,
+                )
+                if (self.config.segmenter_backend == "sam3" and not self._seeded.is_set() and expected_labels is not None)
+                else expected_labels
+            )
 
         if delay_ms > 0.0:
             if self._stop_event.wait(delay_ms / 1000.0):
@@ -1158,7 +1193,7 @@ class PerceptionDaemon:
             if lease and not lease.may_submit(urgent=not seeded, reserve=True, allow_during_prefill=not seeded):
                 return
             try:
-                result = self._segment_frames(segmentable_frames, expected_labels, check_paused)
+                result = self._segment_frames(segmentable_frames, initial_seed_labels, check_paused)
                 if result is None:
                     return
                 detections = result
@@ -1179,6 +1214,17 @@ class PerceptionDaemon:
                 tracker_ms_accum = (time.perf_counter() - fast_t0) * 1000.0
 
             # Without a CPU tracker, only completed SAM3 scans provide evidence of absence.
+            if seed_scan and detections:
+                with self._lock:
+                    task_labels = expected_labels or []
+                    for _, dets in detections.values():
+                        for det in dets:
+                            label = str(det.label).strip()
+                            if (label and is_distractor_label(label, task_labels)
+                                    and label.lower() not in {
+                                        item.lower() for item in self._latched_distractor_labels
+                                    }):
+                                self._latched_distractor_labels.append(label)
             moved_events = []
             masked = False
             if not fast_mode or tracker is not None:

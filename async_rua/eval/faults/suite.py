@@ -299,7 +299,8 @@ async def _release_after_retract(hal, guard):
         await asyncio.sleep(0.01)
 
 
-async def _run(number, backend, seed, path, vllm_url, model, sam3_url):
+async def _run(number, backend, seed, path, vllm_url, model, sam3_url,
+               som_mode="off", prompt_profile="v26", seed_distractor_prompts=False):
     sim = backend == "sim"
     cfg = RunnerConfig(
         engine_version="v3",
@@ -311,6 +312,9 @@ async def _run(number, backend, seed, path, vllm_url, model, sam3_url):
         max_steps=3 if sim else 20,
         timeout_s=18 if sim else 100,
         libero_clock_mode="wallclock_realtime",
+        som_mode=som_mode,
+        prompt_profile=prompt_profile,
+        seed_distractor_prompts=seed_distractor_prompts,
     )
     async with AsyncExitStack() as stack:
         lease = GpuLease()
@@ -386,7 +390,8 @@ async def _run(number, backend, seed, path, vllm_url, model, sam3_url):
 
 
 def run_g3_fault_suite(
-    *, backend="sim", vllm_url=None, model=None, sam3_url=None, output_dir=None, scenarios=None, seed=0
+    *, backend="sim", vllm_url=None, model=None, sam3_url=None, output_dir=None, scenarios=None, seed=0,
+    som_mode="off", prompt_profile="v26", seed_distractor_prompts=False
 ) -> dict:
     if backend not in ("sim", "libero", "vllm"):
         raise ValueError("expected sim, libero or vllm")
@@ -401,7 +406,8 @@ def run_g3_fault_suite(
     async def run():
         def start(i):
             return _run(
-                i, backend, seed, folder / f"{SCENARIOS[i]}.jsonl" if folder else None, vllm_url, model, sam3_url
+                i, backend, seed, folder / f"{SCENARIOS[i]}.jsonl" if folder else None, vllm_url, model, sam3_url,
+                som_mode, prompt_profile, seed_distractor_prompts
             )
 
         if backend == "sim":

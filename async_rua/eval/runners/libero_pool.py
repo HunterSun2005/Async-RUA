@@ -39,6 +39,9 @@ def run_libero_pool(
     timeout_s=240.0,
     resume=False,
     sam3_has_batch=False,
+    som_mode="off",
+    prompt_profile="v26",
+    seed_distractor_prompts=False,
 ) -> dict:
     workers = resolve_workers(workers, sam3_has_batch)
     pending, rows = _prepare(episodes, output_dir, resume, _CLOCK)
@@ -54,6 +57,9 @@ def run_libero_pool(
         max_tokens=max_tokens,
         max_steps=max_steps,
         timeout_s=timeout_s,
+        som_mode=som_mode,
+        prompt_profile=prompt_profile,
+        seed_distractor_prompts=seed_distractor_prompts,
     )
     if groups:
         with ProcessPoolExecutor(

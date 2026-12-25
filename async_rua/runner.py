@@ -100,6 +100,9 @@ class RunnerConfig:
     heartbeat_interval_ms: float = 1000.0
     target_moved_flush_m: float = 0.02
     include_images_in_prompt: bool = True
+    som_mode: str = "off"
+    prompt_profile: str = "v26"
+    seed_distractor_prompts: bool = False
     record_dir: Optional[str] = None
     max_steps: int = 80
     timeout_s: float = DEFAULT_TIMEOUT_S
@@ -209,6 +212,8 @@ class AsyncRUARunner:
                     axis: (lo if axis == "z" else round(lo - 0.05, 6), round(hi + 0.05, 6))
                     for axis, (lo, hi) in LIBERO_WORKSPACE_BOUNDS.items()
                 }
+        if self.config.seed_distractor_prompts:
+            kwargs["seed_distractor_prompts"] = True
         return PerceptionConfig(**kwargs)
 
     def _build_flush_guard(
@@ -851,6 +856,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--perception-backend", choices=("color_depth", "sam3"), default="color_depth")
     p.add_argument("--sam3-url", default="http://127.0.0.1:18300")
     p.add_argument("--record-dir", default=None)
+    p.add_argument("--som-mode", choices=("off", "id_pill"), default="off")
+    p.add_argument("--prompt-profile", choices=("v26", "v27"), default="v26")
+    p.add_argument("--seed-distractor-prompts", action="store_true")
     p.add_argument("--seed", type=int, default=0)
     return p
 
@@ -876,6 +884,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         perception_backend=args.perception_backend,
         sam3_url=args.sam3_url,
         record_dir=args.record_dir,
+        som_mode=args.som_mode,
+        prompt_profile=args.prompt_profile,
+        seed_distractor_prompts=args.seed_distractor_prompts,
         seed=args.seed,
     )
     with AsyncRUARunner(cfg) as runner:

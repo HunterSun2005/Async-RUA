@@ -13,6 +13,7 @@ from typing import Any
 from async_rua.contracts.types import FlushEvent
 from async_rua.contracts.types_v3 import PlanSegment, SceneObjectV3, VisionTier, XYZ
 from async_rua.flush_guard.epoch_guard_v3 import format_aggregated_flush
+from async_rua.perception_daemon.spatial_graph import LIBERO_FRAME, SpatialFrame
 
 RowState = tuple[XYZ, str, bool]
 
@@ -44,6 +45,15 @@ Example place:
 carry(o3.top,dz=100)
 place(o3.top,dz=10)"""
 
+PROTOCOL_V27 = PROTOCOL.replace(
+    "px(wrist,184,126,f=19)", "px(agentview|wrist,u,v,f=seq)"
+).replace(
+    "Never guess raw xyz() coordinates;",
+    "Camera-relative rim anchors are rim_front, rim_back, rim_left, rim_right, and rim_nearest. "
+    "Rows may include compact sz=WxDxH dimensions in mm. LIBERO viewer axes are +y=right and -x=away. "
+    "When present, agentview carries visual o1..oN ID-pill badges. Never guess raw xyz() coordinates;"
+)
+
 
 @dataclass(frozen=True, slots=True)
 class _Block:
@@ -69,15 +79,30 @@ def _block(section: str, role: str, text: str, tier: VisionTier = "S0",
     return _Block(section, data, tokens)
 
 
-def _row(obj: SceneObjectV3) -> str:
+def _row(obj: SceneObjectV3, *, include_size: bool = False) -> str:
     xyz = ",".join(str(round(x * 1000)) for x in obj.pos_xyz)
     names = set(obj.anchors)
     if obj.rim_z is not None:
         names.add("rim")
     if obj.top_z is not None:
         names.add("top")
-    return (f"{obj.short_id} {obj.label} ({xyz}) {obj.status} id={obj.id_conf:.2f} "
+    size = ""
+    if include_size:
+        w, d, h = (round(abs(float(v)) * 1000) for v in obj.bbox_xyz)
+        size = f" sz={w}x{d}x{h}"
+    return (f"{obj.short_id} {obj.label} ({xyz}) {obj.status} id={obj.id_conf:.2f}{size} "
             f"{','.join(sorted(names))} {' '.join(obj.relations)}").strip()
+
+
+def order_scene_objects(objects: Sequence[SceneObjectV3], *, frame: SpatialFrame = LIBERO_FRAME) -> list[SceneObjectV3]:
+    """Return objects in deterministic viewer-plane radial order."""
+    rx, ry = frame.right_xy
+    ax, ay = frame.away_xy
+    def key(obj: SceneObjectV3) -> tuple[float, float, str]:
+        r = obj.pos_xyz[0] * rx + obj.pos_xyz[1] * ry
+        a = obj.pos_xyz[0] * ax + obj.pos_xyz[1] * ay
+        return round(r, 2), round(a, 2), obj.short_id
+    return sorted(objects, key=key)
 
 
 def _delta(text: str, tier: VisionTier, images: Sequence[bytes | str]) -> _Block:
@@ -93,13 +118,18 @@ class AppendOnlyContextManagerV3:
 
     def __init__(self, task_instruction: str, objects: Sequence[SceneObjectV3] = (),
                  images: Sequence[bytes | str] = (), *, fold_threshold_tokens: int = 6000,
-                 min_id_conf: float = 0.45):
+                 min_id_conf: float = 0.45, prompt_profile: str = "v26"):
+        if prompt_profile not in ("v26", "v27"):
+            raise ValueError("prompt_profile must be v26 or v27")
         self._lock = threading.RLock()
         self.fold_threshold_tokens = fold_threshold_tokens
         self.min_id_conf = min_id_conf
+        self.prompt_profile = prompt_profile
         self._positions = {o.short_id: self._row_state(o) for o in objects}
-        table = "\n".join(_row(o) for o in objects)
-        self._blocks = [_block("S1", "system", PROTOCOL),
+        table_objects = order_scene_objects(objects) if prompt_profile == "v27" else objects
+        protocol = PROTOCOL_V27 if prompt_profile == "v27" else PROTOCOL
+        table = "\n".join(_row(o, include_size=prompt_profile == "v27") for o in table_objects)
+        self._blocks = [_block("S1", "system", protocol),
                         _block("S2", "user", f"Task {task_instruction}\nS2 scene mm\n{table}", "S2", images)]
         self._settled: set[str] = set()
 
@@ -148,7 +178,7 @@ class AppendOnlyContextManagerV3:
                 current = self._row_state(obj)
                 if (obj.short_id in refresh or old is None or old[1:] != current[1:]
                         or math.dist(old[0], current[0]) > 0.01 + 1e-12):
-                    lines.append(_row(obj))
+                    lines.append(_row(obj, include_size=self.prompt_profile == "v27"))
                     positions[obj.short_id] = current
         if flight:
             lines.append(f"[IN_FLIGHT] {flight.seg_id}:{flight.name} progress={flight.progress:.0%}")

@@ -94,6 +94,10 @@ def _parser():
         p.add_argument("--teacher", help="G1 teacher success fraction or result file")
         p.add_argument("--backend", default="sim", choices=("sim", "libero", "vllm"))
         p.add_argument("--scenarios")
+        if cmd in ("rollout", "g3", "3w", "all"):
+            p.add_argument("--som-mode", choices=("off", "id_pill"), default="off")
+            p.add_argument("--prompt-profile", choices=("v26", "v27"), default="v26")
+            p.add_argument("--seed-distractor-prompts", action="store_true")
         p.add_argument("--dataset-dir", type=Path, default=DATASET)
         p.add_argument("--diag-dir", type=Path, default=DIAG)
         if cmd in ("g0", "all"):
@@ -235,10 +239,15 @@ def _invoke(fn, args, spec, run, episodes, checks=None):
     checks = checks or {}
     seeds = tuple(args.seeds or spec.default_seeds)
     opts = dict(vllm_url=args.vllm_url, model=args.model, sam3_url=args.sam3_url)
+    som_mode = getattr(args, "som_mode", "off")
+    prompt_profile = getattr(args, "prompt_profile", "v26")
+    seed_distractor_prompts = getattr(args, "seed_distractor_prompts", False)
     timeout = args.timeout_s or spec.timeout_s
     if spec.gate == "G3":
         return fn(
-            **opts, output_dir=run / "records", backend=args.backend, scenarios=args.scenarios, seed=seeds[0]
+            **opts, output_dir=run / "records", backend=args.backend, scenarios=args.scenarios, seed=seeds[0],
+            som_mode=som_mode, prompt_profile=prompt_profile,
+            seed_distractor_prompts=seed_distractor_prompts,
         )
     if spec.gate == "G0":
         diag = spec.name == "g0_diag"
@@ -264,6 +273,9 @@ def _invoke(fn, args, spec, run, episodes, checks=None):
             timeout_s=timeout,
             clock_mode=spec.clock_mode,
             export_video=args.export_video,
+            som_mode=som_mode,
+            prompt_profile=prompt_profile,
+            seed_distractor_prompts=False,
         )
     extra = {}
     if spec.runner == "libero_pool":
@@ -277,6 +289,9 @@ def _invoke(fn, args, spec, run, episodes, checks=None):
         max_steps=args.max_steps or spec.max_steps,
         resume=bool(args.resume),
         **extra,
+        som_mode=som_mode,
+        prompt_profile=prompt_profile,
+        seed_distractor_prompts=seed_distractor_prompts,
     )
 
 

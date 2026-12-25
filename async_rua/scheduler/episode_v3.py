@@ -6,7 +6,7 @@ import inspect
 import io
 import math
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Sequence
 
 from PIL import Image
 
@@ -21,6 +21,7 @@ from async_rua.perception_daemon import PerceptionDaemon
 from async_rua.perception_daemon.affordance import enrich_scene
 from async_rua.perception_daemon.spatial_graph import LIBERO_FRAME, annotate_relations, frame_from_calibration
 from async_rua.perception_daemon.wrist_refiner import WristRefiner
+from async_rua.perception_daemon.som_overlay import encode_frame_jpeg
 from async_rua.recorder import TimelineRecorder
 from .action_line_parser import ActionLineParseError
 from .sim_llm_client import SimulatedPreemptableLLMClient
@@ -100,7 +101,9 @@ class StreamingEpisode:
         img.save(buf, "JPEG", quality=82)
         return buf.getvalue()
 
-    def _images(self, tier: str, *, initial: bool = False) -> tuple[list[bytes], dict[str, int]]:
+    def _images(self, tier: str, *, initial: bool = False,
+                objects: Sequence[SceneObjectV3] | None = None
+                ) -> tuple[list[bytes], dict[str, int]]:
         if not self.cfg.include_images_in_prompt or (not initial and tier == "S0"):
             return [], {}
         frames = self.perception.latest_frames()
@@ -119,6 +122,7 @@ class StreamingEpisode:
             cam_order = (preferred + extras)[:2]
             size = 384
         images, seqs = [], {}
+        overlay_objects = self.scene if objects is None else objects
         for cam in cam_order:
             frame = frames[cam]
             key = (cam, frame.frame_seq)
@@ -127,7 +131,14 @@ class StreamingEpisode:
             if initial:
                 self._pinned_frames.add(key)
             seqs[cam] = frame.frame_seq
-            images.append(self._encode_resized_jpeg(frame, size))
+            som_mode = getattr(self.cfg, "som_mode", "off")
+            if som_mode != "off" and cam == "agentview":
+                images.append(encode_frame_jpeg(
+                    frame.rgb, size=size, objects=overlay_objects, cal=frame.calibration,
+                    som_mode=som_mode, quality=82,
+                ))
+            else:
+                images.append(self._encode_resized_jpeg(frame, size))
         # Keep several turns of frame identities for queued, late-bound pixel references,
         # without evicting the pinned initial task-card frame.
         while len(self.frames) > 24 + len(self._pinned_frames):
@@ -313,11 +324,12 @@ class StreamingEpisode:
         seeded = await self.perception.wait_until_seeded(seed_timeout)
         perception_seed_s = (now_ns() - start) / 1e9
         self._refresh()
-        images, initial_seqs = self._images("S2", initial=True)
+        images, initial_seqs = self._images("S2", initial=True, objects=self.scene)
         sam3_mode = self.cfg.perception_backend == "sam3"
         min_id_conf = 0.30 if sam3_mode else 0.45
         context = AppendOnlyContextManagerV3(self.task.instruction, self.scene, images,
-                                             min_id_conf=min_id_conf)
+                                             min_id_conf=min_id_conf,
+                                             prompt_profile=getattr(self.cfg, "prompt_profile", "v26"))
         prefix_hash = context.get_static_prefix_hash()
         prefix_intact = True
         self._record_bootstrap(context, seeded, perception_seed_s)
@@ -411,7 +423,7 @@ class StreamingEpisode:
                             continue
                     state = self._refresh()
                     scene, refresh = self._prompt_scene(state)
-                    images, seqs = self._images(tier)
+                    images, seqs = self._images(tier, objects=scene)
                     if not self.steps:
                         seqs = {**initial_seqs, **seqs}
                     snap = WorldSnapshot(state.monotonic_ns, self.guard.epoch_id, {}, scene,

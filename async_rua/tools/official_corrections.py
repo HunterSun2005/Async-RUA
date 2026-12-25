@@ -102,11 +102,12 @@ def verify_pair(server, raw, i, lines):
         raise Unsupported("original continuation missed goal")
 
 
-def recovery_pack(raw, i, lines):
+def recovery_pack(raw, i, lines, *, som_mode="off", prompt_profile="v26"):
     before, after = raw["snapshots"][i:i+2]
     stop = raw["rpcs"][i]["stop"]
     reason = "+".join(k for k in ("blocked", "stalled") if stop[k])
-    pack = _Pack(raw, scene_objects(raw["snapshots"][0]))
+    pack = _Pack(raw, scene_objects(raw["snapshots"][0]), v25=prompt_profile == "v27",
+                 som_mode=som_mode, prompt_profile=prompt_profile)
     failed = pack.turn([lines[0]], before, tier="S2", defer=True)
     pack.settle([failed], failed=True)
     pack.turn([lines[1]], after, tier="S2", note=f"[SETTLED] move failed reason={reason}")

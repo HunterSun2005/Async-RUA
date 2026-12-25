@@ -18,7 +18,10 @@ ASYNC_SFT_DATASET = "v3_official_pro_sft"
 V2_SFT_DATASET = "v3_official_pro_sft_v2"
 V25_SFT_DATASET = "v3_official_pro_sft_v25"
 V26_SFT_DATASET = "v3_official_pro_sft_v26"
+V27_SFT_DATASET = "v3_official_pro_sft_v27"
 V26_SLICES = ("premature_done_guard", "l2_replan_retry", "dispatch_rejected_recovery")
+V27_NEW_SLICES = ("post_release_verify", "speculative_done_guard", "second_object_reacquire")
+V27_SLICES = V26_SLICES + V27_NEW_SLICES
 _ASYNC_AUGMENTATIONS = frozenset({
     "lookahead_resample",
     "post_t2_spec",
@@ -26,27 +29,31 @@ _ASYNC_AUGMENTATIONS = frozenset({
     "flush_recovery",
     "longtail_robustness",
 })
-TASK = re.compile(r"(libero_(?:spatial|object|goal|10)_(?:swap|object|lan|task))_t[0-9]")
-EPISODE = re.compile(r"libero/libero/ep[0-9]{5}")
+TASK = re.compile(r"(?:(libero_(?:spatial|object|goal|10)_(?:swap|object|lan|task))_t[0-9]|(libero_90)_t(?:[0-9]|[1-8][0-9]))")
+EPISODE = re.compile(r"(?:libero/libero/ep[0-9]{5}|libero_90/libero_90/ep[0-9]{5})")
 
 
 def identity(meta):
     """Do not use meta.suite (the exporter writes 'libero' for every variant)."""
     match = TASK.fullmatch(meta["task"])
     seed = meta["seed"]
-    if (not match or not EPISODE.fullmatch(meta["episode"]) or type(seed) is not int
-            or not 0 <= seed < 10 or meta["benchmark"] != "libero"
-            or meta.get("suite", "libero") != "libero"):
+    is_90 = bool(match and match.group(2))
+    episode_ok = bool(meta.get("episode") and EPISODE.fullmatch(meta["episode"]))
+    if not is_90:
+        episode_ok = bool(re.fullmatch(r"libero/libero/ep[0-9]{5}", meta["episode"]))
+    if (not match or not episode_ok or type(seed) is not int
+            or not 0 <= seed < (100 if is_90 else 10) or meta["benchmark"] != "libero"
+            or meta.get("suite", "libero") not in (("libero", "libero_90") if is_90 else ("libero",))):
         raise ValueError("invalid LIBERO-PRO identity")
     if meta["episode_success"] is not True:
         raise ValueError("source episode not successful")
-    return match[1], meta["task"], seed
+    return ("libero_90" if is_90 else match.group(1)), meta["task"], seed
 
 
 def check_sft_metadata(row):
     """Accept only the separate, verified upstream training experiment."""
     dataset = row.get("dataset")
-    if dataset == V26_SFT_DATASET and row["source"] != SOURCE:
+    if dataset in (V26_SFT_DATASET, V27_SFT_DATASET) and row["source"] != SOURCE:
         # Mixed v2.6 training also admits the ordinary P2 training suites.
         from async_rua.tools import check_metadata
         check_metadata(row, train=True)
@@ -57,7 +64,7 @@ def check_sft_metadata(row):
         return
     suite, _, _ = identity(dict(benchmark="libero", episode=row["episode_id"], task=row["task_id"],
                                 seed=row["seed"], episode_success=row.get("source_success")))
-    if (dataset not in (SFT_DATASET, ASYNC_SFT_DATASET, V2_SFT_DATASET, V25_SFT_DATASET, V26_SFT_DATASET)
+    if (dataset not in (SFT_DATASET, ASYNC_SFT_DATASET, V2_SFT_DATASET, V25_SFT_DATASET, V26_SFT_DATASET, V27_SFT_DATASET)
             or row["source"] != SOURCE or row["suite"] != suite
             or row.get("p2_split") != "eval" or row.get("source_split") != "train"
             or row["split"] not in ("train", "validation")
@@ -72,10 +79,12 @@ def check_sft_metadata(row):
         if row.get("parent_physics_verified") is not True:
             raise ValueError("unverified official SFT path")
     elif ((dataset != SFT_DATASET and aug in _ASYNC_AUGMENTATIONS)
-          or (dataset in (V2_SFT_DATASET, V25_SFT_DATASET, V26_SFT_DATASET)
+          or (dataset in (V2_SFT_DATASET, V25_SFT_DATASET, V26_SFT_DATASET, V27_SFT_DATASET)
               and aug in ("px_missing_target", "probe_missing_target"))
-          or (dataset in (V25_SFT_DATASET, V26_SFT_DATASET) and aug in ("grasp_miss_retry", "done_terminal"))
-          or (dataset == V26_SFT_DATASET and aug in V26_SLICES)):
+          or (dataset in (V25_SFT_DATASET, V26_SFT_DATASET, V27_SFT_DATASET)
+              and aug in ("grasp_miss_retry", "done_terminal"))
+          or (dataset in (V26_SFT_DATASET, V27_SFT_DATASET)
+              and aug in (V27_SLICES if dataset == V27_SFT_DATASET else V26_SLICES))):
         if row.get("parent_physics_verified") is not True or row.get("async_augmented") is not True:
             raise ValueError("unverified async official SFT path")
     else:

@@ -54,6 +54,48 @@ DEFAULT_BENCHMARK_LABELS: tuple[str, ...] = (
     "divider",
 )
 
+S2_SEED_DISTRACTOR_LABELS: tuple[str, ...] = ("bottle", "box", "can", "mug", "bowl", "plate")
+_WORKCELL_3W_KEYWORDS = ("fixture", "white cover", "groove", "seal", "rubber", "workcell", "lid")
+
+
+def expand_seed_query_labels(
+    task_labels: Sequence[str], *, enable_distractors: bool = False,
+    distractor_bank: Sequence[str] = S2_SEED_DISTRACTOR_LABELS, max_distractors: int = 4,
+) -> list[str]:
+    """Return task labels with optional generic tabletop labels for the initial SAM3 seed."""
+    labels: list[str] = []
+    seen: set[str] = set()
+    for label in task_labels:
+        key = str(label).strip().lower()
+        if key not in seen:
+            labels.append(label)
+            seen.add(key)
+    if not enable_distractors or not task_labels:
+        return labels
+    lowered = [str(label).lower() for label in task_labels]
+    if any("_" in str(label) for label in task_labels) or any(
+        keyword in text for text in lowered for keyword in _WORKCELL_3W_KEYWORDS
+    ):
+        return list(task_labels)
+    added = 0
+    for distractor in distractor_bank:
+        if added >= max(0, int(max_distractors)):
+            break
+        token = str(distractor).strip()
+        norm = token.lower()
+        if not norm or norm in seen or any(norm in text for text in lowered):
+            continue
+        labels.append(distractor)
+        seen.add(norm)
+        added += 1
+    return labels
+
+
+def is_distractor_label(label: str, task_labels: Sequence[str]) -> bool:
+    """Whether ``label`` is absent from the normalized task-label set."""
+    norm = str(label).strip().lower()
+    return norm not in {str(item).strip().lower() for item in task_labels}
+
 # ---------------------------------------------------------------------------
 # Pure natural-language instruction -> semantic object query label extractor
 # (ZERO simulator / TaskSpec.objects access)
