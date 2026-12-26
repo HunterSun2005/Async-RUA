@@ -145,11 +145,105 @@ def test_new_v27_slices_emit_parseable_recovery(tmp_path: Path):
               source="teacher", split="eval", suite="libero_90", task_id="libero_90_t0", seed=0,
               init_state_sha256="c" * 64, success=True, transpile_valid=True, replay_verified=True)
     for kind in V27_NEW_SLICES:
-        row = augment_episode(ep, kind, profile="v27")
-        for message in row["messages"]:
-            if message["role"] == "assistant":
-                for line in message["content"].splitlines():
-                    parse_action_line(line)
-        assert not any('done("ok")' in message["content"] and "holding=1" in previous["content"]
-                       for previous, message in zip(row["messages"], row["messages"][1:])
-                       if message["role"] == "assistant")
+        for variant in range(4):
+            row = augment_episode(ep, kind, profile="v27", variant=variant)
+            for message in row["messages"]:
+                if message["role"] == "assistant":
+                    for line in message["content"].splitlines():
+                        parse_action_line(line)
+            assert not any(
+                'done("ok")' in message["content"]
+                and "holding=1" in (previous["content"][0]["text"] if isinstance(previous["content"], list) else previous["content"])
+                for previous, message, learn in zip(row["messages"], row["messages"][1:], row["loss_mask"][1:])
+                if message["role"] == "assistant" and learn == 1
+            )
+            for message in row["messages"]:
+                if message["role"] == "user":
+                    txt = message["content"][0]["text"] if isinstance(message["content"], list) else message["content"]
+                    for banned in ("verify placement settled", "complete release before done",
+                                   "first object placed; second target remains", "camera-relative rim retry"):
+                        assert banned not in txt
+
+
+def test_v271_slice_semantics_and_zero_tcp_jump(tmp_path: Path):
+    import math
+    import re
+    from async_rua.tools.train_qlora_v3 import validate_pack
+
+    image = tmp_path / "frame.png"
+    Image.new("RGB", (64, 64), "white").save(image)
+
+    def obj(sid, label, x):
+        return dict(short_id=sid, obj_id=sid, label=label, pos_xyz=(x, 0.0, 0.05),
+                    bbox_xyz=(.08, .08, .06), quat_xyzw=(0, 0, 0, 1), conf=0.95, age_ms=0,
+                    anchors={"top": (x, 0.0, 0.08), "grip": (x, 0.0, 0.05)},
+                    relations=[], status="tracked", id_conf=0.95)
+
+    scene = [obj("o1", "cube", 0.35), obj("o2", "mug", 0.55), obj("o3", "plate", 0.45)]
+    s0 = dict(frames={"agentview": str(image), "wrist": str(image)}, objects=scene,
+              eef_pose=[0.35, 0.0, 0.18, 0, 0, 0, 1], holding=False, gripper_width=.08)
+    s_hold1 = dict(s0, eef_pose=[0.45, 0.0, 0.16, 0, 0, 0, 1], holding=True, gripper_width=.02)
+    s_post1 = dict(s0, eef_pose=[0.45, 0.0, 0.12, 0, 0, 0, 1], holding=False, gripper_width=.08)
+    s_grasp2 = dict(s0, eef_pose=[0.55, 0.0, 0.13, 0, 0, 0, 1], holding=False, gripper_width=.08)
+    s_hold2 = dict(s0, eef_pose=[0.45, 0.02, 0.16, 0, 0, 0, 1], holding=True, gripper_width=.02)
+    s_term = dict(s0, eef_pose=[0.45, 0.02, 0.12, 0, 0, 0, 1], holding=False, gripper_width=.08, terminal=True)
+    ep = dict(
+        episode_id="libero_90/libero_90/ep00001", instruction="place cube and mug on plate",
+        snapshots=[s0, s_hold1, s_post1, s_grasp2, s_hold2, s_term],
+        snapshot_indices=[0, 0, 1, 2, 3, 4],
+        lines=[
+            "approach(o1.grip,dz=80)", 'grasp(o1.grip,mode="center")', "place(o3.top,dz=15)",
+            "approach(o2.grip,dz=80)", 'grasp(o2.grip,mode="center")', "place(o3.top,dz=15)",
+        ],
+        source="teacher", split="eval", suite="libero_90", task_id="libero_90_t1", seed=0,
+        init_state_sha256="d" * 64, success=True, transpile_valid=True, replay_verified=True,
+    )
+
+    # 1. speculative_done_guard: after-barrier (variant=0 -> S2, holding=0) vs while-holding (variant=1 -> S1, holding=1)
+    r_after = augment_episode(ep, "speculative_done_guard", profile="v27", variant=0)
+    validate_pack(dict(r_after, split="train"), train=False)
+    idx0 = next(i for i, l in enumerate(r_after["loss_mask"]) if l == 1)
+    u0 = r_after["messages"][idx0 - 1]["content"][0]["text"]
+    assert r_after["subtype"] == "speculative_done_after_barrier"
+    assert u0.startswith("S2 ") and "holding=0" in u0
+
+    r_hold = augment_episode(ep, "speculative_done_guard", profile="v27", variant=1)
+    validate_pack(dict(r_hold, split="train"), train=False)
+    idx1 = next(i for i, l in enumerate(r_hold["loss_mask"]) if l == 1)
+    u1 = r_hold["messages"][idx1 - 1]["content"][0]["text"]
+    assert r_hold["subtype"] == "done_while_holding"
+    assert u1.startswith("S1 ") and "holding=1" in u1
+    assert r_hold["messages"][idx1]["content"].startswith("place(")
+
+    # 2. second_object_reacquire: 0.0 mm TCP jump across look/probe and approach preserved before second grasp
+    r_reacq = augment_episode(ep, "second_object_reacquire", profile="v27", variant=0)
+    validate_pack(dict(r_reacq, split="train"), train=False)
+    sup_actions = [parse_action_line(line).name
+                   for m, l in zip(r_reacq["messages"], r_reacq["loss_mask"])
+                   if m["role"] == "assistant" and l == 1
+                   for line in m["content"].splitlines()]
+    first_grasp = sup_actions.index("grasp")
+    assert "approach" in sup_actions[:first_grasp]
+    msgs = r_reacq["messages"]
+    for i, (m, l) in enumerate(zip(msgs, r_reacq["loss_mask"])):
+        if m["role"] == "assistant" and l == 1 and parse_action_line(m["content"].splitlines()[0]).name in ("look", "probe"):
+            prev_u = msgs[i - 1]["content"]
+            prev_txt = prev_u[0]["text"] if isinstance(prev_u, list) else prev_u
+            next_txt = next(
+                (mm["content"][0]["text"] if isinstance(mm["content"], list) else mm["content"])
+                for mm in msgs[i + 1:]
+                if mm["role"] == "user" and (isinstance(mm["content"], list) or mm["content"].startswith(("S0 ", "S1 ", "S2 ")))
+            )
+            p1 = tuple(map(int, re.search(r"tcp=\(([-0-9]+),\s*([-0-9]+),\s*([-0-9]+)\)", prev_txt).groups()))
+            p2 = tuple(map(int, re.search(r"tcp=\(([-0-9]+),\s*([-0-9]+),\s*([-0-9]+)\)", next_txt).groups()))
+            assert math.dist(p1, p2) == 0.0
+
+    # 3. post_release_verify: verified_done (variant=0), missed_regrasp (variant=2), continue_next_target (variant=3)
+    outcomes = {}
+    for v in (0, 2, 3):
+        rv = augment_episode(ep, "post_release_verify", profile="v27", variant=v)
+        validate_pack(dict(rv, split="train"), train=False)
+        outcomes[v] = rv["verify_outcome"]
+        sup_turns = [m["content"] for m, l in zip(rv["messages"], rv["loss_mask"]) if m["role"] == "assistant" and l == 1]
+        assert len(sup_turns) >= 2 and not sup_turns[-1].startswith("look(")
+    assert outcomes == {0: "verified_done", 2: "missed_regrasp", 3: "continue_next_target"}

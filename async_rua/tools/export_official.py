@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import random
 import re
 from collections import Counter, defaultdict
@@ -15,7 +16,7 @@ from tempfile import TemporaryDirectory
 
 from async_rua.context_manager.kv_prompt_v3 import AppendOnlyContextManagerV3, PROTOCOL_V27
 from async_rua.perception_daemon.spatial_graph import annotate_relations
-from async_rua.scheduler.action_line_parser import parse_action_line
+from async_rua.scheduler.action_line_parser import parse_action_line, parse_action_lines
 from async_rua.tools import check_metadata, read_jsonl, scene_objects, write_row
 from async_rua.tools.augment_async import (
     MIN_PIXEL_CONF, RATIOS, RATIOS_V2, RATIOS_V26, RATIOS_V27, _Pack, _allow_holding_done, _eligible, _verified,
@@ -59,6 +60,60 @@ def _family(ep):
 def _text(message):
     content = message["content"]
     return content if isinstance(content, str) else content[0]["text"]
+
+
+def _upgrade_extra_pack_v27(row):
+    """Upgrade an external pack's protocol and known 3W scene geometry in-place."""
+    changed = False
+    messages = row.get("messages", [])
+    if messages and messages[0].get("role") == "system":
+        if messages[0].get("content") != PROTOCOL_V27:
+            messages[0]["content"] = PROTOCOL_V27
+            changed = True
+        row["s1_sha256"] = AppendOnlyContextManagerV3("", prompt_profile="v27").get_static_prefix_hash()
+    pattern = re.compile(r"^(o\d+\s+.+?\s+\(([-0-9]+),([-0-9]+),([-0-9]+)\)\s+\w+\s+id=[0-9.]+)(?!\s+sz=)(\s+.*)?$")
+    source = row.get("source")
+    for msg in messages:
+        if msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            texts = [x.get("text", "") if isinstance(x, dict) else "" for x in content]
+        elif isinstance(content, str):
+            texts = [content]
+        else:
+            continue
+        for ti, text_value in enumerate(texts):
+            lines = text_value.splitlines()
+            out = []
+            local = False
+            for line in lines:
+                m = pattern.match(line)
+                if m and source == "mujoco_3w_press":
+                    label = m.group(0).split("(", 1)[0].split(None, 1)[1].strip().casefold()
+                    z = int(m.group(4))
+                    dims = {"white cover": (46, 56, 24), "start spot": (44, 54, 24)}.get(label)
+                    if label == "fixture":
+                        dims = (44, 68, max(1, 2 * abs(z)))
+                    if dims:
+                        line = m.group(1) + f" sz={dims[0]}x{dims[1]}x{dims[2]}" + (m.group(5) or "")
+                        local = True
+                out.append(line)
+            new_text = "\n".join(out)
+            if local:
+                changed = True
+                if isinstance(content, list):
+                    content[ti]["text"] = new_text
+                else:
+                    msg["content"] = new_text
+    if changed:
+        digest = hashlib.sha256()
+        by_idx = {t["assistant_index"]: t for t in row.get("turns", ())}
+        for idx, msg in enumerate(messages):
+            digest.update(json.dumps(msg, ensure_ascii=False, separators=(",", ":")).encode() + b"\n")
+            if idx in by_idx:
+                by_idx[idx]["prefix_sha256"] = digest.hexdigest()
+    return row
 
 
 def _keys(ep):
@@ -736,8 +791,10 @@ def audit_v27_dataset(train_jsonl, val_jsonl, manifest):
     counts, guards, slices = Counter(), Counter(), Counter()
     prefixes, conflicts, owners, families = {}, set(), {}, set()
     done_images, guard_images = set(), set()
+    all_rows = {"train": [], "validation": []}
     for split, path in (("train", train_jsonl), ("validation", val_jsonl)):
         for row in read_jsonl(path):
+            all_rows[split].append(row)
             _check_split(row, split, owners)
             if split == "validation":
                 families.add(_family(row))
@@ -845,6 +902,81 @@ def audit_v27_dataset(train_jsonl, val_jsonl, manifest):
         retention = manifest.get("ladder_retention_rate", 1.)
     release_den = counts["place_count"] + counts["release_count_pick_place"]
     motion_den = counts["move_count"] + counts["carry_count"] + counts["place_count"]
+    # Phase B1 hard gates are computed independently of the legacy counters above.
+    for row in all_rows["train"] + all_rows["validation"]:
+        messages, mask = row.get("messages", []), row.get("loss_mask", [])
+        if row.get("augmentation") == "speculative_done_guard":
+            try:
+                idx = next(i for i, learn in enumerate(mask) if learn == 1 and messages[i]["role"] == "assistant")
+                uidx = idx - 1
+                while uidx >= 0 and messages[uidx]["role"] != "user":
+                    uidx -= 1
+                utxt = _text(messages[uidx]) if uidx >= 0 else ""
+                nimg = len(messages[uidx].get("content", [])[1:]) if uidx >= 0 and isinstance(messages[uidx].get("content"), list) else 0
+                flush = next((_text(messages[k]) for k in range(uidx - 1, -1, -1)
+                              if messages[k]["role"] == "user" and _text(messages[k]).startswith("!FLUSH ")), "")
+                acts = parse_action_lines(_text(messages[idx]))
+                reason = ("speculative_done_after_barrier"
+                          if ("why=speculative_done_after_barrier" in flush or "reason=speculative_done_after_barrier" in flush)
+                          else ("done_while_holding"
+                                if ("why=done_while_holding" in flush or "reason=done_while_holding" in flush)
+                                else None))
+                ok = bool(flush) and (" L0 " in flush or "L0_REPLAN" in flush)
+                if reason == "speculative_done_after_barrier":
+                    ok &= utxt.startswith("S2 ") and nimg == 2 and "holding=0" in utxt and acts and acts[0].name not in ("place", "release")
+                elif reason == "done_while_holding":
+                    ok &= utxt.startswith("S1 ") and nimg == 1 and "holding=1" in utxt and any(a.name in ("place", "release") for a in acts) and all(a.name != "done" for a in acts)
+                else:
+                    ok = False
+                if not ok:
+                    counts["speculative_guard_runtime_mismatch"] += 1
+            except (StopIteration, IndexError, ValueError):
+                counts["speculative_guard_runtime_mismatch"] += 1
+        for m in messages:
+            if m.get("role") == "user":
+                txt = _text(m)
+                counts["synthetic_hint_leakage_count"] += sum(txt.count(h) for h in (
+                    "verify placement settled", "complete release before done",
+                    "first object placed; second target remains", "camera-relative rim retry"))
+        if row.get("augmentation") == "second_object_reacquire":
+            sas = [a for m, learn in zip(messages, mask) if m.get("role") == "assistant" and learn for a in parse_action_lines(_text(m))]
+            first = next((j for j, a in enumerate(sas) if a.name == "grasp"), None)
+            if first is None or not any(a.name in ("approach", "move") for a in sas[:first]):
+                counts["second_target_missing_approach_count"] += 1
+        if row.get("augmentation") == "post_release_verify" and row.get("split") == "train":
+            sas = [a for m, learn in zip(messages, mask) if m.get("role") == "assistant" and learn for a in parse_action_lines(_text(m))]
+            if sas and sas[-1].name == "look":
+                counts["post_release_verify_dangling_look_count"] += 1
+            counts["post_release_verify_done_count"] += sum(a.name == "done" and a.args.get("status") == "ok" for a in sas)
+        if manifest.get("som_mode") == "id_pill" or row.get("dataset") == V27_SFT_DATASET:
+            if manifest.get("som_mode") == "id_pill" and row.get("dataset") != V27_SFT_DATASET:
+                counts["external_pack_format_mismatch"] += 1
+            for m in messages:
+                if m.get("role") != "user":
+                    continue
+                for line in _text(m).splitlines():
+                    if re.match(r"^o\d+\s+.+?\s+\([-+0-9.eE]+,\s*[-+0-9.eE]+,\s*[-+0-9.eE]+\)\s+\w+\s+id=[0-9.]+", line) and not re.search(r"\bsz=\d+x\d+x\d+\b", line):
+                        counts["external_pack_format_mismatch"] += 1
+    for row in all_rows["train"] + all_rows["validation"]:
+        messages, mask = row.get("messages", []), row.get("loss_mask", [])
+        for i, (m, learn) in enumerate(zip(messages, mask)):
+            if m.get("role") != "assistant" or not learn:
+                continue
+            acts = parse_action_lines(_text(m))
+            if not acts or not all(a.name in ("look", "probe", "wait") for a in acts):
+                continue
+            u = i - 1
+            while u >= 0 and messages[u].get("role") != "user": u -= 1
+            if u < 0 or "queue=[]" not in _text(messages[u]) or "tcp=" not in _text(messages[u]): continue
+            m1 = re.search(r"tcp=\((-?\d+),\s*(-?\d+),\s*(-?\d+)\)", _text(messages[u]))
+            if not m1: continue
+            j = next((k for k in range(i + 1, len(messages))
+                      if messages[k].get("role") == "user" and _text(messages[k]).startswith(("S0 ", "S1 ", "S2 "))), None)
+            if j is None or any(messages[k].get("role") == "user" and _text(messages[k]).startswith("!FLUSH ") for k in range(i + 1, j)):
+                continue
+            txt2 = _text(messages[j]); m2 = re.search(r"tcp=\((-?\d+),\s*(-?\d+),\s*(-?\d+)\)", txt2)
+            if m2 and "queue=[]" in txt2 and math.dist(tuple(map(float, m1.groups())), tuple(map(float, m2.groups()))) > 25:
+                counts["unexplained_perception_tcp_jump_count"] += 1
     metrics = dict(
         ladder_retention_rate=retention,
         move_here_ratio=counts["move_here"]/max(1, motion_den),
@@ -867,6 +999,13 @@ def audit_v27_dataset(train_jsonl, val_jsonl, manifest):
         premature_done_guard=sum(guards.values()), guard_subtypes=dict(guards),
         guard_done_count=counts["guard_done"], complete_packs=counts["complete"],
         done_pack_ratio=counts["done"]/max(1, counts["complete"]),
+        speculative_guard_runtime_mismatch=counts["speculative_guard_runtime_mismatch"],
+        unexplained_perception_tcp_jump_count=counts["unexplained_perception_tcp_jump_count"],
+        second_target_missing_approach_count=counts["second_target_missing_approach_count"],
+        synthetic_hint_leakage_count=counts["synthetic_hint_leakage_count"],
+        post_release_verify_done_count=counts["post_release_verify_done_count"],
+        post_release_verify_dangling_look_count=counts["post_release_verify_dangling_look_count"],
+        external_pack_format_mismatch=counts["external_pack_format_mismatch"],
         **{k: slices[k] for k in RATIOS_V27 if k not in V27_SLICES},
     )
     checks = dict(
@@ -889,6 +1028,14 @@ def audit_v27_dataset(train_jsonl, val_jsonl, manifest):
         invalid_guard_review=metrics["invalid_guard_review"] == 0,
         premature_done_guard=metrics["premature_done_guard"] >= 150,
         done_pack_ratio=.50 <= metrics["done_pack_ratio"] <= .65,
+        speculative_guard_runtime_mismatch=metrics["speculative_guard_runtime_mismatch"] == 0,
+        unexplained_perception_tcp_jump_count=metrics["unexplained_perception_tcp_jump_count"] == 0,
+        second_target_missing_approach_count=metrics["second_target_missing_approach_count"] == 0,
+        synthetic_hint_leakage_count=metrics["synthetic_hint_leakage_count"] == 0,
+        post_release_verify_dangling_look_count=metrics["post_release_verify_dangling_look_count"] == 0,
+        post_release_verify_done_count=(metrics["post_release_verify_done_count"] > 0
+                                        if counts["train_packs"] >= 1000 or slices["post_release_verify"] >= 10 else True),
+        external_pack_format_mismatch=metrics["external_pack_format_mismatch"] == 0,
     )
     if manifest.get("som_mode") == "id_pill":
         expected_s1 = AppendOnlyContextManagerV3("", prompt_profile="v27").get_static_prefix_hash()
@@ -1115,6 +1262,8 @@ def export(run, source, index, output, model, fraction=.1, limit=QLoRAConfigV3.m
                                 raise ValueError("unverified 3W press pack")
                             if v26 or v27:
                                 row["dataset"] = dataset
+                            if v27:
+                                _upgrade_extra_pack_v27(row)
                             if v27 and row.get("messages") and row["messages"][0].get("role") == "system":
                                 if row["messages"][0].get("content") != PROTOCOL_V27:
                                     row["messages"][0]["content"] = PROTOCOL_V27

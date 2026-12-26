@@ -203,6 +203,73 @@ def _move_here(train, val):
     train[-2]["messages"][-1].update(content="move(here)")
 
 
+def _speculative_guard_mismatch(train, val):
+    train[-1].update(
+        augmentation="speculative_done_guard",
+        complete=False,
+        loss_mask=[0, 0, 0, 0, 0, 0, 1],
+        messages=[
+            dict(role="system", content="protocol"),
+            dict(role="user", content="Task x\nS2 scene mm\n"),
+            dict(role="user", content="S0 queue=[] holding=1"),
+            dict(role="assistant", content="place(o1.top,dz=10)"),
+            dict(role="user", content="!FLUSH e1->2 L0 why=speculative_done_after_barrier tcp=(0,0,0) purged=[s1] try=0/2"),
+            dict(role="user", content="S1 queue=[] holding=1"),
+            dict(role="assistant", content="place(o1.top,dz=10)"),
+        ],
+    )
+
+
+def _perception_tcp_jump(train, val):
+    train[-1].update(
+        complete=False,
+        loss_mask=[0, 0, 0, 1, 0, 0, 1],
+        messages=[
+            dict(role="system", content="protocol"),
+            dict(role="user", content="Task x\nS2 scene mm\n"),
+            dict(role="user", content="S1 queue=[] H_ms=0\ntcp=(100,100,100) holding=0 width=80"),
+            dict(role="assistant", content="probe(o1)"),
+            dict(role="user", content="s1 probe done"),
+            dict(role="user", content="S2 queue=[] H_ms=0\ntcp=(450,100,100) holding=0 width=80"),
+            dict(role="assistant", content='approach(o1.top,dz=80)'),
+        ],
+    )
+
+
+def _second_target_missing_approach(train, val):
+    train[-1].update(
+        augmentation="second_object_reacquire",
+        complete=False,
+        loss_mask=[0, 0, 0, 1, 0, 1],
+        messages=[
+            dict(role="system", content="protocol"),
+            dict(role="user", content="Task x\nS2 scene mm\n"),
+            dict(role="user", content="S2 queue=[] holding=0"),
+            dict(role="assistant", content="probe(o2)"),
+            dict(role="user", content="S2 queue=[] holding=0"),
+            dict(role="assistant", content='grasp(o2.top,mode="center")'),
+        ],
+    )
+
+
+def _synthetic_hint_leak(train, val):
+    train[-1]["messages"][-2]["content"] = "S2 queue=[] holding=0\nverify placement settled"
+
+
+def _dangling_post_release_look(train, val):
+    train[-1].update(
+        augmentation="post_release_verify",
+        complete=False,
+        loss_mask=[0, 0, 0, 0, 0, 1],
+    )
+    train[-1]["messages"][-1]["content"] = 'look("agent")'
+
+
+def _external_missing_sz(train, val):
+    train[-1]["dataset"] = export.V27_SFT_DATASET
+    train[-1]["messages"][1]["content"] = "Task x\nS2 scene mm\no1 fixture (406,-470,33) tracked id=0.90 center,grip,top"
+
+
 @pytest.mark.parametrize("mutation", [
     _center_move,
     _center_place,
@@ -210,8 +277,46 @@ def _move_here(train, val):
     _oow,
     _dirty_label,
     _move_here,
-], ids=["center-move", "center-place", "move-release", "oow", "dirty-label", "move-here"])
+    _speculative_guard_mismatch,
+    _perception_tcp_jump,
+    _second_target_missing_approach,
+    _synthetic_hint_leak,
+    _dangling_post_release_look,
+    _external_missing_sz,
+], ids=[
+    "center-move", "center-place", "move-release", "oow", "dirty-label", "move-here",
+    "spec-guard-mismatch", "tcp-jump", "missing-approach", "hint-leak", "dangling-look", "missing-sz",
+])
 def test_audit_v27_negative_cases_fail(tmp_path, mutation):
     train, val = _dataset(tmp_path, mutation)
     with pytest.raises(AssertionError, match="v27 dataset gate failed"):
         export.audit_v27_dataset(train, val, {"ladder_retention_rate": .9})
+
+
+def test_upgrade_extra_3w_pack_adds_sz_and_recomputes_prefix_hashes():
+    import hashlib
+    import json
+    from async_rua.context_manager.kv_prompt_v3 import PROTOCOL, PROTOCOL_V27
+
+    msgs = [
+        dict(role="system", content=PROTOCOL),
+        dict(role="user", content=[dict(type="text", text=(
+            "Task pick up the white cover and press it onto the fixture without releasing it\n"
+            "S2 scene mm\n"
+            "o1 fixture (406,-470,33) tracked id=0.90 center,grip,top left_of:o2\n"
+            "o2 white cover (483,-184,12) tracked id=0.86 center,grip,top front_of:o1"
+        ))]),
+        dict(role="user", content="S0 queue=[] H_ms=0 predict_next_on=-\ntcp=(500,0,300) holding=0 width=85"),
+        dict(role="assistant", content='approach(o2.grip,dz=90,yaw=0)\ngrasp(o2.grip+(0,0,-3),mode="center",w=32)'),
+    ]
+    row = dict(source="mujoco_3w_press", s1_sha256="old", messages=msgs,
+               turns=[dict(assistant_index=3, vision_tier="S0", prefix_sha256="old")])
+    export._upgrade_extra_pack_v27(row)
+    assert row["messages"][0]["content"] == PROTOCOL_V27
+    s2_txt = row["messages"][1]["content"][0]["text"]
+    assert "o1 fixture (406,-470,33) tracked id=0.90 sz=44x68x66 " in s2_txt
+    assert "o2 white cover (483,-184,12) tracked id=0.86 sz=46x56x24 " in s2_txt
+    digest = hashlib.sha256()
+    for m in row["messages"]:
+        digest.update(json.dumps(m, ensure_ascii=False, separators=(",", ":")).encode() + b"\n")
+    assert row["turns"][0]["prefix_sha256"] == digest.hexdigest()

@@ -159,7 +159,7 @@ def _execute(view, snap, lines, *, binder=None):
     return binder
 
 
-def _snapshot(view, anchor, *, home=False, initial_cover=None):
+def _snapshot(view, anchor, *, home=False, initial_cover=None, prompt_profile="v26"):
     hal = view.parent
     state = view.get_state()
     offset, axes = hal._frame_transform("world", "left_base")
@@ -176,7 +176,8 @@ def _snapshot(view, anchor, *, home=False, initial_cover=None):
     lid = SceneObject("cover", "white cover", tuple(center), (0, 0, 0, 1), (.046, .056, .024),
                       int(conf[1])/100, 0, "held" if state.is_holding_object else "tracked")
     scene = annotate_relations([
-        compute_affordances(obj, f"o{i}", tcp_xyz=state.eef_pose[:3], affordance_profile="v26")
+        compute_affordances(obj, f"o{i}", tcp_xyz=state.eef_pose[:3],
+                            affordance_profile="v27" if prompt_profile == "v27" else "v26")
         for i, obj in enumerate((target, lid), 1)
     ])
     frames = {}
@@ -260,33 +261,33 @@ def _episode(hal, seed, sam3_url, instruction, *, prompt_profile="v26", som_mode
         return []
     hal.set_stage_goal_fn(lambda m: m["cover_held"] and m["cover_in_fixture"]
                           and m["seal_in_groove"] and m["press_force_n"] >= 5)
-    press = [_snapshot(view, fixture, initial_cover=home)]
+    press = [_snapshot(view, fixture, initial_cover=home, prompt_profile=prompt_profile)]
     binder = _execute(view, press[0], PICK)
     if not hal.progress["cover_held"]:
         return []
-    press.append(_snapshot(view, fixture))
+    press.append(_snapshot(view, fixture, prompt_profile=prompt_profile))
     _execute(view, press[1], TRANSFER, binder=binder)
-    press.append(_snapshot(view, fixture))
+    press.append(_snapshot(view, fixture, prompt_profile=prompt_profile))
     _execute(view, press[2], [INSERT], binder=binder)
     measured = hal.progress
     if not (hal._pressed_hold and measured["stage_idx"] >= 7 and view.get_state().is_holding_object):
         return []
-    press.append(_snapshot(view, fixture))
+    press.append(_snapshot(view, fixture, prompt_profile=prompt_profile))
     hal.set_stage_goal_fn(None)
     if not view.reset().is_holding_object:
         return []
-    back = [_snapshot(view, home, home=True)]
+    back = [_snapshot(view, home, home=True, prompt_profile=prompt_profile)]
     binder = _execute(view, back[0], RETURN_TRANSFER)
     if not hal.progress["retained"]:
         return []
-    back.append(_snapshot(view, home, home=True))
+    back.append(_snapshot(view, home, home=True, prompt_profile=prompt_profile))
     _execute(view, back[1], [PLACE], binder=binder)
     hal.advance_dwell_steps(10)
     hal.current_agentview()
     success = hal.is_seal_success()
     if not success or view.get_state().is_holding_object:
         return []
-    back.append(_snapshot(view, home, home=True))
+    back.append(_snapshot(view, home, home=True, prompt_profile=prompt_profile))
     metadata = dict(episode_id=f"3w/{seed}", suite="mujoco", seed=seed, source="mujoco_3w_press",
                     split="train", seal_success=success, init_state_sha256=initial, domain=domain, press_force_n=measured["press_force_n"],
                     groove_max_error_m=hal.progress["groove_max_error_m"], perception="sam3" if sam3_url else "geometry")

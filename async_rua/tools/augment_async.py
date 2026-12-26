@@ -140,7 +140,8 @@ class _Pack:
         reason = reason or default_reason
         purged = [seg.seg_id, *(s.seg_id for s in self.pending)]
         self.pending = []
-        self.last_settled = None
+        if reason != "speculative_done_after_barrier" or self.last_settled not in ("place", "release"):
+            self.last_settled = None
         event = FlushEvent(self.epoch, self.epoch+1, name, reason, snapshot["eef_pose"],
                            [2, 0, 16, 0, 0, 0] if level == 2 else None, purged, 0)
         self.ctx.record_flush(event, retry_count=attempt)
@@ -149,15 +150,15 @@ class _Pack:
 
     def turn(self, lines, snap, *, active=None, h=0, predict="-", note="", tier="S0",
              objects=None, defer=False, v25=False, frame_seq=None, defer_at=None, refresh=(),
-             replace_active=False):
+             replace_active=False, allow_unsettled_done: bool = False):
         v25 = v25 or self.v25
         reply = "\n".join(lines)
         actions = parse_action_lines(reply)
         if v25 and any(a.name == "done" and a.args.get("status") == "ok" for a in actions):
             allowed = _allow_holding_done(self.ep) and self.last_settled == "insert"
-            if (len(actions) != 1 or active or self.pending or not self.last_settled
+            if (not allow_unsettled_done and (len(actions) != 1 or active or self.pending or not self.last_settled
                     or self.last_settled == "done"
-                    or snap.get("holding") not in ((0, 1) if allowed else (0,))):
+                    or snap.get("holding") not in ((0, 1) if allowed else (0,)))):
                 raise ValueError("done requires a settled, released terminal observation")
         queue = [active, *self.pending] if active else []
         scene = scene_objects(snap) if objects is None else objects
@@ -355,8 +356,7 @@ def _eligible(actions, *, ep=None, include_v2=False, v25=False, v26=False, v27=F
             classic.append("post_release_verify")
         if has_release or (in_flight_holding and any(a.name in ("carry", "move") for a in actions)):
             classic.append("speculative_done_guard")
-        grasps = [a.ref.obj_id for a in actions if a.name == "grasp" and a.ref and a.ref.obj_id]
-        if len(set(grasps)) >= 2 or sum(a.name in ("place", "release") for a in actions) >= 2:
+        if _second_object_pairs(actions):
             classic.append("second_object_reacquire")
         return list(dict.fromkeys(classic))
     if v26:
@@ -651,6 +651,26 @@ def _events_v26(actions):
     return events
 
 
+def _second_object_pairs(actions):
+    """Find two grasp/opening pairs with an actual motion chain to the second target."""
+    grasps = [i for i, a in enumerate(actions) if a.name == "grasp"]
+    pairs = []
+    for n, g in enumerate(grasps):
+        stop = grasps[n + 1] if n + 1 < len(grasps) else len(actions)
+        for p in range(g + 1, stop):
+            a = actions[p]
+            if (a.name == "place" and a.args.get("release", 1)) or (a.name == "release" and a.args.get("w", 80) > 0):
+                pairs.append((g, p))
+                break
+    for first, second in zip(pairs, pairs[1:]):
+        g1, p1 = first
+        g2, p2 = second
+        if (p1 < g2 and actions[g2].ref and actions[g2].ref.obj_id
+                and any(a.name in ("approach", "move") for a in actions[p1 + 1:g2])):
+            return first, second
+    return None
+
+
 _OPPOSITE_RIM = dict(rim_west="rim_east", rim_east="rim_west",
                      rim_north="rim_south", rim_south="rim_north")
 _CAMERA_OPPOSITE_RIM = dict(rim_front="rim_back", rim_back="rim_front",
@@ -901,9 +921,6 @@ def _augment_v25(ep, actions, kind, seed, variant, *, v26=False, geom_sink=None,
             scene = [replace(o, status="stale" if variant % 2 else "occluded")
                      if o.short_id == oid else o for o in scene_objects(launch)]
             pack.turn(['look("wrist")'], launch, objects=scene, tier="S1", refresh=[oid])
-            if profile == "v27" and variant % 3 == 2 and oid and action.name == "approach":
-                pack.turn(_regrasp(action, scene, opposite=True), launch, objects=scene,
-                          tier="S1", note="camera-relative rim retry", refresh=[oid])
             verified_turn_v25(pack, ep, a, b, seed=seed, refresh=[oid])
         else:
             active = verified_turn_v25(pack, ep, a, b, seed=seed, defer_at=i-a)
@@ -978,86 +995,165 @@ def _augment_v27_slice(ep, actions, kind, seed, variant, *, som_mode="id_pill", 
             begin = max(left, start_i)
             verified_turn_v25(pack, ep, begin, right, seed=seed)
 
-    releases = [i for i, a in enumerate(actions) if a.name in ("place", "release")]
+    releases = [i for i, a in enumerate(actions)
+                if a.name in ("place", "release") and
+                ((a.name == "release" and a.args.get("w", 80) > 0) or
+                 (a.name == "place" and a.args.get("release", 1)))]
+    details = {}
     if kind == "post_release_verify":
         if not releases:
             raise ValueError("no release action")
-        i = releases[variant % len(releases)]
+        mid = [r for r in releases if r + 1 < len(actions)]
+        term = [r for r in releases if r + 1 == len(actions)]
+        if mid and (not term or variant % 4 == 3):
+            i = mid[(variant // 4) % len(mid)]
+            outcome = "continue_next_target"
+        else:
+            i = term[0] if term else releases[variant % len(releases)]
+            outcome = None
         prefix_through(i)
-        review = dict(snaps[min(len(snaps) - 1, indices[i] + 1)], holding=False, gripper_width=.08)
+        post_idx = indices[i + 1] if i + 1 < len(indices) else min(len(snaps) - 1, indices[i] + 1)
+        review = dict(snaps[post_idx], holding=False,
+                      gripper_width=max(float(snaps[post_idx].get("gripper_width") or .08), .075))
         review_scene = [replace(o, status="tracked") if o.status == "held" else o for o in scene_objects(review)]
+        placed_oid = None
+        for g in range(i - 1, -1, -1):
+            if actions[g].name == "grasp" and actions[g].ref and actions[g].ref.obj_id:
+                placed_oid = actions[g].ref.obj_id
+                break
+        goal_oid = next((a.ref.obj_id for a in actions[(g + 1 if placed_oid and 'g' in locals() else 0):i + 1]
+                         if a.ref and a.ref.obj_id and a.ref.obj_id != placed_oid and
+                         any(o.short_id == a.ref.obj_id for o in review_scene)), None)
+        pre_scene = [replace(o, status="occluded") if o.short_id == placed_oid else o for o in review_scene]
         pack.counterfactual_turn = len(pack.turns)
-        pack.turn(['look("agent")'], review, tier="S2", note="verify placement settled",
-                  objects=review_scene, refresh=[o.short_id for o in review_scene])
+        pack.turn(['look("agent")'], review, tier="S1", objects=pre_scene,
+                  refresh=[o.short_id for o in pre_scene])
         if i + 1 < len(actions):
-            remaining_from(i + 1)
-        elif terminal_eligible(ep) and ep.get("_include_done", True):
-            pack.turn(['done("ok")'], review, tier="S2", objects=review_scene)
+            outcome = "continue_next_target"
+            begin = i + 1
+            for left, right in turns:
+                if right > i + 1:
+                    begin = max(left, i + 1)
+                    pack.turn(ep["lines"][begin:right], review, tier="S2", objects=review_scene,
+                              refresh=[o.short_id for o in review_scene])
+                    remaining_from(right)
+                    break
+        elif (variant % 3 == 2 or not terminal_eligible(ep)) and placed_oid and goal_oid:
+            outcome = "missed_regrasp"
+            dropped, _ = _dropped_scene(review, placed_oid, goal_oid,
+                                        random.Random(f"prv_drop/{seed}/{ep['episode_id']}/{variant}"))
+            g = next((j for j in range(i - 1, -1, -1) if actions[j].name == "grasp"), None)
+            pack.turn(_regrasp(actions[g], dropped), review, tier="S0", objects=dropped,
+                      refresh=[o.short_id for o in dropped])
+            after = snaps[indices[min(g + 1, len(indices) - 1)]]
+            held = [replace(o, status="held", relations=[]) if o.short_id == placed_oid else o for o in dropped]
+            obj = next(o for o in held if o.short_id == placed_oid)
+            orig = next((o for o in scene_objects(after) if o.short_id == placed_oid), obj)
+            tcp = [x + new - old for x, new, old in zip(after["eef_pose"][:3], obj.pos_xyz, orig.pos_xyz)]
+            closed = dict(after, holding=True, eef_pose=[*tcp, *after["eef_pose"][3:]])
+            for left, right in turns:
+                if g < left <= i:
+                    snap_t = closed if left == g + 1 else dict(snaps[indices[left]], holding=True)
+                    pack.turn(ep["lines"][left:right], snap_t, tier="S0",
+                              objects=held if left == g + 1 else None, refresh=[placed_oid])
+        elif terminal_eligible(ep):
+            outcome = "verified_done"
+            pack.turn(['done("ok")'], review, tier="S2", objects=review_scene,
+                      refresh=[o.short_id for o in review_scene])
+        elif review.get("holding") in (False, 0):
+            outcome = "wait_fallback"
+            pack.turn(["wait(200)"], review, tier="S2", objects=review_scene,
+                      refresh=[o.short_id for o in review_scene])
+        details["verify_outcome"] = outcome
     elif kind == "speculative_done_guard":
-        candidates = releases or [i for i, a in enumerate(actions) if a.name in ("carry", "move")]
-        if not candidates:
+        hold_motions = [i for i, a in enumerate(actions) if a.name in ("carry", "move")]
+        subtype = None
+        if releases and variant % 2 == 0:
+            i = releases[(variant // 2) % len(releases)]
+            if i + 1 < len(actions) or terminal_eligible(ep):
+                subtype = "speculative_done_after_barrier"
+            else:
+                viable = [r for r in releases if r + 1 < len(actions)]
+                if viable:
+                    i, subtype = viable[(variant // 2) % len(viable)], "speculative_done_after_barrier"
+        if subtype is None:
+            subtype = "done_while_holding"
+            candidates = releases or hold_motions
+            if not candidates:
+                raise ValueError("no speculative completion")
+            i = candidates[(variant // 2) % len(candidates)]
+        if not (releases or hold_motions):
             raise ValueError("no speculative completion")
-        i = candidates[variant % len(candidates)]
+        details["subtype"] = subtype
         prefix_through(i - 1)
-        action = actions[i]
-        snap = dict(snaps[indices[i]], holding=action.name in ("carry", "move", "place", "release"))
-        active = pack.turn([ep["lines"][i]], snap, tier="S0", defer=True)
-        pack.flush(active, snap, 0, 1, reason="speculative_done_after_barrier")
-        if action.name in ("place", "release"):
-            completion = ep["lines"][i]
+        launch = dict(snaps[indices[i]], holding=True,
+                      gripper_width=min(float(snaps[indices[i]].get("gripper_width") or .02), .04))
+        if subtype == "speculative_done_after_barrier":
+            active = pack.turn([ep["lines"][i]], launch, tier="S0", defer=True)
+            bad_done = pack.turn(['done("ok")'], launch, active=active, h=450, tier="S0", defer=True,
+                                 allow_unsettled_done=True)
+            post_idx = indices[i + 1] if i + 1 < len(indices) else min(len(snaps) - 1, indices[i] + 1)
+            post = dict(snaps[post_idx], holding=False,
+                        gripper_width=max(float(snaps[post_idx].get("gripper_width") or .08), .075))
+            post_scene = [replace(o, status="tracked") if o.status == "held" else o for o in scene_objects(post)]
+            pack.flush(bad_done, post, 0, 0, reason="speculative_done_after_barrier")
+            pack.counterfactual_turn = len(pack.turns)
+            if i + 1 < len(actions):
+                for left, right in turns:
+                    if right > i + 1:
+                        begin = max(left, i + 1)
+                        pack.turn(ep["lines"][begin:right], post, tier="S2", objects=post_scene,
+                                  refresh=[o.short_id for o in post_scene])
+                        remaining_from(right)
+                        break
+            elif terminal_eligible(ep):
+                pack.turn(['done("ok")'], post, tier="S2", objects=post_scene,
+                          refresh=[o.short_id for o in post_scene])
         else:
-            ref = _ref_expr(action) if action.ref else "here"
-            completion = f"place({ref},dz=20,release=1)"
-        pack.counterfactual_turn = len(pack.turns)
-        completion_snap = dict(snap, holding=True)
-        completion_scene = scene_objects(completion_snap)
-        pack.turn([completion], completion_snap, tier="S1",
-                  note="complete release before done", objects=completion_scene)
-        for j in range(i + 1, len(actions)):
-            if actions[j].name == "done":
-                continue
-            next_snap = snaps[indices[j]]
-            if actions[j - 1].name in ("place", "release"):
-                next_snap = dict(next_snap, holding=False)
-            emit(j, snap=next_snap, objects=scene_objects(next_snap))
+            bad_done = pack.turn(['done("ok")'], launch, tier="S0", defer=True,
+                                 allow_unsettled_done=True)
+            pack.flush(bad_done, launch, 0, 0, reason="done_while_holding")
+            pack.counterfactual_turn = len(pack.turns)
+            action = actions[i]
+            if action.name in ("place", "release"):
+                completion = ep["lines"][i]
+            else:
+                completion = f"place({_ref_expr(action) if action.ref else 'here'},dz=20,release=1)"
+            pack.turn([completion], launch, tier="S1", objects=scene_objects(launch))
+            if action.name in ("place", "release") and i + 1 < len(actions):
+                remaining_from(i + 1)
     elif kind == "second_object_reacquire":
-        grasps = [(i, a.ref.obj_id) for i, a in enumerate(actions)
-                  if a.name == "grasp" and a.ref and a.ref.obj_id]
-        distinct = []
-        for item in grasps:
-            if item[1] not in [x[1] for x in distinct]:
-                distinct.append(item)
-        if len(distinct) >= 2:
-            first_i, first_oid = distinct[0]
-            second_i, second_oid = distinct[1]
-        elif len(releases) >= 2:
-            first_i = grasps[0][0] if grasps else 0
-            first_oid = grasps[0][1] if grasps else None
-            second_i = next((j for j in range(releases[0] + 1, len(actions))
-                            if actions[j].name == "grasp"), releases[1])
-            second_oid = actions[second_i].ref.obj_id if actions[second_i].ref else first_oid
-        else:
+        pairs = _second_object_pairs(actions)
+        if not pairs:
             raise ValueError("no second object")
-        settle = next((j for j in range(first_i + 1, second_i)
-                       if actions[j].name in ("place", "release")), first_i)
+        (first_i, settle), (second_i, _) = pairs
+        second_oid = actions[second_i].ref.obj_id
         prefix_through(settle)
-        review = dict(snaps[min(len(snaps) - 1, indices[settle] + 1)], holding=False, gripper_width=.08)
-        scene = [replace(o, status="tracked") if o.status == "held" else o for o in scene_objects(review)]
-        pack.turn(['look("agent")'], review, tier="S2",
-                  note="first object placed; second target remains", objects=scene,
-                  refresh=[o.short_id for o in scene])
+        raw = snaps[indices[settle + 1]]
+        review = dict(raw, holding=False, gripper_width=max(float(raw.get("gripper_width") or .08), .075))
+        clean_scene = [replace(o, status="tracked") if o.status == "held" else o for o in scene_objects(review)]
+        degraded = "stale" if variant % 2 else "occluded"
+        degraded_scene = annotate_relations([replace(o, status=degraded, id_conf=min(o.id_conf, .32), relations=[])
+                                             if o.short_id == second_oid else replace(o, relations=[])
+                                             for o in clean_scene])
         pack.counterfactual_turn = len(pack.turns)
-        pack.turn([f"probe({second_oid})" if second_oid else 'look("wrist")'], review, tier="S2", objects=scene)
-        for j in range(second_i, len(actions)):
-            if actions[j].name != "done":
-                own_snap = snaps[indices[j]]
-                if actions[j - 1].name in ("place", "release"):
-                    own_snap = dict(own_snap, holding=False)
-                emit(j, tier="S1", snap=own_snap, objects=scene_objects(own_snap))
+        pack.turn(['look("agent")'], review, tier="S1", objects=degraded_scene,
+                  refresh=[o.short_id for o in degraded_scene])
+        if variant % 3 != 2:
+            pack.turn([f"probe({second_oid})"], review, tier="S2", objects=degraded_scene)
+        for left, right in turns:
+            if right > settle + 1:
+                begin = max(left, settle + 1)
+                pack.turn(ep["lines"][begin:right], review, tier="S2", objects=clean_scene,
+                          refresh=[second_oid, *(o.short_id for o in clean_scene)])
+                remaining_from(right)
+                break
+        if ep.get("_include_done") is True:
+            terminal_v25(pack, ep, seed, kind, variant)
     else:
         raise ValueError(f"unknown v27 slice {kind}")
     row = pack.result(kind, variant)
-    row.update(dataset=V27_SFT_DATASET, complete=False, async_augmented=True,
+    row.update(details, dataset=V27_SFT_DATASET, complete=False, async_augmented=True,
                counterfactual_turn=pack.counterfactual_turn)
     return row
 
